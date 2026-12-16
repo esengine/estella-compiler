@@ -163,7 +163,7 @@ export const fixtureEngine: EngineFacts = {
         methodBit,
     },
     abi: {
-        SYSCTX_WORDS: 6, QUERYROWS_WORDS: 2, EVENT_OUT_WORDS: 3, CMD_WORDS: 4, CMD_DESPAWN: 1, CMD_REMOVE: 2,
+        SYSCTX_WORDS: 7, QUERYROWS_WORDS: 2, EVENT_OUT_WORDS: 3, CMD_WORDS: 4, CMD_DESPAWN: 1, CMD_REMOVE: 2,
         engineAbiDigest: (addressBytes) => fnv1a64(`fixture-engine addr=${addressBytes}`),
         projectShapeDigest: (shapes: readonly ShapeDigestInput[]) => fnv1a64(
             [...shapes].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))

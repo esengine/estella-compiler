@@ -11,7 +11,13 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CFLAGS, compilerFlags, emitModuleC, findHostCC, lowerModule, openmpFlags, uninstallEngine } from '../src/index';
+import { fileURLToPath } from 'node:url';
+import {
+    CFLAGS, builtinShapes, compilerFlags, emitModuleC, findHostCC, inlineSystem, lowerModule, lowerProgram, openmpFlags,
+    parallelRows, uninstallEngine, type Stmt,
+} from '../src/index';
+import { installEngine } from '../src/engine';
+import { fixtureEngine } from './fixtureEngine';
 
 uninstallEngine();
 
@@ -85,5 +91,34 @@ int main(int argc, char **argv) {
             const out = spawnSync(exe, overlap ? ['overlap'] : [], { encoding: 'utf8' }).stdout.trim();
             expect(out, overlap ? 'overlapping views' : 'separate arrays').toBe(js(overlap));
         }
+    });
+});
+
+describe('row loops a host may run at once', () => {
+    it('are the ones whose rows write only themselves, and no others', () => {
+        installEngine(fixtureEngine);
+        const here = (f: string): string => join(fileURLToPath(new URL('.', import.meta.url)), 'fixtures', f);
+        const verdicts = new Map<string, string>();
+        for (const file of ['move.ts', 'in-subset.ts', 'random.ts', 'calls.ts', 'event-no-payload.ts', 'module-state.ts']) {
+            const l = lowerProgram([here(file)], builtinShapes());
+            for (const sys of l.module.systems) {
+                const loops: Stmt[] = [];
+                const walk = (b: readonly Stmt[]): void => {
+                    for (const x of b) {
+                        if (x.s === 'rowLoop') loops.push(x);
+                        else if (x.s === 'if') { walk(x.then); walk(x.otherwise); }
+                    }
+                };
+                walk(inlineSystem(sys, l.module.fns).body);
+                verdicts.set(sys.name, loops.map((x) => (parallelRows(x as Stmt & { s: 'rowLoop' }) ? 'rows' : 'serial')).join(','));
+            }
+        }
+        uninstallEngine();
+        expect(Object.fromEntries(['MoveSystem', 'FixtureModuleTicker', 'FixtureJitter', 'FixtureCalls', 'FixturePing', 'ReadsLoud', 'FixtureGate']
+            .map((n) => [n, verdicts.get(n)]))).toEqual({
+            MoveSystem: 'rows', FixtureModuleTicker: 'rows',
+            // A random draw, a deferred call, a command or event, a read of events, a break: in row order.
+            FixtureJitter: 'serial', FixtureCalls: 'serial', FixturePing: 'serial', ReadsLoud: 'serial', FixtureGate: 'serial',
+        });
     });
 });

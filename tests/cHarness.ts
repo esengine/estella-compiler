@@ -43,6 +43,17 @@ static uint32_t rd32(uint32_t off) { uint32_t v; memcpy(&v, img + off, 4); retur
  */
 static es_addr_t at(uint32_t off) { return (es_addr_t)(uintptr_t)(img + off); }
 
+/* The host's parallel-for, as a test wants it: ranges of three rows, the last
+   first, so a body that leans on the order of its rows answers wrong. */
+static void es_test_parallel(void *job, uint32_t count, es_row_body body) {
+    uint32_t hi = count;
+    while (hi > 0) {
+        uint32_t lo = hi > 3u ? hi - 3u : 0u;
+        body(job, lo, hi);
+        hi = lo;
+    }
+}
+
 static es_addr_t relocate(uint32_t ctxOff, int nq, const int *comps, int nres) {
     static EsSysCtx c;
     EsQueryRows *qs = (EsQueryRows *)calloc((size_t)(nq > 0 ? nq : 1), sizeof(EsQueryRows));
@@ -71,6 +82,7 @@ static es_addr_t relocate(uint32_t ctxOff, int nq, const int *comps, int nres) {
     c.cmdCap = rd32(ctxOff + 12u);
     c.cmdCount = at(rd32(ctxOff + 16u));
     c.events = 0;
+    c.parallel = (es_addr_t)(uintptr_t)&es_test_parallel;
     return (es_addr_t)(uintptr_t)&c;
 }
 #endif
@@ -124,7 +136,7 @@ export function build(dir: string, cModule: CModule, symbol: string, how: Addres
     const exe = join(dir, `${symbol}${process.platform === 'win32' ? '.exe' : ''}`);
     const out = spawnSync(CC!, [
         ...CFLAGS, ...compilerFlags(CC!), '-Wall', '-Wextra',
-        ...(how === 'offset' ? ['-DES_ADDR_BASE'] : []),
+        ...(how === 'offset' ? ['-DES_ADDR_BASE'] : ['-DES_PARALLEL_MIN_ROWS=0']),
         `-DES_ENTRY=${symbol}`,
         '-o', exe,
         join(dir, 'main.c'), join(dir, 'systems.c'),

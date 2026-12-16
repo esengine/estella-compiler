@@ -354,6 +354,8 @@ export function materialize(mem: AbiMemory, plan: SysPlan): AbiCall {
     mem.u32[w + 3] = mem.cmdCap;
     mem.u32[w + 4] = cmdCount;
     mem.u32[w + 5] = eventOut;
+    // No parallel-for: a host addressing by offset runs every loop as written.
+    if (engine().abi.SYSCTX_WORDS > 6) mem.u32[w + 6] = 0;
     return { ctx, cmdCount, eventBuf, eventCap, eventCount };
 }
 

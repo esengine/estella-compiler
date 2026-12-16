@@ -29,7 +29,7 @@
  */
 import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
 import { countedLoop, movedLocals, offsetOf, shadowLoop, stepOf } from './loops';
-import { parallelLoop, pureFunctions, type ParallelLoop } from './parallel';
+import { parallelLoop, parallelRows, pureFunctions, type ParallelLoop } from './parallel';
 import { moduleFacts, wholeRange, type FnFacts, type Speculation } from './facts';
 import { GUARD_BOUND, type Range } from './ranges';
 import {
@@ -460,6 +460,20 @@ typedef struct EsCmd {
 #define ES_CMD_DESPAWN ${CMD_DESPAWN}u
 #define ES_CMD_REMOVE  ${CMD_REMOVE}u
 
+/* A host's parallel-for: body(job, lo, hi) over ranges covering [0, count),
+   each range once, all of them done before it returns, in any order and on
+   any threads. A system hands it a row loop whose rows are independent. */
+typedef void (*es_row_body)(void *job, uint32_t lo, uint32_t hi);
+typedef void (*es_parallel_fn)(void *job, uint32_t count, es_row_body body);
+
+/* A row loop goes to the host's parallel-for at this many rows; a build may set it. */
+#ifndef ES_PARALLEL_MIN_ROWS
+#define ES_PARALLEL_MIN_ROWS 1024
+#endif
+/* A call, not an expression: a build that sets the minimum to 0 would have
+   the compiler warn that an unsigned count is always at least it. */
+static inline int es_rows_enough(uint32_t n, uint32_t min) { return n >= min; }
+
 /* ${SYSCTX_WORDS} addresses, and a number that needs a reason to grow. */
 typedef struct EsSysCtx {
     es_addr_t queries;
@@ -468,6 +482,9 @@ typedef struct EsSysCtx {
     es_addr_t cmdCap;
     es_addr_t cmdCount;
     es_addr_t events;
+    /* An es_parallel_fn, or 0: a host with no threads to lend, and every one
+       addressing its memory by offset, runs each loop as written. */
+    es_addr_t parallel;
 } EsSysCtx;
 
 /* What a host needs in order to CALL a system without glue written by hand.
@@ -800,6 +817,9 @@ class Emitter {
     private counters = 0;
     /** Emitting the body of a parallel loop, or the serial loop beside it: no loop in it is made parallel. */
     private inParallel = false;
+    /** Emitting a system: the row-loop bodies outlined for a parallel-for, written before it. */
+    private outlined: string[] | null = null;
+    private sysTag = '';
     /** The module's functions that write nothing a caller sees (parallel.ts). */
     pure: ReadonlySet<string> = new Set();
     /** The shadow loops whose fast copy is being emitted: local -> its int64 shadow. */
@@ -1520,16 +1540,41 @@ class Emitter {
         const d = this.depth++;
         const stride = 1 + q.length;
         const k = slot.slot;
-        const reads = new Set<number>();
-        readsOf(s.body, reads);
         this.line(indent, '{');
         this.line(indent + 1,
             `const es_addr_t *es_rows${d} = (const es_addr_t *)ES_PTR(es_queries[${k}].rows);`);
         this.line(indent + 1, `const es_addr_t es_n${d} = es_queries[${k}].count;`);
-        this.line(indent + 1, `for (es_addr_t es_i${d} = 0; es_i${d} < es_n${d}; ++es_i${d}) {`);
-        this.line(indent + 2, `const es_addr_t *es_row${d} = es_rows${d} + es_i${d} * ${stride}u;`);
+        const par = this.outlined ? parallelRows(s) : null;
+        if (par) {
+            // Independent rows: the host's parallel-for runs a function of the
+            // body over ranges of them, the values it reads carried in a job.
+            const job = this.outline(s, par.lets, d, stride);
+            this.lines.push('#if !defined(ES_ADDR_BASE)');
+            this.line(indent + 1, `if (es_c->parallel != 0 && es_rows_enough((uint32_t)es_n${d}, ES_PARALLEL_MIN_ROWS)) {`);
+            this.line(indent + 2, `${job.type} es_j${d};`);
+            this.line(indent + 2, `es_j${d}.rows = es_rows${d};`);
+            for (const c of job.captures) this.line(indent + 2, `es_j${d}.${c} = ${c};`);
+            this.line(indent + 2, `((es_parallel_fn)(uintptr_t)es_c->parallel)(&es_j${d}, (uint32_t)es_n${d}, ${job.fn});`);
+            this.line(indent + 1, '} else');
+            this.lines.push('#endif');
+            this.line(indent + 1, '{');
+            this.rows(s, d, stride, 'es_addr_t', '0', `es_n${d}`, indent + 2);
+            this.line(indent + 1, '}');
+        } else {
+            this.rows(s, d, stride, 'es_addr_t', '0', `es_n${d}`, indent + 1);
+        }
+        this.line(indent, '}');
+        this.depth--;
+    }
+
+    /** The loop over rows `from` to `to` of `es_rows<d>`, binding each row and running the body. */
+    private rows(s: Stmt & { s: 'rowLoop' }, d: number, stride: number, type: string, from: string, to: string, indent: number): void {
+        const reads = new Set<number>();
+        readsOf(s.body, reads);
+        this.line(indent, `for (${type} es_i${d} = ${from}; es_i${d} < ${to}; ++es_i${d}) {`);
+        this.line(indent + 1, `const es_addr_t *es_row${d} = es_rows${d} + es_i${d} * ${stride}u;`);
         if (s.entity !== null && reads.has(s.entity)) {
-            this.line(indent + 2,
+            this.line(indent + 1,
                 `const uint32_t ${cName(this.local(s.entity))} = (uint32_t)es_row${d}[0];`);
         }
         s.binds.forEach((id, i) => {
@@ -1537,13 +1582,44 @@ class Emitter {
             // strided past it, because the row's shape is the query's, not the
             // body's — dropping the load is free, dropping the column is not.
             if (!reads.has(id)) return;
-            this.line(indent + 2,
+            this.line(indent + 1,
                 `unsigned char *${cName(this.local(id))} = ES_PTR(es_row${d}[${i + 1}]);`);
         });
-        this.stmts(s.body, indent + 2);
-        this.line(indent + 1, '}');
+        this.stmts(s.body, indent + 1);
         this.line(indent, '}');
-        this.depth--;
+    }
+
+    /**
+     * A row loop's body as a function a parallel-for calls with a range of rows:
+     * a job struct carrying the rows and every value from outside the loop the
+     * body reads, by value — the body writes none of them (parallel.ts).
+     */
+    private outline(s: Stmt & { s: 'rowLoop' }, lets: ReadonlySet<number>, d: number, stride: number): { type: string; fn: string; captures: string[] } {
+        const n = this.outlined!.length;
+        const type = `es_job_${this.sysTag}_${n}`;
+        const fn = `es_body_${this.sysTag}_${n}`;
+        const reads = new Set<number>();
+        readsOf(s.body, reads);
+        const own = new Set<number>([...lets, ...s.binds, ...(s.entity === null ? [] : [s.entity])]);
+        const captured = [...reads].filter((id) => !own.has(id)).map((id) => this.local(id));
+        const body = new Emitter(this.layout, this.offsets, this.plan);
+        body.bind([...this.byId.values()]);
+        body.depth = d;
+        body.line(0, `typedef struct ${type} {`);
+        body.line(1, 'const es_addr_t *rows;');
+        for (const l of captured) body.line(1, `${decl(cType(l.type), cName(l))};`);
+        body.line(0, `} ${type};`);
+        body.line(0, `static void ${fn}(void *es_job, uint32_t es_lo, uint32_t es_hi) {`);
+        body.line(1, `const ${type} *es_j = (const ${type} *)es_job;`);
+        body.line(1, `const es_addr_t *es_rows${d} = es_j->rows;`);
+        for (const l of captured) body.line(1, `${decl(cType(l.type), cName(l))} = es_j->${cName(l)};`);
+        const bodyLocals = [...this.byId.values()].filter((l) => lets.has(l.id));
+        body.declare(bodyLocals, reads, 1);
+        body.rows(s, d, stride, 'uint32_t', 'es_lo', 'es_hi', 1);
+        body.line(0, '}');
+        body.line(0, '');
+        this.outlined!.push(body.text);
+        return { type, fn, captures: captured.map(cName) };
     }
 
     /** A module-level pure function: numbers in, one number out, no world. */
@@ -1600,6 +1676,9 @@ class Emitter {
         const bound = new Set<number>();
         loopBound(sys.body, bound);
 
+        this.outlined = [];
+        this.sysTag = cSymbol(sys.name);
+        const head = this.lines.length;
         this.line(0, `ES_EXPORT void ${cSymbol(sys.name)}(es_addr_t es_ctx) {`);
         this.line(1, 'const EsSysCtx *es_c = (const EsSysCtx *)ES_PTR(es_ctx);');
         if (plan.queries.length > 0) {
@@ -1640,6 +1719,12 @@ class Emitter {
         if (sends) this.line(1, '*es_ev_at = es_ev_n;');
         this.line(0, '}');
         this.line(0, '');
+        // The outlined bodies before the function that hands them out.
+        // Only a host that addresses by pointer hands a loop out, so only it has them.
+        if (this.outlined.length > 0) {
+            this.lines.splice(head, 0, '#if !defined(ES_ADDR_BASE)', ...this.outlined.flatMap((t) => t.split('\n')), '#endif');
+        }
+        this.outlined = null;
     }
 
     /**

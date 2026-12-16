@@ -156,3 +156,54 @@ export function pureFunctions(fns: ReadonlyMap<string, { readonly body: readonly
     }
     return pure;
 }
+
+/** A row loop whose rows are independent, and what its body needs carried in. */
+export interface ParallelRows {
+    /** The locals each row has its own of: every one declared in the body. */
+    readonly lets: ReadonlySet<number>;
+}
+
+/**
+ * A row loop whose rows may run at once: each writes only its own components
+ * and locals declared in the body. No command, event, call or random draw
+ * (records and draws are in row order), no resource written, no other query
+ * walked (it could read a row being written), no `break` or `return`.
+ */
+export function parallelRows(s: Stmt & { s: 'rowLoop' }): ParallelRows | null {
+    const binds = new Set(s.binds);
+    const lets = new Set<number>();
+    let ok = true;
+    const expr = (e: Expr): void => {
+        if (!ok) return;
+        switch (e.e) {
+            case 'call': if (e.target.k === 'fn') ok = false; else e.args.forEach(expr); break;
+            case 'bin': case 'logic': expr(e.l); expr(e.r); break;
+            case 'neg': case 'not': expr(e.v); break;
+            case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
+            case 'index': case 'len': case 'object': ok = false; break;
+            default: break;
+        }
+    };
+    const walk = (list: readonly Stmt[], depth: number): void => {
+        for (const st of list) {
+            if (!ok) return;
+            switch (st.s) {
+                case 'let': lets.add(st.id); expr(st.value); break;
+                case 'assign': {
+                    const root = st.target.p === 'local' ? st.target.id : st.target.base.p === 'local' ? st.target.base.id : -1;
+                    const mine = st.target.p === 'local' ? lets.has(root) : binds.has(root) && st.target.base.p === 'local';
+                    if (!mine) { ok = false; break; }
+                    expr(st.value);
+                    break;
+                }
+                case 'if': expr(st.cond); walk(st.then, depth); walk(st.otherwise, depth); break;
+                case 'while': expr(st.cond); walk(st.body, depth + 1); break;
+                case 'continue': break;
+                case 'break': if (depth === 0) ok = false; break;
+                default: ok = false; break;
+            }
+        }
+    };
+    walk(s.body, 0);
+    return ok ? { lets } : null;
+}
