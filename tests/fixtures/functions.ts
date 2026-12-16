@@ -404,3 +404,10 @@ export function reverse(a: Int32Array, lo: number, hi: number): number {
     }
     return (i === 0 ? 1 / i : i) * 3 - j;
 }
+
+/** A speculated whole number that outgrows 2^52: the fast copy hands it to the plain one mid-loop. */
+export function doubling(a: Int32Array, n: number): number {
+    let x = a[0]!;
+    for (let i = 0; i < n && i < 1100; i++) x = x + x + 1;
+    return x;
+}

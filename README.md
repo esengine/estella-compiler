@@ -48,6 +48,15 @@ index is proved a whole number from 0 to the array's length - 1 (`i < a.length`,
 `Math.min(a.length, b.length)`, `i + 1` below `a.length - 1`) has no test, and an
 int64 index has one unsigned compare.
 
+Where a local is a whole number in every value but the analysis cannot rule out
+NaN, a read from outside an array or growth past 2^53, the function gets a fast
+copy that speculates (`facts.ts`, `Speculation`): the local is an `int64_t`
+there, each write the analysis could not prove is checked first, and a value
+that fails the check hands every speculated local back as a double and goes on
+at that same statement in the plain copy — a deoptimisation, decided and laid
+out at compile time. The plain copy is the function as written, so the answer
+never changes; tests plant a guard that never fails and see the answers change.
+
 Where the analysis cannot prove it, loops over typed arrays are still made fast
 without changing a result (`src/loops.ts`):
 

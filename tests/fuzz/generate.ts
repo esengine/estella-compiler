@@ -122,7 +122,14 @@ class Generator {
         const roll = this.r();
         if (depth < 3 && roll < 0.15) return `(${this.cond(sc, depth + 1)} ${this.pick(['&&', '||'])} ${this.cond(sc, depth + 1)})`;
         if (depth < 3 && roll < 0.2) return `!(${this.cond(sc, depth + 1)})`;
-        return `(${this.expr(sc, depth + 1)} ${this.pick(COMPARE)} ${this.expr(sc, depth + 1)})`;
+        // `a < (b > c) ...` can read to TypeScript as a call with type arguments;
+        // `<` is written as the mirrored `>`, which compares the same way, NaN included.
+        const op = this.pick(COMPARE);
+        const l = this.expr(sc, depth + 1);
+        const r = this.expr(sc, depth + 1);
+        if (op === '<') return `(${r} > ${l})`;
+        if (op === '<=') return `(${r} >= ${l})`;
+        return `(${l} ${op} ${r})`;
     }
 
     block(sc: Scope, n: number): string[] {
@@ -178,9 +185,9 @@ class Generator {
             const pre: string[] = [];
             let bound: string;
             const b = this.r();
-            if (b < 0.4) { bound = this.fresh('b'); pre.push(`const ${bound} = ${hi};`); }
-            else if (b < 0.7 && sc.arrays.length > 0) bound = `${this.pick(sc.arrays)}.length`;
-            else bound = hi;
+            // A name, never an expression, after the `<`: the same reason as in cond.
+            if (b < 0.6 || sc.arrays.length === 0) { bound = this.fresh('b'); pre.push(`const ${bound} = ${hi};`); }
+            else bound = `${this.pick(sc.arrays)}.length`;
             const inner: Scope = { ...sc, reads: [...sc.reads, i], counters: [...sc.counters, i], loop: 'for', depth: sc.depth + 1 };
             return [...pre, `for (let ${i} = ${lo}; ${i} ${this.pick(['<', '<='])} ${bound}; ${i}++) {`, ...body(inner), '}'];
         }

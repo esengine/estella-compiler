@@ -746,7 +746,9 @@ class SystemLowerer {
         }
         if (ts.isContinueStatement(node)) {
             if (node.label) throw new NotInSubset(node, 'a labelled continue is not lowered');
-            return [...(this.loopSteps[this.loopSteps.length - 1] ?? []), { s: 'continue' }];
+            // A copy of its own: each statement is one object, in one place, which
+            // the emitter's labels and the analyses' facts are keyed by.
+            return [...structuredClone(this.loopSteps[this.loopSteps.length - 1] ?? []), { s: 'continue' }];
         }
         if (ts.isBreakStatement(node)) {
             if (node.label) throw new NotInSubset(node, 'a labelled break is not lowered');

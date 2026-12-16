@@ -65,6 +65,8 @@ export interface SsaFn {
     readonly locals: ReadonlyMap<number, readonly ValueId[]>;
     /** The `store` each EIR store statement made, one per place it was lowered. */
     readonly stores: ReadonlyMap<Stmt, readonly ValueId[]>;
+    /** The value each `let` or local `assign` statement wrote. */
+    readonly writes: ReadonlyMap<Stmt, readonly ValueId[]>;
 }
 
 function note<K>(m: Map<K, ValueId[]>, k: K, v: ValueId): void {
@@ -309,11 +311,12 @@ class Builder {
     private stmt(s: Stmt): void {
         switch (s.s) {
             // The value first: evaluating it may move on to another block.
-            case 'let': { const v = this.expr(s.value); this.write(s.id, this.cur, v); break; }
+            case 'let': { const v = this.expr(s.value); this.write(s.id, this.cur, v); note(this.writeValues, s, v); break; }
             case 'assign':
                 if (s.target.p === 'local') {
                     const v = this.expr(s.value);
                     this.write(s.target.id, this.cur, v);
+                    note(this.writeValues, s, v);
                 } else {
                     const base = this.place(s.target.base);
                     const v = this.expr(s.value);
@@ -404,6 +407,7 @@ class Builder {
             exprs: this.exprValues,
             locals: this.localValues,
             stores: this.storeValues,
+            writes: this.writeValues,
         };
     }
 
@@ -412,6 +416,7 @@ class Builder {
     private readonly exprValues = new Map<Expr, ValueId[]>();
     private readonly localValues = new Map<number, ValueId[]>();
     private readonly storeValues = new Map<Stmt, ValueId[]>();
+    private readonly writeValues = new Map<Stmt, ValueId[]>();
 
     params(): void {
         this.paramIds = this.fn.params.map((p, i) => {

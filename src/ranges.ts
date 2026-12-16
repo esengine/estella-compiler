@@ -235,7 +235,8 @@ function math(fn: MathFn, args: readonly Range[]): Range {
         case 'ceil': return monotone(Math.ceil, false, a.negz || a.lo < 0);
         case 'round': return monotone(Math.round, false, a.negz || a.lo < 0);
         case 'trunc': return monotone(Math.trunc, false, a.negz || a.lo < 0);
-        case 'fround': return monotone(Math.fround, a.frac, a.negz);
+        // A negative fraction too small for a float underflows to -0.
+        case 'fround': return monotone(Math.fround, a.frac, a.negz || (a.frac && a.lo < 0));
         case 'sqrt': {
             if (empty(a)) return { ...NONE, nan: a.nan };
             return { lo: Math.sqrt(Math.max(a.lo, 0)), hi: Math.sqrt(a.hi), frac: true, nan: a.nan || a.lo < 0, negz: a.negz, undef: false };
@@ -311,6 +312,8 @@ function narrowTo(v: Range, o: BinOp, w: Range, nan: boolean, undef: boolean): R
 
 export interface Ranges {
     of(id: ValueId): Range;
+    /** Assumed values the analysis alone did not prove: what a guard must check. */
+    readonly assumed: ReadonlySet<ValueId>;
     /** What the function may return: the join of its returns. */
     readonly returns: Range;
     /** Blocks some path from the entry reaches. */
@@ -336,7 +339,10 @@ export function analyzeRanges(
     callee: (name: string) => Range = () => ({ ...TOP, undef: true }),
     /** Whether some call passes the parameter a read from outside an array; JS passes it on as undefined. */
     paramUndef: (index: number) => boolean = () => false,
+    /** Values taken to be whole numbers within ±2^52, never NaN or -0: each one a guard checks. */
+    assume: ReadonlySet<ValueId> = new Set(),
 ): Ranges {
+    const assumed = new Set<ValueId>();
     const ranges = new Map<ValueId, Range>();
     const reachable = new Set<number>();
     const order: number[] = [];
@@ -414,6 +420,11 @@ export function analyzeRanges(
                     changed = true;
                 }
                 let now = transfer(i);
+                if (assume.has(i.id)) {
+                    const held = guardedRange(now);
+                    if (!same(held, now)) assumed.add(i.id); else assumed.delete(i.id);
+                    now = held;
+                }
                 const old = ranges.get(i.id);
                 if (old && same(old, now)) continue;
                 // A phi on a loop's back edge that keeps growing is widened.
@@ -433,14 +444,29 @@ export function analyzeRanges(
         const t = f.blocks[b]!.term!;
         if (t.k === 'return' && t.value !== null) returns = join(returns, get(t.value));
     }
-    return { of: get, returns, reachable };
+    return { of: get, returns, reachable, assumed };
+}
+
+/** The bound a speculated value is checked against: an int64 holds it and a sum of two. */
+export const GUARD_BOUND = 2 ** 52;
+
+/** What a guard that a value is a whole number within ±GUARD_BOUND, never NaN or -0, leaves of its range. */
+function guardedRange(r: Range): Range {
+    return {
+        lo: Math.max(r.lo, -GUARD_BOUND), hi: Math.min(r.hi, GUARD_BOUND),
+        frac: false, nan: false, negz: false, undef: false, bounds: r.bounds ?? [],
+    };
 }
 
 /**
  * The ranges of every function in a module, each analysed after the ones it
  * calls — the order `lowerModule` lowers them in.
  */
-export function analyzeModule(fns: ReadonlyMap<string, SsaFn>): Map<string, Ranges> {
+export function analyzeModule(
+    fns: ReadonlyMap<string, SsaFn>,
+    /** Per function, the values to assume (see analyzeRanges). */
+    assume: ReadonlyMap<string, ReadonlySet<ValueId>> = new Map(),
+): Map<string, Ranges> {
     // A parameter may be undefined when some call passes it an outside read: which
     // calls do is only known once their callers are analysed, so to a fixpoint.
     const undefParams = new Map<string, Set<number>>();
@@ -451,7 +477,7 @@ export function analyzeModule(fns: ReadonlyMap<string, SsaFn>): Map<string, Rang
             let r = out.get(name);
             if (!r) {
                 r = analyzeRanges(fns.get(name)!, (callee) => of(callee).returns,
-                    (k) => undefParams.get(name)?.has(k) ?? false);
+                    (k) => undefParams.get(name)?.has(k) ?? false, assume.get(name));
                 out.set(name, r);
             }
             return r;

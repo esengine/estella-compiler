@@ -29,7 +29,8 @@
  */
 import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
 import { countedLoop, movedLocals, offsetOf, shadowLoop, stepOf } from './loops';
-import { moduleFacts, wholeRange, type FnFacts } from './facts';
+import { moduleFacts, wholeRange, type FnFacts, type Speculation } from './facts';
+import { GUARD_BOUND, type Range } from './ranges';
 import {
     abiHandshake, planFor,
     type AbiHandshake, type AbiLayout, type FieldOffsets, type Leaf, type SysPlan,
@@ -328,6 +329,10 @@ static inline int es_at(double i, uint32_t n) {
 #define ES_FAR INT64_MIN
 static inline int64_t es_shadow(double x) {
     return (x >= -9007199254740992.0 && x <= 9007199254740992.0 && (double)(int64_t)x == x) ? (int64_t)x : ES_FAR;
+}
+/* A speculated local's guard: a whole number within 2^52, never NaN or -0. */
+static inline int es_guard_whole(double x) {
+    return x >= -4503599627370496.0 && x <= 4503599627370496.0 && (double)(int64_t)x == x && !(x == 0.0 && signbit(x));
 }
 /* A counted loop's entry test: the counter is a whole number an index can be. */
 static inline int es_isidx(double i) { return i >= 0.0 && i < 4294967296.0 && (double)(uint32_t)i == i; }
@@ -769,12 +774,23 @@ class Emitter {
     private readonly shadowWriters: Set<string>[] = [];
     /** Locals held as an array element's own type (loops.ts movedLocals). */
     private moved = new Map<number, string>();
-    /** What the range analysis proved about the module function being emitted (facts.ts). */
-    private facts: FnFacts | null = null;
+    /** The facts the copy being emitted reads: the plain copy's, or the fast copy's (its speculation). */
+    private view: { range(e: Expr): Range | null; readonly intLocals: ReadonlySet<number>; readonly insideIndex: ReadonlySet<Expr> } | null = null;
+    /** Emitting the fast copy: its speculation, and where each guarded write goes on when its guard fails. */
+    private spec: Speculation | null = null;
+    private readonly deopts = new Map<Stmt, string>();
+    /** Emitting the plain copy behind a fast one: the guarded writes a fast copy jumps to, each labelled. */
+    private landings: ReadonlyMap<Stmt, string> | null = null;
 
     /** A local held as an int64: every value it holds is a whole number within 2^53. */
     private intLocal(id: number): boolean {
-        return !!this.facts?.intLocals.has(id) && !this.moved.has(id);
+        return !!this.view?.intLocals.has(id) && !this.moved.has(id);
+    }
+
+    /** A local's C name: a speculated one has an int64 of its own in the fast copy. */
+    private lname(id: number): string {
+        const l = this.local(id);
+        return this.spec?.speculated.has(id) && this.intLocal(id) ? `${cName(l)}_s` : cName(l);
     }
 
     /**
@@ -787,14 +803,22 @@ class Emitter {
             const v = e.value;
             return typeof v === 'number' && Number.isInteger(v) && Math.abs(v) <= 2 ** 53 && !Object.is(v, -0) ? `${v}LL` : null;
         }
-        if (e.e === 'read') return e.place.p === 'local' && this.intLocal(e.place.id) ? cName(this.local(e.place.id)) : null;
-        const r = this.facts?.range(e);
+        if (e.e === 'read') return e.place.p === 'local' && this.intLocal(e.place.id) ? this.lname(e.place.id) : null;
+        const r = this.view?.range(e);
         if (!r || !wholeRange(r)) return null;
         if (e.e === 'neg') {
             const v = this.intExpr(e.v);
             return v ? `(-${v})` : null;
         }
         if (e.e === 'bin' && (e.op === '+' || e.op === '-' || e.op === '*')) {
+            // A product's range may be one a guard assumed: its factors must bound it.
+            if (e.op === '*') {
+                const small = (x: Expr): boolean => {
+                    const xr = this.view?.range(x);
+                    return !!xr && xr.lo >= -(2 ** 26) && xr.hi <= 2 ** 26;
+                };
+                if (!small(e.l) || !small(e.r)) return null;
+            }
             const l = this.intExpr(e.l);
             const rr = l ? this.intExpr(e.r) : null;
             return l && rr ? `(${l} ${e.op} ${rr})` : null;
@@ -808,9 +832,45 @@ class Emitter {
         return coerce(this.expr(value), value.type, l.type);
     }
 
+    /**
+     * `l = value`. In a fast copy, a guarded write to a speculated local first
+     * checks the value is a whole number within ±GUARD_BOUND, never NaN or -0;
+     * one that is not hands every speculated local back as a double and goes on
+     * at this statement in the plain copy.
+     */
+    private writeLocal(l: Local, value: Expr, st: Stmt, indent: number): void {
+        if (!(this.spec?.guarded.has(st) && this.spec.speculated.has(l.id) && this.intLocal(l.id))) {
+            this.line(indent, `${this.lname(l.id)} = ${this.localValue(l, value)};`);
+            return;
+        }
+        const t = `es_t${this.counters++}`;
+        const ie = this.intExpr(value);
+        const B = `${GUARD_BOUND}LL`;
+        this.line(indent, '{');
+        if (ie) {
+            this.line(indent + 1, `int64_t ${t} = ${ie};`);
+            this.line(indent + 1, `if (!(${t} >= -${B} && ${t} <= ${B})) { ${this.deopt(st)} }`);
+            this.line(indent + 1, `${this.lname(l.id)} = ${t};`);
+        } else {
+            this.line(indent + 1, `double ${t} = ${coerce(this.expr(value), value.type, F64)};`);
+            this.line(indent + 1, `if (!es_guard_whole(${t})) { ${this.deopt(st)} }`);
+            this.line(indent + 1, `${this.lname(l.id)} = (int64_t)${t};`);
+        }
+        this.line(indent, '}');
+    }
+
+    /** Hand the speculated locals back as doubles, and go on at `st` in the plain copy. */
+    private deopt(st: Stmt): string {
+        let label = this.deopts.get(st);
+        if (!label) { label = `es_deopt${this.deopts.size}`; this.deopts.set(st, label); }
+        const back = [...this.spec!.speculated].filter((id) => !this.moved.has(id))
+            .map((id) => `${cName(this.local(id))} = (double)${cName(this.local(id))}_s;`);
+        return `${back.join(' ')} goto ${label};`;
+    }
+
     /** An access proved inside its array, or indexed by an int64, need not test the index as a double. */
     private proven(index: Expr): boolean {
-        return !!this.facts?.insideIndex.has(index) || this.intExpr(index) !== null;
+        return !!this.view?.insideIndex.has(index) || this.intExpr(index) !== null;
     }
 
     constructor(
@@ -865,7 +925,7 @@ class Emitter {
         if (p.p === 'local') {
             const held = this.heldShadow(p.id);
             if (held) return `((double)${held})`;
-            return this.intLocal(p.id) ? `((double)${cName(this.local(p.id))})` : cName(this.local(p.id));
+            return this.intLocal(p.id) ? `((double)${this.lname(p.id)})` : cName(this.local(p.id));
         }
         const member = this.member(p);
         // A field holding an object is read as the object: its address.
@@ -884,13 +944,16 @@ class Emitter {
      */
     private whileLoop(s: Stmt & { s: 'while' }, indent: number): void {
         const cond = `while (${coerce(this.expr(s.cond), s.cond.type, BOOL)}) {`;
-        const room = this.fast.length + this.shadows.length < 3;
+        // The plain copy behind a fast one is written once, as it stands: its
+        // statements are where a failed guard lands.
+        const room = !this.landings && this.fast.length + this.shadows.length < 3;
         // A counted loop still frees an int64-indexed access of its one test;
         // only what is proved inside already needs nothing from it.
-        const inside = (index: Expr): boolean => !!this.facts?.insideIndex.has(index);
-        const ints = new Set(this.facts ? [...this.facts.intLocals].filter((id) => this.intLocal(id)) : []);
+        const inside = (index: Expr): boolean => !!this.view?.insideIndex.has(index);
+        const ints = new Set(this.view ? [...this.view.intLocals].filter((id) => this.intLocal(id)) : []);
         const loop = room ? countedLoop(s, inside) : null;
-        const shadow = room && !loop ? shadowLoop(s, (index) => this.proven(index), ints) : null;
+        // A fast copy speculates its locals already: a shadow's state would be one more to hand back.
+        const shadow = room && !loop && !this.spec ? shadowLoop(s, (index) => this.proven(index), ints) : null;
         if (shadow) {
             this.shadowedLoop(s, shadow, cond, indent);
             return;
@@ -901,7 +964,7 @@ class Emitter {
             this.line(indent, '}');
             return;
         }
-        const i = cName(this.local(loop.v));
+        const i = this.read({ p: 'local', id: loop.v }, F64);
         const bound = coerce(this.expr(loop.bound), loop.bound.type, F64);
         const least = Math.min(...[...loop.uses.values()].map((u) => u.min));
         const tests = [`es_isidx(${i})`];
@@ -911,7 +974,7 @@ class Emitter {
             const end = u.max === 0 ? `(${bound})` : `(${bound}) + ${num(u.max)}`;
             tests.push(`${end} ${loop.op === '<' ? '<=' : '<'} (double)${a}_len`);
         }
-        const k = `${i}_k${this.counters++}`;
+        const k = `${cName(this.local(loop.v))}_k${this.counters++}`;
         this.line(indent, `if (${tests.join(' && ')}) {`);
         this.line(indent + 1, `uint32_t ${k} = (uint32_t)${i};`);
         this.line(indent + 1, cond);
@@ -1024,7 +1087,7 @@ class Emitter {
     private access(arr: Place, index: Expr): { mode: 'direct' | 'shadow' | 'checked'; at: string } {
         const ie = this.intExpr(index);
         // Proved inside wherever it runs: no test at all.
-        if (this.facts?.insideIndex.has(index)) {
+        if (this.view?.insideIndex.has(index)) {
             return { mode: 'direct', at: `((uint32_t)${ie ?? coerce(this.expr(index), index.type, F64)})` };
         }
         const direct = this.direct(arr, index);
@@ -1160,6 +1223,8 @@ class Emitter {
     }
 
     private stmt(s: Stmt, indent: number): void {
+        const landing = this.landings?.get(s);
+        if (landing) this.line(indent, `${landing}:;`);
         switch (s.s) {
             case 'let': {
                 const l = this.local(s.id);
@@ -1175,7 +1240,7 @@ class Emitter {
                     this.line(indent, `${cName(l)} = &${store};`);
                     break;
                 }
-                this.line(indent, `${cName(l)} = ${this.localValue(l, s.value)};`);
+                this.writeLocal(l, s.value, s, indent);
                 break;
             }
             case 'random': {
@@ -1206,7 +1271,7 @@ class Emitter {
                 const counted = s.target.p === 'local' ? this.fast.find((f) => f.v === (s.target as { id: number }).id) : undefined;
                 if (counted) {
                     // The loop's step: the uint32_t index moves with the counter.
-                    this.line(indent, `${cName(this.local(counted.v))} = ${this.localValue(this.local(counted.v), s.value)};`);
+                    this.writeLocal(this.local(counted.v), s.value, s, indent);
                     this.line(indent, `${counted.k}++;`);
                     break;
                 }
@@ -1226,7 +1291,7 @@ class Emitter {
                         this.line(indent, `${cName(l)} = ${this.rawRead(s.value)};`);
                         break;
                     }
-                    this.line(indent, `${cName(l)} = ${this.localValue(l, s.value)};`);
+                    this.writeLocal(l, s.value, s, indent);
                     break;
                 }
                 const member = this.member(s.target);
@@ -1377,7 +1442,6 @@ class Emitter {
 
     /** A module-level pure function: numbers in, one number out, no world. */
     fn(f: EirFn, facts: FnFacts | null = null): void {
-        this.facts = facts;
         this.bind([...f.params, ...f.locals]);
         this.line(0, `${fnSignature(f)} {`);
         // An unread parameter or local is a warning, and generated code has none.
@@ -1392,12 +1456,31 @@ class Emitter {
             const t = this.byId.get(id)?.type;
             return t?.k === 'array' ? t.elem : null;
         });
+        this.view = facts;
         this.declare(f.locals, reads, 1);
         for (const id of storedObjects(f.body)) {
             const l = this.local(id);
             this.line(1, `${structC((l.type as { name: string }).name)} ${cName(l)}_st;`);
         }
+        const spec = facts?.speculation ?? null;
+        if (!spec) {
+            this.stmts(f.body, 1);
+            this.line(0, '}');
+            this.line(0, '');
+            return;
+        }
+        // The fast copy: speculated locals as int64, each guarded write checked.
+        for (const id of spec.speculated) if (!this.moved.has(id)) this.line(1, `int64_t ${cName(this.local(id))}_s = 0;`);
+        this.spec = spec;
+        this.view = spec;
         this.stmts(f.body, 1);
+        if (f.ret.k === 'void') this.line(1, 'return;');
+        this.spec = null;
+        // The plain copy, reached only where a guard failed.
+        this.view = facts;
+        this.landings = new Map(this.deopts);
+        this.stmts(f.body, 1);
+        this.landings = null;
         this.line(0, '}');
         this.line(0, '');
     }

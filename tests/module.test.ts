@@ -30,7 +30,7 @@ describe('a module of plain functions, with no engine installed', () => {
             'nestedLoops', 'bits', 'shifts', 'hash', 'xorshift', 'popcount', 'narrow',
             'sum', 'scale', 'raise', 'bytes', 'narrowInts', 'tail', 'insertionSort',
             'length', 'add', 'advance', 'spawn', 'midpoint', 'orbit', 'forward', 'fill', 'fillTwice',
-            'walkers', 'reverse',
+            'walkers', 'reverse', 'doubling',
         ]);
         const why = lowered.diagnostics.map((d) => d.message);
         expect(why).toHaveLength(1);
