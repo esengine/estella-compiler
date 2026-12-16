@@ -19,7 +19,7 @@
  *          table the engine and the SDK's accessors already agree on.
  */
 import { engine, type ShapeDigestInput } from './engine';
-import { encBytes, type CompShape, type EirSystem, type EirType, type LeafEnc, type QueryArg } from './eir';
+import { CALL_CHANNEL_PREFIX, encBytes, type CallSite, type CompShape, type EirSystem, type EirType, type LeafEnc, type QueryArg } from './eir';
 import { runSystemOn, type EirHost, type Fns } from './interp';
 
 /**
@@ -274,6 +274,9 @@ export function planFor(sys: EirSystem): SysPlan {
                 readers.push({ slot: queries.length, event: p.type.name });
                 queries.push([{ comp: p.type.name, mut: false }]);
                 break;
+            // Called, never read: no table, the calls are records on a channel.
+            case 'service':
+                break;
             case 'channel':
                 slots.set(p.id, { table: 'channel', slot: channels.length });
                 if (p.type.channel === 'event') writers.push({ slot: channels.length, event: p.type.name });
@@ -501,6 +504,8 @@ export function abiHandshake(
     /** The string literals the code compares and stores, as ids the engine
      *  must register first: part of what the module IS, so part of its contract. */
     strings: readonly string[] = [],
+    /** The deferred calls the code makes: what the host will call, so part of the contract too. */
+    calls: readonly CallSite[] = [],
 ): AbiHandshake {
     // Scoped to the components the compiled systems NAME: adding an unrelated
     // component to a project must not invalidate a module that never reads it.
@@ -518,7 +523,9 @@ export function abiHandshake(
         // project shape like any other: the runtime reads the same order off the
         // value `defineEvent` carries.
         for (const r of p.readers) named.add(r.event);
-        for (const w of p.writers) named.add(w.event);
+        // A deferred call's channel is no project shape: its template is part of
+        // the module contract below instead.
+        for (const w of p.writers) if (!w.event.startsWith(CALL_CHANNEL_PREFIX)) named.add(w.event);
     }
     // A project's own RESOURCE is a project shape; the ENGINE's is not, being
     // covered by `engineAbi`. Counting one twice puts it in a digest the
@@ -542,6 +549,7 @@ export function abiHandshake(
         moduleContract: abi.fnv1a64([
             projectShapes, ...plans.map(contractLine),
             ...(strings.length > 0 ? [`strings ${JSON.stringify(strings)}`] : []),
+            ...(calls.length > 0 ? [`calls ${JSON.stringify(calls)}`] : []),
         ].join('\n')),
     };
 }

@@ -35,6 +35,12 @@ export type EirType =
     /** `mut` is `ResMut`: the host has to write the block back after the call. */
     | { readonly k: 'res'; readonly name: string; readonly mut: boolean }
     | { readonly k: 'query'; readonly args: readonly QueryArg[] }
+    /**
+     * A resource the system only CALLS (`tween.to(...)`): it is never read as
+     * memory, so it has no slot in the ctx; the calls reach it as deferred
+     * call records (see `CallSite`).
+     */
+    | { readonly k: 'service'; readonly name: string }
     /** A deferred-mutation channel: Commands, and later an EventWriter. */
     /** Something a system APPENDS to: the command queue, or one event's writer. */
     | { readonly k: 'channel'; readonly name: string; readonly channel: 'commands' | 'event' }
@@ -242,6 +248,31 @@ export interface CompShape {
 /** What a host record's numbers are: JS objects, so f64 throughout. */
 export const HOST_ENC: LeafEnc = 'f64';
 
+/**
+ * A call compiled code cannot make, recorded instead: a send on the synthetic
+ * event channel `name` whose payload is the call's run-time values (`s0`, `s1`,
+ * ...). The host makes the call from this template after the system, in order.
+ */
+export interface CallSite {
+    readonly name: string;
+    /** What the first method is called on: a resource by name, or the system's Commands. */
+    readonly receiver: { readonly kind: 'resource'; readonly name: string } | { readonly kind: 'commands' };
+    /** Each method in turn, called on what the one before returned. */
+    readonly chain: readonly { readonly method: string; readonly args: readonly CallArg[] }[];
+    /** How to read each payload value back: a string slot carries the engine's id for it. */
+    readonly slots: readonly ('number' | 'boolean' | 'string')[];
+}
+
+export type CallArg =
+    | { readonly k: 'slot'; readonly index: number }
+    | { readonly k: 'value'; readonly value: number | boolean | string }
+    | { readonly k: 'component'; readonly name: string }
+    | { readonly k: 'resource'; readonly name: string }
+    | { readonly k: 'object'; readonly entries: readonly (readonly [string, CallArg])[] };
+
+/** The synthetic event channels deferred calls are sent on. */
+export const CALL_CHANNEL_PREFIX = 'call:';
+
 export interface EirModule {
     readonly systems: readonly EirSystem[];
     readonly comps: ReadonlyMap<string, CompShape>;
@@ -252,6 +283,8 @@ export interface EirModule {
     /** Resources the PROJECT declared, as opposed to the engine's own. Their
      *  layout is derived from the declaration, so nothing adapts to each one. */
     readonly userResources: ReadonlySet<string>;
+    /** Every deferred call a lowered system makes, by channel name. */
+    readonly calls?: ReadonlyMap<string, CallSite>;
 }
 
 // =============================================================================
@@ -262,6 +295,7 @@ export function typeName(t: EirType): string {
     switch (t.k) {
         case 'comp': return `comp<${t.name}>`;
         case 'res': return `res<${t.name}>`;
+        case 'service': return `service<${t.name}>`;
         case 'channel': return `channel<${t.name}>`;
         case 'query': return `query<${t.args.map((a) => (a.mut ? `mut ${a.comp}` : a.comp)).join(', ')}>`;
         default: return t.k;

@@ -33,6 +33,7 @@ import {
     type CompShape, type EirModule, type EirSystem, type EirType,
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
+    type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
     type MathFn,
 } from './eir';
 
@@ -224,6 +225,15 @@ function literalKey(node: ts.Expression | undefined): string | number | null {
     return null;
 }
 
+/** Whether any place in `tree` is rooted in local `id`. */
+function mentions(tree: unknown, id: number): boolean {
+    if (Array.isArray(tree)) return tree.some((t) => mentions(t, id));
+    if (tree === null || typeof tree !== 'object') return false;
+    const node = tree as Record<string, unknown>;
+    if (node['p'] === 'local' && node['id'] === id) return true;
+    return Object.values(node).some((v) => mentions(v, id));
+}
+
 /** What a call calls, as dotted names, for a refusal to say; `…` where it is not a name. */
 function calleeName(node: ts.Expression): string {
     if (ts.isIdentifier(node)) return node.text;
@@ -280,6 +290,12 @@ class SystemLowerer {
     /** Components with no shape, kept open while collecting so the body behind
      *  them is still read: every field of one lowers, as a number. */
     private readonly openComps = new Set<string>();
+    /** Where a system's deferred calls are filed; null in a helper, which makes none. */
+    callRegistry: { readonly sites: Map<string, CallSite>; next: number; readonly resources: ReadonlySet<string> } | null = null;
+    /** One channel per deferred call, joined to the parameters after the body. */
+    private readonly callLocals: Local[] = [];
+    /** Resource parameters a deferred call names as its receiver. */
+    private readonly receivers = new Set<number>();
     /** The engine's random-state resource, once a `Math.random()` asks for it. */
     private randomLocal: Local | null = null;
     /**
@@ -530,6 +546,13 @@ class SystemLowerer {
         // more parameters: the host fills their blocks like any resource's.
         if (this.moduleLocal) bound.push(this.moduleLocal);
         if (this.randomLocal) bound.push(this.randomLocal);
+        bound.push(...this.callLocals);
+        // A resource only ever called is a service: no slot, nothing to mirror.
+        for (const [i, param] of bound.entries()) {
+            if (param.type.k === 'res' && this.receivers.has(param.id) && !mentions(body, param.id)) {
+                bound[i] = { ...param, type: { k: 'service', name: param.type.name } };
+            }
+        }
         const paramIds = new Set(bound.map((b) => b.id));
         return {
             name,
@@ -707,7 +730,91 @@ class SystemLowerer {
             const target = this.tryLookup(callee.expression.text);
             if (target !== null && target.type.k === 'res') return this.modify(node, target);
         }
+        const site = this.callSite(node);
+        if (site) return [site];
         return [this.emit(node)];
+    }
+
+    /**
+     * `tween.to(entity, ...)`, `cmds.spawn().insert(Transform, { ... })`: a call
+     * on a resource or on Commands, made by the host after the system from a
+     * record the code appends. Null where the receiver is neither, or the call
+     * is one the subset lowers as itself (a despawn, a modify).
+     */
+    private callSite(node: ts.CallExpression): Stmt | null {
+        if (!this.callRegistry) return null;
+        const links: { method: string; args: readonly ts.Expression[] }[] = [];
+        let cur: ts.Expression = node;
+        while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+            links.unshift({ method: cur.expression.name.text, args: cur.arguments });
+            cur = cur.expression.expression;
+        }
+        if (!ts.isIdentifier(cur) || links.length === 0) return null;
+        const recv = this.tryLookup(cur.text);
+        if (!recv) return null;
+        let receiver: CallSite['receiver'];
+        if (recv.type.k === 'res') {
+            if (links[0]!.method === 'modify') return null;
+            receiver = { kind: 'resource', name: recv.type.name };
+        } else if (recv.type.k === 'channel' && recv.type.channel === 'commands') {
+            if (links.length === 1 && COMMAND_RECORDS[links[0]!.method] !== undefined) return null;
+            receiver = { kind: 'commands' };
+        } else {
+            return null;
+        }
+
+        const values: Expr[] = [];
+        const kinds: ('number' | 'boolean' | 'string')[] = [];
+        const arg = (n: ts.Expression): CallArg => {
+            while (ts.isParenthesizedExpression(n)) n = n.expression;
+            if (ts.isObjectLiteralExpression(n)) {
+                return { k: 'object', entries: n.properties.map((p): readonly [string, CallArg] => {
+                    if (ts.isShorthandPropertyAssignment(p)) return [p.name.text, arg(p.name)];
+                    if (ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) {
+                        return [p.name.text, arg(p.initializer)];
+                    }
+                    throw new NotInSubset(p, 'a deferred call takes object literals of `name: value` only');
+                }) };
+            }
+            // A component or a resource named by its binding: what `insert` and
+            // `insertResource` take.
+            if (ts.isIdentifier(n) && !this.tryLookup(n.text)) {
+                const name = this.compName(n.text);
+                if (this.callRegistry!.resources.has(name) || engine().resources.names.includes(name)
+                    || (engine().scriptResources ?? {})[name]) {
+                    return { k: 'resource', name };
+                }
+                if (this.comps.get(name) && !this.events.has(name)) return { k: 'component', name };
+            }
+            const e = this.expr(n);
+            if (e.e === 'const') return { k: 'value', value: e.value };
+            if (e.e === 'str') return { k: 'value', value: e.value };
+            const kind = e.type.k === 'f64' || e.type.k === 'entity' ? 'number'
+                : e.type.k === 'bool' ? 'boolean' : e.type.k === 'str' ? 'string' : null;
+            if (!kind) throw new NotInSubset(n, `a ${e.type.k} cannot be passed to a deferred call`);
+            values.push(e);
+            kinds.push(kind);
+            return { k: 'slot', index: values.length - 1 };
+        };
+        const chain = links.map((l) => ({ method: l.method, args: l.args.map(arg) }));
+
+        const name = `${CALL_CHANNEL_PREFIX}${this.callRegistry.next++}`;
+        this.callRegistry.sites.set(name, { name, receiver, chain, slots: kinds });
+        // The payload is the call's values, a field each, so the event writer's
+        // whole road — append, flush, a manifest layout — carries it unchanged.
+        const shape: CompShape = {
+            name, storage: 'host',
+            // Each field typed as its value is, an entity included: the record
+            // carries what the code computed, and the template says how to read it.
+            fields: new Map(values.map((v, i) => [`s${i}`, { type: v.type, enc: HOST_ENC, offset: null }])),
+        };
+        this.comps.set(name, shape);
+        (this.events as Map<string, CompShape>).set(name, shape);
+        const channel: Local = { id: this.next++, name: `%${name}`, type: { k: 'channel', name, channel: 'event' } };
+        this.locals.push(channel);
+        this.callLocals.push(channel);
+        if (recv.type.k === 'res') this.receivers.add(recv.id);
+        return { s: 'emit', channel: { p: 'local', id: channel.id }, record: 'send', args: values };
     }
 
     /**
@@ -1444,6 +1551,9 @@ export function lowerProgram(
     const systemBindings = new Map<string, string>();
     const required: string[] = [];
     const refusals: Diagnostic[] = [];
+    /** Every resource the program names, a shape or not: what a call may pass as one. */
+    const namedResources = new Set<string>();
+    const callRegistry = { sites: new Map<string, CallSite>(), next: 0, resources: namedResources };
 
     // ts normalises fileName to forward slashes; a caller on Windows will not
     // have. Comparing them raw lowers nothing and reports no error at all.
@@ -1546,6 +1656,10 @@ export function lowerProgram(
                 // about it the way an engine service does.
                 const named = node.arguments[1];
                 if (!named || !ts.isStringLiteral(named)) return;
+                // The name it answers to whatever its shape: a deferred call
+                // names its receiver this way, and a service has no shape.
+                if (binding) bindings.set(binding, named.text);
+                namedResources.add(named.text);
                 const shape = resourceShapeOf(node, named.text);
                 if (!shape) {
                     diagnostics.push({
@@ -1671,6 +1785,7 @@ export function lowerProgram(
                 const lowerer = new SystemLowerer(comps, bindings, consts, fns, fnFailures, events,
                     eventBindings, unpayloaded, moduleStates.get(sf) ?? null);
                 if (opts.collect) lowerer.collected = [];
+                lowerer.callRegistry = callRegistry;
                 const sys = lowerer.lower(name, params, fn);
                 const collected = lowerer.collected ?? [];
                 if (collected.length === 0) systems.push(sys);
@@ -1700,7 +1815,7 @@ export function lowerProgram(
     }
 
     return {
-        module: { systems, comps, fns, events, userResources }, diagnostics, seen, systemBindings, required,
+        module: { systems, comps, fns, events, userResources, calls: callRegistry.sites }, diagnostics, seen, systemBindings, required,
         moduleStates: [...moduleStates.values()],
         ...(opts.collect ? { refusals } : {}),
     };

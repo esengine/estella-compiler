@@ -33,7 +33,7 @@ import {
     type AbiHandshake, type AbiLayout, type FieldOffsets, type Leaf, type SysPlan,
 } from './abi';
 import {
-    BOOL, F64,
+    BOOL, F64, type CallSite,
     type CompShape, type EirFn, type EirModule, type EirSystem, type EirType, type Expr, type Local,
     type LeafEnc, type MathFn, type Place, type Stmt,
 } from './eir';
@@ -103,6 +103,11 @@ export interface CModule {
      * string already has it. The manifest carries this list for that.
      */
     readonly strings: readonly string[];
+    /**
+     * The deferred calls the emitted systems make, for the manifest: the host
+     * reads each record off its channel and makes the call this template says.
+     */
+    readonly calls: readonly CallSite[];
     /**
      * The handshake: what this module baked in about the ENGINE and about the
      * PROJECT, each so a loader can say which one moved.
@@ -536,10 +541,10 @@ function loopBound(stmts: readonly Stmt[], out: Set<number>): void {
     }
 }
 
-function hasEmit(stmts: readonly Stmt[]): boolean {
-    return stmts.some((s) => s.s === 'emit'
-        || (s.s === 'rowLoop' && hasEmit(s.body))
-        || (s.s === 'if' && (hasEmit(s.then) || hasEmit(s.otherwise))));
+function hasEmit(stmts: readonly Stmt[], only?: (s: Extract<Stmt, { s: 'emit' }>) => boolean): boolean {
+    return stmts.some((s) => (s.s === 'emit' && (!only || only(s)))
+        || (s.s === 'rowLoop' && hasEmit(s.body, only))
+        || (s.s === 'if' && (hasEmit(s.then, only) || hasEmit(s.otherwise, only))));
 }
 
 function zeroOf(t: EirType): string {
@@ -819,12 +824,14 @@ class Emitter {
         if (plan.queries.length > 0) {
             this.line(1, 'const EsQueryRows *es_queries = (const EsQueryRows *)ES_PTR(es_c->queries);');
         }
-        const usesRes = sys.params.some((p) => plan.slots.get(p.id)!.table === 'res' && reads.has(p.id));
+        const usesRes = sys.params.some((p) => plan.slots.get(p.id)?.table === 'res' && reads.has(p.id));
         if (usesRes) {
             this.line(1, 'const es_addr_t *es_resources = (const es_addr_t *)ES_PTR(es_c->resources);');
         }
-        const sends = plan.writers.length > 0 && hasEmit(sys.body);
-        const emits = hasEmit(sys.body) && plan.channels.length > plan.writers.length;
+        // A send is an event record (a deferred call is one); anything else on a
+        // channel is a command record, and only those need the command buffer.
+        const sends = plan.writers.length > 0 && hasEmit(sys.body, (e) => e.record === 'send');
+        const emits = plan.channels.length > plan.writers.length && hasEmit(sys.body, (e) => e.record !== 'send');
         if (emits) {
             this.line(1, 'EsCmd *es_cmd_buf = (EsCmd *)ES_PTR(es_c->cmdBuf);');
             this.line(1, 'const uint32_t es_cmd_cap = (uint32_t)es_c->cmdCap;');
@@ -842,8 +849,8 @@ class Emitter {
         // A resource base is one indirection, resolved once at entry rather than
         // per row: the host already put the address in the table.
         for (const p of sys.params) {
-            const slot = plan.slots.get(p.id)!;
-            if (slot.table !== 'res' || !reads.has(p.id)) continue;
+            const slot = plan.slots.get(p.id);
+            if (slot?.table !== 'res' || !reads.has(p.id)) continue;
             this.line(1, `unsigned char *${cName(p)} = ES_PTR(es_resources[${slot.slot}]);`);
         }
         this.declare(sys.locals.filter((l) => !bound.has(l.id)), reads, 1);
@@ -907,7 +914,10 @@ export function emitC(
 
     const manifest = emitManifest(systems, plans);
     const strings = stringsOf(module, systems);
-    const handshake = abiHandshake(module.comps, plans, addressBytes, strings);
+    const calls = plans.flatMap((p) => p.writers)
+        .map((w) => module.calls?.get(w.event))
+        .filter((c): c is CallSite => c !== undefined);
+    const handshake = abiHandshake(module.comps, plans, addressBytes, strings, calls);
     const contractWords = [
         ['es_module_contract_lo', handshake.moduleContract.slice(8)],
         ['es_module_contract_hi', handshake.moduleContract.slice(0, 8)],
@@ -971,6 +981,7 @@ export function emitC(
         link: LINK_UNIT,
         symbols: [...systems.map((s) => cSymbol(s.name)), ...contractWords.map(([name]) => name)],
         strings,
+        calls,
         handshake,
     };
 }

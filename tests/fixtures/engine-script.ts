@@ -26,7 +26,7 @@ export const vitalsSystem = defineSystem(
 export const overlaySystem = defineSystem(
     [ResMut(FixtureOverlay)],
     (overlay) => {
-        overlay.modify((o) => { o.enabled = !o.enabled; o.scale = o.scale * 2; });
+        overlay.modify((o: { enabled: boolean; scale: number }) => { o.enabled = !o.enabled; o.scale = o.scale * 2; });
     },
     { name: 'FixtureOverlayToggle' },
 );

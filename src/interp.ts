@@ -263,7 +263,7 @@ export function runSystemOn(sys: EirSystem, host: EirHost, fns: Fns = new Map())
     for (const p of sys.params) {
         if (p.type.k === 'query') frame.set(p.id, { args: p.type.args });
         else if (p.type.k === 'res') frame.set(p.id, host.resource(p.type.name));
-        else if (p.type.k === 'channel') frame.set(p.id, null);
+        else if (p.type.k === 'channel' || p.type.k === 'service') frame.set(p.id, null);
         // A reader is walked exactly like a one-component query, and the host
         // decides whether those rows come from entities or from a queue.
         else if (p.type.k === 'events') {
