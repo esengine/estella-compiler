@@ -28,8 +28,8 @@ import { dirname, sep } from 'node:path';
 import ts from 'typescript';
 import { engine, withAnyEngine } from './engine';
 import { moduleStateOf, type ModuleState } from './moduleState';
-import { analyzeModule, undefinedComparison } from './ranges';
-import { buildSsa } from './ssa';
+import { analyzeModule, undefinedComparison, undefinedText } from './ranges';
+import { buildSsa, type SsaFn } from './ssa';
 import {
     BOOL, ENTITY, F64, HOST_ENC, STR, STRING, VOID, type StrOp,
     type CompShape, type EirModule, type EirSystem, type EirType,
@@ -1227,8 +1227,7 @@ class SystemLowerer {
     /** `node` lowered when it is a string in a module function, else null; nothing is lowered twice. */
     private textOf(node: ts.Expression): Expr | null {
         if (!this.types) return null;
-        const t = this.types.checker.getTypeAtLocation(node);
-        if (!(t.flags & ts.TypeFlags.StringLike)) return null;
+        if (!stringLike(this.types.checker.getTypeAtLocation(node))) return null;
         const e = this.expr(node);
         return e.type.k === 'string' ? e : null;
     }
@@ -1323,7 +1322,8 @@ class SystemLowerer {
             && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken);
         let target: ts.Expression | null = unary ? (node as ts.PrefixUnaryExpression).operand
             : ts.isBinaryExpression(node) ? node.left : null;
-        while (target && ts.isParenthesizedExpression(target)) target = target.expression;
+        // `a[i]! += v`: under noUncheckedIndexedAccess the target is written with a `!`.
+        while (target && (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))) target = target.expression;
         if (!target || !ts.isElementAccessExpression(target)) return null;
         const arr = this.arrayLocal(target.expression);
         if (!arr) return null;
@@ -2294,11 +2294,21 @@ function refuseUndefinedComparisons(fns: Map<string, EirFn>, failures: Map<strin
     for (;;) {
         const ssa = new Map([...fns].map(([n, f]) => [n, buildSsa(f)]));
         const ranges = analyzeModule(ssa);
-        const refused = [...ssa].filter(([n, f]) => undefinedComparison(f, ranges.get(n)!) !== null).map(([n]) => n);
+        const why = (n: string, f: SsaFn): string | null => {
+            if (undefinedComparison(f, ranges.get(n)!) !== null) {
+                return 'compares two values that may both be a read from outside an array: '
+                    + 'JS has undefined === undefined, and the compiled NaN equals nothing';
+            }
+            if (undefinedText(f, ranges.get(n)!) !== null) {
+                return 'gives a string operation a value that may be a read from outside an array: '
+                    + 'JS writes undefined as "undefined" and takes it as no end, where the compiled NaN is "NaN" and 0';
+            }
+            return null;
+        };
+        const refused = [...ssa].flatMap(([n, f]) => { const w = why(n, f); return w ? [[n, w] as const] : []; });
         if (refused.length === 0) return;
-        for (const n of refused) {
-            failures.set(n, 'compares two values that may both be a read from outside an array: '
-                + 'JS has undefined === undefined, and the compiled NaN equals nothing');
+        for (const [n, w] of refused) {
+            failures.set(n, w);
             fns.delete(n);
         }
         // A caller of one left out cannot be compiled either.
@@ -2321,13 +2331,19 @@ function refuseUndefinedComparisons(fns: Map<string, EirFn>, failures: Map<strin
  * those or such objects. Shapes are structural, as TypeScript's are: one
  * StructDef per distinct set of fields, named after the first type seen with it.
  */
+/** A string, or a union of them: `c ? 'a' : 'b'` has the type `'a' | 'b'`. */
+function stringLike(t: ts.Type): boolean {
+    if (t.flags & ts.TypeFlags.StringLike) return true;
+    return t.isUnion() && t.types.every((u) => (u.flags & ts.TypeFlags.StringLike) !== 0);
+}
+
 function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     const structs = new Map<string, StructDef>();
     const byKey = new Map<string, string>();
     const of = (t: ts.Type, depth = 0): EirType | null => {
         if (t.flags & ts.TypeFlags.NumberLike) return F64;
         if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
-        if (t.flags & ts.TypeFlags.StringLike) return depth === 0 ? STRING : null;
+        if (stringLike(t)) return depth === 0 ? STRING : null;
         if (!(t.flags & ts.TypeFlags.Object) || depth > 8) return null;
         if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return null;
         const props = checker.getPropertiesOfType(t);

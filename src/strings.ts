@@ -57,8 +57,18 @@ static inline void es_release(es_str *s) {
     if (s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_STR_FREED(); free(s); }
 }
 
-/* A new string of len units, its count 1, its units to be written once. */
-static inline es_str *es_str_alloc(uint32_t len) {
+/* A statement's own string, released if the statement made it. */
+static inline void es_release_made(es_str *s) { if (s) es_release(s); }
+
+/* A new string of len units, its count 1, its units to be written once.
+   Kept out of line: a compiler that follows the fresh block into every
+   caller cannot always see each unit written before it is read, and warns. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, unused))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static es_str *es_str_alloc(uint32_t len) {
     es_str *s = (es_str *)malloc(sizeof(es_str) + (size_t)len * 2u + 2u);
     if (!s) abort();
     s->rc = 1;
@@ -90,6 +100,8 @@ static inline es_str *es_concat(es_str *a, es_str *b) {
 /* Units [from, to) of s, a new string unless it is all of s or none. */
 static inline es_str *es_sub(es_str *s, uint32_t from, uint32_t to) {
     es_str *r;
+    /* Callers clamp to len already; said again here, the compiler sees no copy past the end. */
+    if (to > s->len) to = s->len;
     if (from >= to) return ES_STR_STATIC(es_str_empty);
     if (from == 0 && to == s->len) return es_retain(s);
     r = es_str_alloc(to - from);
@@ -100,8 +112,15 @@ static inline es_str *es_sub(es_str *s, uint32_t from, uint32_t to) {
 static inline es_str *es_bool_str(int b) { return b ? ES_STR_STATIC(es_str_true) : ES_STR_STATIC(es_str_false); }
 
 /* Number::toString: the fewest digits that read back as x, the nearest of
-   them; then JS's plain, fraction or exponent form. printf rounds correctly,
-   so the first precision that strtod reads back as x is the answer. */
+   them; then JS's plain, fraction or exponent form. At each precision printf
+   gives the nearest digits. When those do not read back, one step up or down
+   in the last digit still may: x = 2^-24 is a tie at 16 digits, printf rounds
+   it to the even ...062, and only ...063 reads back. */
+static inline int es_digits_back(unsigned long long d, int e10, double m) {
+    char b[40];
+    snprintf(b, sizeof b, "%llue%d", d, e10);
+    return strtod(b, NULL) == m;
+}
 static inline es_str *es_num_str(double x) {
     char buf[64], digits[24], out[48];
     int nd = 0, p, i, k, n, e;
@@ -112,11 +131,31 @@ static inline es_str *es_num_str(double x) {
     if (isinf(x)) return x > 0 ? es_ascii("Infinity", 8) : es_ascii("-Infinity", 9);
     m = x < 0 ? -x : x;
     for (p = 1; p <= 17; p++) {
+        unsigned long long d = 0, lo = 1;
         snprintf(buf, sizeof buf, "%.*e", p - 1, m);
-        if (strtod(buf, NULL) == m) break;
+        if (strtod(buf, NULL) == m) {
+            for (i = 0; buf[i] && buf[i] != 'e'; i++) if (buf[i] >= '0' && buf[i] <= '9') digits[nd++] = buf[i];
+            e = atoi(buf + i + 1);
+            break;
+        }
+        for (i = 0; buf[i] && buf[i] != 'e'; i++) if (buf[i] >= '0' && buf[i] <= '9') d = d * 10u + (unsigned)(buf[i] - '0');
+        e = atoi(buf + i + 1);
+        for (i = 1; i < p; i++) lo *= 10u;
+        /* d has p digits, d * 10^(e-p+1) the value; its neighbours, kept at p digits. */
+        if (es_digits_back(d + 1u, e - p + 1, m)) d += 1u;
+        else if (d > 1u && es_digits_back(d - 1u, e - p + 1, m)) d -= 1u;
+        else continue;
+        /* A step past 9...9 is one digit more (10...0), a step under 10...0 one less (9...9). */
+        if (d >= lo * 10u) e += 1;
+        else if (d < lo) e -= 1;
+        {
+            char t[24];
+            int n2 = snprintf(t, sizeof t, "%llu", d);
+            for (i = 0; i < n2; i++) digits[nd++] = t[i];
+            while (nd > 1 && digits[nd - 1] == '0') nd--;
+        }
+        break;
     }
-    for (i = 0; buf[i] && buf[i] != 'e'; i++) if (buf[i] >= '0' && buf[i] <= '9') digits[nd++] = buf[i];
-    e = atoi(buf + i + 1);
     k = nd;
     n = e + 1;
     if (x < 0) out[o++] = '-';

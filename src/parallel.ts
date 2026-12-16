@@ -66,6 +66,8 @@ export function parallelLoop(
     let ok = true;
     const expr = (e: Expr): void => {
         if (!ok) return;
+        // A string's count is not atomic: no thread may share one, read, written or made.
+        if (e.type.k === 'string') { ok = false; return; }
         switch (e.e) {
             case 'call':
                 if (e.target.k === 'fn') {
@@ -74,7 +76,6 @@ export function parallelLoop(
                 }
                 e.args.forEach(expr);
                 break;
-            // A string's count is not atomic: no thread may share one.
             case 'object': case 'text': case 'strop': ok = false; break;
             case 'index':
                 if (e.arr.p !== 'local') { ok = false; break; }
@@ -176,6 +177,8 @@ export function parallelRows(s: Stmt & { s: 'rowLoop' }): ParallelRows | null {
     let ok = true;
     const expr = (e: Expr): void => {
         if (!ok) return;
+        // A string's count is not atomic: no thread may share one, read, written or made.
+        if (e.type.k === 'string') { ok = false; return; }
         switch (e.e) {
             case 'call': if (e.target.k === 'fn') ok = false; else e.args.forEach(expr); break;
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;

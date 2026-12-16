@@ -61,7 +61,9 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   constructor does. The two agree everywhere but in `===`/`!==` (undefined
   equals itself, NaN does not), so comparing two values that may both be such a
   read — as the range analysis decides, a parameter included when some call
-  passes it one — is refused; a function that returns one returns NaN;
+  passes it one — is refused, and so is a string operation that may write one
+  (JS writes "undefined") or take one as `slice`'s, `substring`'s or
+  `endsWith`'s end (JS reads no end); a function that returns one returns NaN;
 - objects of numbers, booleans and such objects, held by reference as JS holds
   them (a parameter is `Shape *`). A new object stands only where nothing else
   can hold it yet — a `const`'s value, a `return`, a field of another new
@@ -79,6 +81,11 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   lets go of one with `es_str_drop`. `s[i]` and `repeat` are refused, and a
   parallel loop takes no string;
 - `x!`, `x satisfies T`, and `x as T` where `T` is already `x`'s type.
+
+Operands are taken in JS's order, left to right. C leaves most of that order
+open, so where an operand calls a function that may write an array, an object
+or the module's state, the operands before it are held in temps first; a
+string is made only where JS makes it, never in a branch not taken.
 
 Not yet: arrays of objects, closures, classes, allocation (`new`).
 
@@ -184,8 +191,9 @@ pnpm typecheck
 - `module.test.ts` — the language layer with no engine: each export run as TypeScript, through the interpreter and as C, bit for bit.
 - `ssa.test.ts` — the SSA, run by its own interpreter, answers as the EIR interpreter does;
 - `ranges.test.ts` — every value a run makes lies in the range the analysis gave it;
-- `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), every function run the three ways; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
-- `text.test.ts` — strings, the three ways by code unit over inputs with surrogate pairs, lone halves and CJK, with no string left alive (`-DES_STR_COUNT`), and `String(x)` digit for digit where its rules turn;
-- `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does;
+- `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), half of them with strings, every function run the three ways, no string left alive; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
+- `text.test.ts` — strings, the three ways by code unit over inputs with surrogate pairs, lone halves and CJK, with no string left alive (`-DES_STR_COUNT`), and `String(x)` digit for digit over every power of two, random doubles and the ties where printf's rounding does not read back;
+- `order.test.ts` — operands, arguments, object fields and a store's index and value taken in JS's order when a call writes what the others read;
+- `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does, and one starting below 0 writes nothing before its array;
 - `build.test.ts` — `estella-compile`: the C builds clean, and the wasm wrapper answers as the TypeScript for every export (`$EMCC` or emcc on `PATH`);
 - `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.

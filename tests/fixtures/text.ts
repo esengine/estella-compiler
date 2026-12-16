@@ -97,3 +97,13 @@ export function numbersInText(a: number): number {
     const t = `${a}`;
     return t.length + (t.indexOf('e') >= 0 ? 100 : 0) + (t.indexOf('.') >= 0 ? 1000 : 0);
 }
+
+/** A loop that only reads and writes a string local: still never on threads, a string's count is not atomic. */
+export function lastPick(a: Float64Array, s: string): number {
+    for (let i = 0; i < a.length; i++) {
+        a[i] = a[i]! * 2;
+        let pick: string = s;
+        pick = a[i]! > 4 ? s : pick;
+    }
+    return a.length;
+}

@@ -355,6 +355,9 @@ static inline int es_disjoint(const void *a, size_t an, const void *b, size_t bn
     return p + an <= q || q + bn <= p;
 }
 /* A speculated local's guard: a whole number within 2^52, never NaN or -0. */
+/* A length as an int64: through a function, so comparing it with a constant
+   it cannot equal (a.length === -1) is no -Wtype-limits warning but false. */
+static inline int64_t es_len64(uint32_t n) { return (int64_t)n; }
 static inline int es_guard_whole(double x) {
     return x >= -4503599627370496.0 && x <= 4503599627370496.0 && (double)(int64_t)x == x && !(x == 0.0 && signbit(x));
 }
@@ -820,9 +823,10 @@ class Emitter {
     private counters = 0;
     /** Emitting the body of a parallel loop, or the serial loop beside it: no loop in it is made parallel. */
     private inParallel = false;
-    /** The current statement's own strings, released when it is done; and where its lines go. */
+    /** The current statement's own strings, released when it is done. */
     private temps: string[] = [];
-    private curIndent = 0;
+    /** What the current statement declares before its first line: those strings, and the values it holds in order. */
+    private decls: string[] = [];
     /** The module function's string locals, released before it returns. */
     private stringLocals: readonly Local[] = [];
     /** String literals by text, as the statics the module defines: shared across its functions. */
@@ -868,7 +872,7 @@ class Emitter {
             return typeof v === 'number' && Number.isInteger(v) && Math.abs(v) <= 2 ** 53 && !Object.is(v, -0) ? `${v}LL` : null;
         }
         if (e.e === 'read') return e.place.p === 'local' && this.intLocal(e.place.id) ? this.lname(e.place.id) : null;
-        if (e.e === 'len') return `((int64_t)${this.arrayOf(e.arr).name}_len)`;
+        if (e.e === 'len') return `es_len64(${this.arrayOf(e.arr).name}_len)`;
         const r = this.view?.range(e);
         if (!r || !wholeRange(r)) return null;
         if (e.e === 'neg') {
@@ -899,12 +903,65 @@ class Emitter {
         return `ES_STR_STATIC(${name})`;
     }
 
-    /** A string the current statement made, held until it is done. */
+    /**
+     * A string the current statement made, held until it is done. Made where
+     * it stands, so it is made only when JS would make it (not in a branch
+     * not taken) and in JS's order; NULL until then, and released if made.
+     */
     private tempOwned(owned: string): string {
         const t = `es_s${this.counters++}`;
-        this.line(this.curIndent, `es_str *${t} = ${owned};`);
+        this.decls.push(`es_str *${t} = NULL;`);
         this.temps.push(t);
-        return t;
+        return `(${t} = ${owned})`;
+    }
+
+    /** Whether `e` calls a function that may write memory: an array, an object, the module's state. */
+    private writes(e: Expr): boolean {
+        let found = false;
+        JSON.stringify(e, (_k, v: unknown) => {
+            const c = v as { e?: string; target?: { k: string; name?: string } } | null;
+            if (c && c.e === 'call' && c.target?.k === 'fn' && !this.pure.has(c.target.name!)) found = true;
+            return found ? undefined : v;
+        });
+        return found;
+    }
+
+    /** Whether nothing a call does can change `e`'s value: it reads only locals, which no callee reaches. */
+    private stable(e: Expr): boolean {
+        switch (e.e) {
+            case 'const': case 'text': case 'str': case 'len': return true;
+            case 'read': return e.place.p === 'local' && e.type.k !== 'struct';
+            case 'neg': case 'not': return this.stable(e.v);
+            case 'bin': case 'logic': return this.stable(e.l) && this.stable(e.r);
+            case 'select': return this.stable(e.cond) && this.stable(e.then) && this.stable(e.otherwise);
+            case 'strop': return e.args.every((a) => this.stable(a));
+            case 'call': return e.target.k === 'math' && e.args.every((a) => this.stable(a));
+            default: return false;
+        }
+    }
+
+    /**
+     * Operands in JS's order. C leaves the order of a call's arguments and of
+     * most operators' operands open; when one of them calls something that
+     * may write memory, each before the last that it could change, or that
+     * could change it, is held in a temp first, by C's comma, in order.
+     * `show` gives an operand's C from its own C (or the temp's).
+     */
+    private ordered(parts: readonly Expr[], show: (c: string, e: Expr, k: number) => string): { pre: string[]; vals: string[] } {
+        const pre: string[] = [];
+        if (!parts.some((p) => this.writes(p))) return { pre, vals: parts.map((p, k) => show(this.expr(p), p, k)) };
+        const vals = parts.map((p, k) => {
+            if (k === parts.length - 1 || this.stable(p) || p.type.k === 'array' || p.type.k === 'struct') return show(this.expr(p), p, k);
+            const h = `es_h${this.counters++}`;
+            this.decls.push(p.type.k === 'string' ? `es_str *${h} = NULL;` : `${decl(cType(p.type), h)} = 0;`);
+            pre.push(`${h} = ${this.expr(p)}`);
+            return show(h, p, k);
+        });
+        return { pre, vals };
+    }
+
+    private static seq(pre: readonly string[], body: string): string {
+        return pre.length === 0 ? body : `(${pre.join(', ')}, ${body})`;
     }
 
     /** `e` as a string borrowed until the end of the current statement. */
@@ -926,20 +983,22 @@ class Emitter {
             case 'read': case 'select': return `es_retain(${this.strBorrow(e)})`;
             case 'call':
                 if (e.target.k !== 'fn') break;
-                return `${cFn(e.target.name)}(${this.callArgs(e)})`;
+                return this.callOf(e);
             case 'strop': {
-                const a = e.args;
-                switch (e.op) {
-                    case 'concat': return `es_concat(${this.strBorrow(a[0]!)}, ${this.strBorrow(a[1]!)})`;
-                    case 'fromNumber': return `es_num_str(${num(a[0]!)})`;
-                    case 'fromBool': return `es_bool_str(${coerce(this.expr(a[0]!), a[0]!.type, BOOL)})`;
-                    case 'fromCharCode':
-                        return a.length === 0 ? 'ES_STR_STATIC(es_str_empty)' : `es_from_codes((const double[]){ ${a.map(num).join(', ')} }, ${a.length}u)`;
-                    case 'charAt': return `es_char_at(${this.strBorrow(a[0]!)}, ${num(a[1]!)})`;
-                    case 'slice': case 'substring':
-                        return `es_${e.op}(${this.strBorrow(a[0]!)}, ${num(a[1]!)}, ${a.length > 2 ? 1 : 0}, ${a.length > 2 ? num(a[2]!) : '0.0'})`;
-                    default: break;
-                }
+                const { pre, vals: a } = this.strArgs(e);
+                const n = e.args.length;
+                const made = ((): string | null => {
+                    switch (e.op) {
+                        case 'concat': return `es_concat(${a[0]}, ${a[1]})`;
+                        case 'fromNumber': return `es_num_str(${a[0]})`;
+                        case 'fromBool': return `es_bool_str(${a[0]})`;
+                        case 'fromCharCode': return n === 0 ? 'ES_STR_STATIC(es_str_empty)' : `es_from_codes((const double[]){ ${a.join(', ')} }, ${n}u)`;
+                        case 'charAt': return `es_char_at(${a[0]}, ${a[1]})`;
+                        case 'slice': case 'substring': return `es_${e.op}(${a[0]}, ${a[1]}, ${n > 2 ? 1 : 0}, ${n > 2 ? a[2] : '0.0'})`;
+                        default: return null;
+                    }
+                })();
+                if (made) return Emitter.seq(pre, made);
                 break;
             }
             default: break;
@@ -947,33 +1006,56 @@ class Emitter {
         throw new Error(`codegen: ${e.e} does not make a string`);
     }
 
-    /** A string operation that answers a number or a boolean. */
-    private strValue(e: Expr & { e: 'strop' }): string {
-        const a = e.args;
-        const num = (x: Expr): string => coerce(this.expr(x), x.type, F64);
-        const opt = (i: number): string => (a.length > i ? `1, ${num(a[i]!)}` : '0, 0.0');
-        switch (e.op) {
-            case 'length': return `es_str_len(${this.strBorrow(a[0]!)})`;
-            case 'charCodeAt': return `es_char_code_at(${this.strBorrow(a[0]!)}, ${num(a[1]!)})`;
-            case 'indexOf': return `es_index_of(${this.strBorrow(a[0]!)}, ${this.strBorrow(a[1]!)}, ${opt(2)})`;
-            case 'lastIndexOf': return `es_last_index_of(${this.strBorrow(a[0]!)}, ${this.strBorrow(a[1]!)}, ${opt(2)})`;
-            case 'includes': return `(es_index_of(${this.strBorrow(a[0]!)}, ${this.strBorrow(a[1]!)}, ${opt(2)}) >= 0.0)`;
-            case 'startsWith': return `es_starts_with(${this.strBorrow(a[0]!)}, ${this.strBorrow(a[1]!)}, ${opt(2)})`;
-            case 'endsWith': return `es_ends_with(${this.strBorrow(a[0]!)}, ${this.strBorrow(a[1]!)}, ${opt(2)})`;
-            case 'eq': return `es_str_eq(${this.strBorrow(a[0]!)}, ${this.strBorrow(a[1]!)})`;
-            case 'ne': return `(!es_str_eq(${this.strBorrow(a[0]!)}, ${this.strBorrow(a[1]!)}))`;
-            case 'lt': case 'le': case 'gt': case 'ge': {
-                const op = { lt: '<', le: '<=', gt: '>', ge: '>=' }[e.op];
-                return `(es_str_cmp(${this.strBorrow(a[0]!)}, ${this.strBorrow(a[1]!)}) ${op} 0)`;
-            }
-            default: throw new Error(`codegen: '${e.op}' makes a string`);
-        }
+    /** A string operation's arguments in order: strings borrowed, numbers as doubles, booleans as ints. */
+    private strArgs(e: Expr & { e: 'strop' }): { pre: string[]; vals: string[] } {
+        return this.ordered(e.args, (c, x) => (x.type.k === 'string' ? c : x.type.k === 'bool' ? coerce(c, x.type, BOOL) : coerce(c, x.type, F64)));
     }
 
-    /** Release the current statement's strings, now. */
+    /** A string operation that answers a number or a boolean. */
+    private strValue(e: Expr & { e: 'strop' }): string {
+        const { pre, vals: a } = this.strArgs(e);
+        const opt = (i: number): string => (a.length > i ? `1, ${a[i]}` : '0, 0.0');
+        const body = ((): string => {
+            switch (e.op) {
+                case 'length': return `es_str_len(${a[0]})`;
+                case 'charCodeAt': return `es_char_code_at(${a[0]}, ${a[1]})`;
+                case 'indexOf': return `es_index_of(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'lastIndexOf': return `es_last_index_of(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'includes': return `(es_index_of(${a[0]}, ${a[1]}, ${opt(2)}) >= 0.0)`;
+                case 'startsWith': return `es_starts_with(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'endsWith': return `es_ends_with(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'eq': return `es_str_eq(${a[0]}, ${a[1]})`;
+                case 'ne': return `(!es_str_eq(${a[0]}, ${a[1]}))`;
+                case 'lt': case 'le': case 'gt': case 'ge': {
+                    const op = { lt: '<', le: '<=', gt: '>', ge: '>=' }[e.op];
+                    return `(es_str_cmp(${a[0]}, ${a[1]}) ${op} 0)`;
+                }
+                default: throw new Error(`codegen: '${e.op}' makes a string`);
+            }
+        })();
+        return Emitter.seq(pre, body);
+    }
+
+    /** Release the current statement's strings, the ones it made, now. */
     private releaseTemps(indent: number): void {
-        for (const t of this.temps) this.line(indent, `es_release(${t});`);
+        for (const t of this.temps) this.line(indent, `es_release_made(${t});`);
         this.temps = [];
+    }
+
+    /** Lines whose strings and held values are their own: declared before them, released after. */
+    private scoped(indent: number, emit: () => void): void {
+        const outer = [this.temps, this.decls] as const;
+        this.temps = [];
+        this.decls = [];
+        const mark = this.lines.length;
+        emit();
+        this.releaseTemps(indent);
+        // Only the temps the lines use: an expression built and set aside (an index tried one way, then
+        // written another) leaves temps nothing reads.
+        const body = this.lines.slice(mark).join('\n');
+        const used = this.decls.filter((d) => new RegExp(`\\b${/(es_[a-z]\d+) =/.exec(d)![1]}\\b`).test(body));
+        if (used.length > 0) this.lines.splice(mark, 0, ...used.map((d) => `${'    '.repeat(indent)}${d}`));
+        [this.temps, this.decls] = outer;
     }
 
     /** What a write gives local `l`: an int64 local takes the int64 expression, or the double's exact value. */
@@ -1002,13 +1084,15 @@ class Emitter {
         const t = `es_t${this.counters++}`;
         const ie = this.intExpr(value);
         const B = `${GUARD_BOUND}LL`;
+        // The value first: the strings it makes are the statement's, declared outside the block.
+        const dv = ie ? '' : coerce(this.expr(value), value.type, F64);
         this.line(indent, '{');
         if (ie) {
             this.line(indent + 1, `int64_t ${t} = ${ie};`);
             this.line(indent + 1, `if (!(${t} >= -${B} && ${t} <= ${B})) { ${this.deopt(st)} }`);
             this.line(indent + 1, `${this.lname(l.id)} = ${t};`);
         } else {
-            this.line(indent + 1, `double ${t} = ${coerce(this.expr(value), value.type, F64)};`);
+            this.line(indent + 1, `double ${t} = ${dv};`);
             this.line(indent + 1, `if (!es_guard_whole(${t})) { ${this.deopt(st)} }`);
             this.line(indent + 1, `${this.lname(l.id)} = (int64_t)${t};`);
         }
@@ -1021,7 +1105,7 @@ class Emitter {
         if (!label) { label = `es_deopt${this.deopts.size}`; this.deopts.set(st, label); }
         const back = [...this.spec!.speculated].filter((id) => !this.moved.has(id))
             .map((id) => `${cName(this.local(id))} = (double)${cName(this.local(id))}_s;`);
-        return `${[...back, ...this.temps.map((t) => `es_release(${t});`)].join(' ')} goto ${label};`;
+        return `${[...back, ...this.temps.map((t) => `es_release_made(${t});`)].join(' ')} goto ${label};`;
     }
 
     /** An access proved inside its array, or indexed by an int64, need not test the index as a double. */
@@ -1104,12 +1188,8 @@ class Emitter {
             // its strings released before the body can break or return.
             const c = `es_c${this.counters++}`;
             this.line(indent, 'while (1) {');
-            const outer = [this.temps, this.curIndent] as const;
-            this.temps = [];
-            this.curIndent = indent + 1;
-            this.line(indent + 1, `int ${c} = ${coerce(this.expr(s.cond), s.cond.type, BOOL)};`);
-            this.releaseTemps(indent + 1);
-            [this.temps, this.curIndent] = outer;
+            this.line(indent + 1, `int ${c};`);
+            this.scoped(indent + 1, () => this.line(indent + 1, `${c} = ${coerce(this.expr(s.cond), s.cond.type, BOOL)};`));
             this.line(indent + 1, `if (!${c}) break;`);
             this.stmts(s.body, indent + 1);
             this.line(indent, '}');
@@ -1314,8 +1394,9 @@ class Emitter {
         const counted = countedLoop(s, (index) => !!this.view?.insideIndex.has(index));
         const ranges: string[] = [];
         if (counted) {
+            // Every pass's lowest index is in the array too: a loop may start below 0 (for (i = -6; ...)).
             const least = Math.min(...[...counted.uses.values()].map((u) => u.min));
-            if (least < 0) ranges.push(`${lo} + ${least}LL >= 0`);
+            if (counted.uses.size > 0) ranges.push(`${lo} + ${least}LL >= 0`);
             for (const [id, u] of counted.uses) ranges.push(`${top} + ${u.max}LL <= (int64_t)${arrays(id)}_len`);
         }
         const min = par.nested ? 'ES_PARALLEL_MIN_NESTED' : 'ES_PARALLEL_MIN';
@@ -1360,17 +1441,30 @@ class Emitter {
     }
 
     /** `{ .x = 1.0, .pos = { ... } }` — the fields in the shape's order, nested literals as braces. */
-    private objectFields(e: Expr & { e: 'object' }): string {
-        const fields = e.fields.map(([k, v]) => `.${cField(k)} = ${v.e === 'object' ? this.objectFields(v) : this.expr(v)}`);
-        return `{ ${fields.join(', ')} }`;
+    private objectFields(e: Expr & { e: 'object' }): { pre: string[]; braces: string } {
+        // The values in the order written, as JS takes them; C's braces take them in any.
+        const leaves: Expr[] = [];
+        const walk = (o: Expr & { e: 'object' }): void => { for (const [, v] of o.fields) if (v.e === 'object') walk(v); else leaves.push(v); };
+        walk(e);
+        const { pre, vals } = this.ordered(leaves, (c) => c);
+        let k = 0;
+        const braces = (o: Expr & { e: 'object' }): string =>
+            `{ ${o.fields.map(([f, v]) => `.${cField(f)} = ${v.e === 'object' ? braces(v) : vals[k++]!}`).join(', ')} }`;
+        return { pre, braces: braces(e) };
     }
 
     /** A call's arguments in C: an array is its address and its length; `out` is where an object it makes goes. */
-    private callArgs(e: Expr & { e: 'call' }, out?: string): string {
-        const args = e.args.map((a) => (a.type.k === 'array' && a.e === 'read'
-            ? `${this.arrayOf(a.place).name}, ${this.arrayOf(a.place).name}_len` : this.expr(a)));
-        if (out) args.push(out);
-        return args.join(', ');
+
+    private callParts(e: Expr & { e: 'call' }): { pre: string[]; vals: string[] } {
+        return this.ordered(e.args, (c, a) => (a.type.k === 'array' && a.e === 'read'
+            ? `${this.arrayOf(a.place).name}, ${this.arrayOf(a.place).name}_len` : c));
+    }
+
+    /** A call to a module function, its arguments in JS's order; `out` is where an object it makes goes. */
+    private callOf(e: Expr & { e: 'call' }, out?: string): string {
+        const { pre, vals } = this.callParts(e);
+        if (out) vals.push(out);
+        return Emitter.seq(pre, `${cFn((e.target as { name: string }).name)}(${vals.join(', ')})`);
     }
 
     /** The array local a place names, with its C name; its length is `<name>_len`. */
@@ -1408,7 +1502,10 @@ class Emitter {
             case 'len':
                 return `((double)${this.arrayOf(e.arr).name}_len)`;
             case 'object':
-                return `((${structC((e.type as { name: string }).name)})${this.objectFields(e)})`;
+            {
+                const { pre, braces } = this.objectFields(e);
+                return Emitter.seq(pre, `((${structC((e.type as { name: string }).name)})${braces})`);
+            }
             case 'text':
                 throw new Error('codegen: a string literal outside strBorrow');
             case 'svc': {
@@ -1430,6 +1527,11 @@ class Emitter {
                     + `${coerce(this.expr(e.then), e.then.type, e.type)} : `
                     + `${coerce(this.expr(e.otherwise), e.otherwise.type, e.type)})`;
             case 'bin': {
+                if (this.writes(e.l) || this.writes(e.r)) {
+                    const { pre, vals: [l, r] } = this.ordered([e.l, e.r], (c, x) => coerce(c, x.type, F64));
+                    const bit = BIT_C[e.op as BitOp];
+                    return Emitter.seq(pre, e.op === '%' ? `es_rem(${l}, ${r})` : bit ? `${bit}(${l}, ${r})` : `(${l} ${e.op} ${r})`);
+                }
                 if (['<', '<=', '>', '>=', '==', '!='].includes(e.op)) {
                     const il = this.intExpr(e.l);
                     const ir = il ? this.intExpr(e.r) : null;
@@ -1455,13 +1557,13 @@ class Emitter {
             }
             case 'call': {
                 if (e.target.k === 'math') {
-                    const args = e.args.map((a) => coerce(this.expr(a), a.type, F64));
-                    return `${MATH_C[e.target.fn]}(${args.join(', ')})`;
+                    const { pre, vals } = this.ordered(e.args, (c, a) => coerce(c, a.type, F64));
+                    return Emitter.seq(pre, `${MATH_C[e.target.fn]}(${vals.join(', ')})`);
                 }
                 // The frontend matched each argument's type to its parameter's,
                 // so a boolean goes over as the int it is and not as a double,
                 // and an array as its address and its length.
-                return `${cFn(e.target.name)}(${this.callArgs(e)})`;
+                return this.callOf(e);
             }
         }
     }
@@ -1473,12 +1575,7 @@ class Emitter {
     private stmt(s: Stmt, indent: number): void {
         const landing = this.landings?.get(s);
         if (landing) this.line(indent, `${landing}:;`);
-        const outer = [this.temps, this.curIndent] as const;
-        this.temps = [];
-        this.curIndent = indent;
-        this.stmtBody(s, indent);
-        this.releaseTemps(indent);
-        [this.temps, this.curIndent] = outer;
+        this.scoped(indent, () => this.stmtBody(s, indent));
     }
 
     private stmtBody(s: Stmt, indent: number): void {
@@ -1493,7 +1590,7 @@ class Emitter {
                     // A new object lives in this function's own storage for it.
                     const store = `${cName(l)}_st`;
                     if (s.value.e === 'object') this.line(indent, `${store} = ${this.expr(s.value)};`);
-                    else this.line(indent, `${cFn((s.value.target as { name: string }).name)}(${this.callArgs(s.value, `&${store}`)});`);
+                    else this.line(indent, `${this.callOf(s.value, `&${store}`)};`);
                     this.line(indent, `${cName(l)} = &${store};`);
                     break;
                 }
@@ -1510,7 +1607,7 @@ class Emitter {
                 if (s.value?.type.k === 'struct') {
                     // Into the caller's storage: the object is new, so the copy is it.
                     if (s.value.e === 'call') {
-                        this.line(indent, `${cFn((s.value.target as { name: string }).name)}(${this.callArgs(s.value, 'es_out')});`);
+                        this.line(indent, `${this.callOf(s.value, 'es_out')};`);
                     } else if (s.value.e === 'object') {
                         this.line(indent, `*es_out = ${this.expr(s.value)};`);
                     } else {
@@ -1519,19 +1616,17 @@ class Emitter {
                     this.line(indent, 'return;');
                     break;
                 }
-                if (this.stringLocals.length > 0 || this.temps.length > 0 || s.value?.type.k === 'string') {
-                    // The answer first, then every string this function holds let go.
+                // The answer first (the strings it makes are made by now), then every string this function holds let go.
+                const value = !s.value ? null : s.value.type.k === 'string' ? this.strOwned(s.value) : this.expr(s.value);
+                if (this.stringLocals.length > 0 || this.temps.length > 0) {
                     const r = `es_r${this.counters++}`;
-                    if (s.value) {
-                        const t = s.value.type.k === 'string' ? 'es_str *' : cType(s.value.type);
-                        this.line(indent, `${decl(t, r)} = ${s.value.type.k === 'string' ? this.strOwned(s.value) : this.expr(s.value)};`);
-                    }
+                    if (s.value) this.line(indent, `${decl(s.value.type.k === 'string' ? 'es_str *' : cType(s.value.type), r)} = ${value};`);
                     this.releaseTemps(indent);
                     for (const l of this.stringLocals) this.line(indent, `es_release(${cName(l)});`);
                     this.line(indent, s.value ? `return ${r};` : 'return;');
                     break;
                 }
-                this.line(indent, s.value ? `return ${this.expr(s.value)};` : 'return;');
+                this.line(indent, value !== null ? `return ${value};` : 'return;');
                 break;
             // A row loop IS the C for-loop, so these need no translation.
             case 'continue': this.line(indent, 'continue;'); break;
@@ -1602,8 +1697,9 @@ class Emitter {
                     this.line(indent, `es_stk_${a.elem}(${a.name}, ${a.name}_len, ${x.at}, ${coerce(this.expr(v), v.type, F64)});`);
                     break;
                 }
-                this.line(indent, `es_st_${a.elem}(${a.name}, ${a.name}_len, `
-                    + `${coerce(this.expr(s.index), s.index.type, F64)}, ${coerce(this.expr(s.value), s.value.type, F64)});`);
+                // JS takes the index before the value: `a[g()] = f()` calls g first.
+                const { pre, vals: [at, val] } = this.ordered([s.index, s.value], (c, x) => coerce(c, x.type, F64));
+                this.line(indent, `${Emitter.seq(pre, `es_st_${a.elem}(${a.name}, ${a.name}_len, ${at}, ${val})`)};`);
                 break;
             }
             case 'if': {

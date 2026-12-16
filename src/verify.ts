@@ -422,7 +422,7 @@ export function verifyFn(
 ): VerifyError[] {
     const v = new Verifier({ name: fn.name, params: fn.params, locals: fn.locals, body: fn.body }, new Map(), fns, fn.ret, structs);
     for (const p of fn.params) {
-        if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
+        if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct' && p.type.k !== 'string') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
     }
     for (const s of fn.body) v.stmt(s);
     return v.errors;

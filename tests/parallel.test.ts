@@ -25,6 +25,10 @@ const SOURCE = `export function shift(dst: Float64Array, src: Float64Array): num
     for (let i = 0; i < dst.length; i++) dst[i] = src[i] * 2 + 1;
     return dst.length;
 }
+export function fromBelow(a: Float64Array): number {
+    for (let i = -3; i < a.length; i++) a[i] = a[i] * 2 + 1;
+    return a.length;
+}
 `;
 
 const N = 200_000;
@@ -56,7 +60,7 @@ describe('a parallel loop over two views of one buffer', () => {
             writeFileSync(file, SOURCE);
             return file;
         })()]);
-        const c = emitModuleC(lowered.fns, ['shift']);
+        const c = emitModuleC(lowered.fns, ['shift', 'fromBelow']);
         expect(c.source).toContain('#pragma omp parallel for');
         const dir = mkdtempSync(join(tmpdir(), 'estella-par-'));
         writeFileSync(join(dir, 'estella_lang.h'), c.header);
@@ -77,6 +81,14 @@ int main(int argc, char **argv) {
     double *buf = malloc((n + 1) * sizeof *buf), *dst = malloc(n * sizeof *dst);
     int overlap = argc > 1 && strcmp(argv[1], "overlap") == 0;
     for (i = 0; i <= n; i++) buf[i] = (double)((int)(i % 7) - 3);
+    if (argc > 1 && strcmp(argv[1], "below") == 0) {
+        /* Passes -3 to -1 touch nothing in JS: what lies before the array must stay as it was. */
+        double *a = buf + 8;
+        fromBelow(a, (uint32_t)(n - 8));
+        for (i = 0; i < 8; i++) if (buf[i] != (double)((int)(i % 7) - 3)) { printf("wrote before the array at %d\\n", (int)i - 8); return 1; }
+        printf("%x\\n", digest(a, n - 8));
+        return 0;
+    }
     if (overlap) { shift(buf + 1, (uint32_t)n, buf, (uint32_t)n); printf("%x\\n", digest(buf, n + 1)); }
     else { shift(dst, (uint32_t)n, buf, (uint32_t)n); printf("%x\\n", digest(dst, n)); }
     return 0;
@@ -91,6 +103,10 @@ int main(int argc, char **argv) {
             const out = spawnSync(exe, overlap ? ['overlap'] : [], { encoding: 'utf8' }).stdout.trim();
             expect(out, overlap ? 'overlapping views' : 'separate arrays').toBe(js(overlap));
         }
+        // A loop starting below 0 runs its passes below the array as nothing, on threads or not.
+        const below = new Float64Array(N - 8).map((_, i) => ((i + 8) % 7) - 3);
+        for (let i = -3; i < below.length; i++) if (i >= 0) below[i] = below[i]! * 2 + 1;
+        expect(spawnSync(exe, ['below'], { encoding: 'utf8' }).stdout.trim(), 'a loop from -3').toBe(digest(below));
     });
 });
 

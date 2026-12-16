@@ -516,3 +516,21 @@ export function undefinedComparison(f: SsaFn, r: Ranges): ValueId | null {
     }
     return null;
 }
+
+/**
+ * The first string operation given a value that may be a read from outside an
+ * array where undefined and NaN part ways, or null: written out, undefined is
+ * "undefined" and NaN "NaN"; as slice's, substring's or endsWith's end,
+ * undefined is "no end" and NaN is 0. Everywhere else a string operation
+ * reads them alike (an index of either is 0, a char code of either is 0).
+ */
+export function undefinedText(f: SsaFn, r: Ranges): ValueId | null {
+    for (let id = 0; id < f.values.length; id++) {
+        const inst = f.values[id]!;
+        if (inst.op !== 'strop' || !r.reachable.has(inst.block)) continue;
+        const end = inst.fn === 'slice' || inst.fn === 'substring' || inst.fn === 'endsWith' ? inst.args[2] : undefined;
+        const shown = inst.fn === 'fromNumber' ? inst.args[0] : undefined;
+        if ((end !== undefined && r.of(end).undef) || (shown !== undefined && r.of(shown).undef)) return id;
+    }
+    return null;
+}

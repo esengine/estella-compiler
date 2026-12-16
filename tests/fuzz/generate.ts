@@ -6,8 +6,10 @@
  * @details Every program ends: each loop is bounded by its own header (a counter
  *          its body never writes, between clamped ends), a `continue` stands
  *          only where it still takes a loop's step, and a call inside a loop
- *          reaches only a function without loops. The same seed gives the same
- *          source, so a failure names a seed that reproduces it.
+ *          reaches only a function without loops. A string a loop writes is
+ *          cut to a bound or grows by a short piece, so none doubles its way
+ *          past memory. The same seed gives the same source, so a failure
+ *          names a seed that reproduces it.
  */
 
 /** mulberry32: the stream every choice draws from. */
@@ -32,12 +34,17 @@ const BITS = ['|', '&', '^', '<<', '>>', '>>>'];
 const COMPARE = ['<', '<=', '>', '>=', '===', '!=='];
 const MATH1 = ['abs', 'floor', 'ceil', 'round', 'trunc', 'sqrt', 'sign', 'fround', 'clz32'];
 const MATH2 = ['min', 'max', 'imul'];
+/** String literals UTF-16 is hard on: nothing, CJK, a pair, lone halves, digits, repeats to find. */
+const TEXTS = ['', 'a', 'ab', 'abc', 'aba', ' ', 'Hello', '0', '-1', '1e21', '3.5', 'é', '世界', '😀', '\uD800', '\uDC00', 'a\uD83D', 'NaN', 'aaaa'];
+const TEXT_IN_TEMPLATE = ['', 'x', ' = ', '世', ', ', '😀'];
 const ARRAYS = ['Float64Array', 'Float32Array', 'Int32Array', 'Uint32Array', 'Int16Array', 'Uint16Array',
     'Int8Array', 'Uint8Array', 'Uint8ClampedArray'];
 
 interface Fn {
     readonly name: string;
-    readonly params: readonly ('number' | string)[];
+    /** 'number', 'string', or a typed array's constructor. */
+    readonly params: readonly string[];
+    readonly ret: 'number' | 'string';
     readonly loops: boolean;
 }
 
@@ -49,6 +56,9 @@ interface Scope {
     /** Loop counters in scope, innermost last: the indices worth trying. */
     readonly counters: string[];
     readonly arrays: string[];
+    /** Strings an expression may read, and the string locals a statement may write. */
+    readonly texts: string[];
+    readonly textWrites: string[];
     /** 'for' where a `continue` takes the step; 'while' where it would skip it; null outside loops. */
     readonly loop: 'for' | 'while' | null;
     readonly depth: number;
@@ -58,8 +68,77 @@ class Generator {
     private next = 0;
     private readonly fns: Fn[] = [];
     private hasLoop = false;
+    /** Whether this program writes string code at all: half do, so the number fuzz keeps its share. */
+    private readonly strings: boolean;
+    /** What the function being written returns. */
+    private ret: 'number' | 'string' = 'number';
 
-    constructor(private readonly r: () => number) {}
+    private lit(): string {
+        return JSON.stringify(this.pick(TEXTS));
+    }
+
+    /** A string expression. */
+    text(sc: Scope, depth: number): string {
+        const roll = this.r();
+        if (depth >= 3 || roll < 0.3) return sc.texts.length > 0 && this.chance(0.6) ? this.pick(sc.texts) : this.lit();
+        if (roll < 0.42) return `(${this.text(sc, depth + 1)} + ${this.text(sc, depth + 1)})`;
+        if (roll < 0.5) {
+            return this.chance(0.5) ? `(${this.text(sc, depth + 1)} + ${this.expr(sc, depth + 1)})`
+                : `(${this.expr(sc, depth + 1)} + ${this.text(sc, depth + 1)})`;
+        }
+        if (roll < 0.56) {
+            const parts = Array.from({ length: 1 + Math.floor(this.r() * 3) }, () => this.pick(TEXT_IN_TEMPLATE)
+                + `\${${this.chance(0.5) ? this.text(sc, depth + 1) : this.expr(sc, depth + 1)}}`);
+            return `\`${parts.join('')}${this.pick(TEXT_IN_TEMPLATE)}\``;
+        }
+        if (roll < 0.68) {
+            const m = this.pick(['slice', 'slice', 'substring', 'charAt']);
+            const t = this.text(sc, depth + 1);
+            if (m === 'charAt') return `${t}.charAt(${this.index(sc)})`;
+            return this.chance(0.3) ? `${t}.${m}(${this.index(sc)})` : `${t}.${m}(${this.index(sc)}, ${this.index(sc)})`;
+        }
+        if (roll < 0.76) return `String(${this.expr(sc, depth + 1)})`;
+        if (roll < 0.8) {
+            const n = Math.floor(this.r() * 3);
+            return `String.fromCharCode(${Array.from({ length: n }, () => this.expr(sc, depth + 1)).join(', ')})`;
+        }
+        if (roll < 0.86) return `(${this.cond(sc, depth + 1)} ? ${this.text(sc, depth + 1)} : ${this.text(sc, depth + 1)})`;
+        const callable = this.fns.filter((f) => f.ret === 'string' && !(sc.loop && f.loops));
+        if (callable.length > 0) return this.call(sc, this.pick(callable), depth);
+        return `(${this.text(sc, depth + 1)} + ${this.text(sc, depth + 1)})`;
+    }
+
+    /** A number a string answers. */
+    private textNumber(sc: Scope, depth: number): string {
+        const t = this.text(sc, depth + 1);
+        switch (this.pick(['length', 'length', 'charCodeAt', 'indexOf', 'lastIndexOf'])) {
+            case 'length': return `${t}.length`;
+            case 'charCodeAt': return `${t}.charCodeAt(${this.index(sc)})`;
+            default: {
+                const m = this.chance(0.5) ? 'indexOf' : 'lastIndexOf';
+                return this.chance(0.6) ? `${t}.${m}(${this.text(sc, depth + 1)})` : `${t}.${m}(${this.text(sc, depth + 1)}, ${this.index(sc)})`;
+            }
+        }
+    }
+
+    /** A boolean a string answers. */
+    private textCond(sc: Scope, depth: number): string {
+        if (this.chance(0.5)) {
+            const op = this.pick(COMPARE);
+            const l = this.text(sc, depth + 1);
+            const r = this.text(sc, depth + 1);
+            if (op === '<') return `(${r} > ${l})`;
+            if (op === '<=') return `(${r} >= ${l})`;
+            return `(${l} ${op} ${r})`;
+        }
+        const m = this.pick(['includes', 'startsWith', 'endsWith']);
+        const t = this.text(sc, depth + 1);
+        return this.chance(0.6) ? `${t}.${m}(${this.text(sc, depth + 1)})` : `${t}.${m}(${this.text(sc, depth + 1)}, ${this.index(sc)})`;
+    }
+
+    constructor(private readonly r: () => number) {
+        this.strings = r() < 0.5;
+    }
 
     private pick<T>(xs: readonly T[]): T {
         return xs[Math.floor(this.r() * xs.length)]!;
@@ -92,16 +171,22 @@ class Generator {
             return this.pick(LITERALS);
         }
         if (roll < 0.45) return `(${this.expr(sc, depth + 1)} ${this.pick(ARITH)} ${this.expr(sc, depth + 1)})`;
-        if (roll < 0.55) return `(${this.expr(sc, depth + 1)} ${this.pick(BITS)} ${this.expr(sc, depth + 1)})`;
+        if (roll < 0.55) {
+            // `a << ((b > (c)) ...)` reads to TypeScript as a call `a<...>(c)`;
+            // a unary + (the same number) after `<<` keeps it a shift.
+            const op = this.pick(BITS);
+            return `(${this.expr(sc, depth + 1)} ${op} ${op === '<<' ? '+' : ''}${this.expr(sc, depth + 1)})`;
+        }
         if (roll < 0.62) return `Math.${this.pick(MATH1)}(${this.expr(sc, depth + 1)})`;
         if (roll < 0.68) return `Math.${this.pick(MATH2)}(${this.expr(sc, depth + 1)}, ${this.expr(sc, depth + 1)})`;
         if (roll < 0.72) return `(${this.cond(sc, depth + 1)} ? ${this.expr(sc, depth + 1)} : ${this.expr(sc, depth + 1)})`;
         if (roll < 0.75) return `(${this.pick(['-', '~'])}(${this.expr(sc, depth + 1)}))`;
+        if (this.strings && roll < 0.8) return this.textNumber(sc, depth);
         if (roll < 0.88 && sc.arrays.length > 0) {
             const a = this.pick(sc.arrays);
             return this.chance(0.2) ? `${a}.length` : `${a}[${this.index(sc)}]`;
         }
-        const callable = this.fns.filter((f) => !(sc.loop && f.loops));
+        const callable = this.fns.filter((f) => f.ret === 'number' && !(sc.loop && f.loops));
         if (callable.length > 0 && this.chance(0.5)) return this.call(sc, this.pick(callable), depth);
         return `(${this.expr(sc, depth + 1)} ${this.pick(ARITH)} ${this.expr(sc, depth + 1)})`;
     }
@@ -109,10 +194,11 @@ class Generator {
     private call(sc: Scope, f: Fn, depth: number): string {
         const args = f.params.map((t) => {
             if (t === 'number') return this.expr(sc, depth + 1);
+            if (t === 'string') return this.text(sc, depth + 1);
             const same = sc.arrays.filter((a) => this.arrayTypes.get(a) === t);
             return same.length > 0 ? this.pick(same) : null;
         });
-        if (args.some((a) => a === null)) return this.pick(LITERALS);
+        if (args.some((a) => a === null)) return f.ret === 'string' ? this.lit() : this.pick(LITERALS);
         return `${f.name}(${args.join(', ')})`;
     }
 
@@ -122,6 +208,7 @@ class Generator {
         const roll = this.r();
         if (depth < 3 && roll < 0.15) return `(${this.cond(sc, depth + 1)} ${this.pick(['&&', '||'])} ${this.cond(sc, depth + 1)})`;
         if (depth < 3 && roll < 0.2) return `!(${this.cond(sc, depth + 1)})`;
+        if (this.strings && roll < 0.32) return this.textCond(sc, depth);
         // `a < (b > c) ...` can read to TypeScript as a call with type arguments;
         // `<` is written as the mirrored `>`, which compares the same way, NaN included.
         const op = this.pick(COMPARE);
@@ -134,12 +221,13 @@ class Generator {
 
     block(sc: Scope, n: number): string[] {
         const out: string[] = [];
-        const inner: Scope = { ...sc, reads: [...sc.reads], writes: [...sc.writes] };
+        const inner: Scope = { ...sc, reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites] };
         for (let k = 0; k < n; k++) out.push(...this.stmt(inner));
         return out;
     }
 
     private stmt(sc: Scope): string[] {
+        if (this.strings && this.chance(0.25)) return this.textStmt(sc);
         const roll = this.r();
         if (roll < 0.2 || sc.writes.length === 0) {
             const v = this.fresh('v');
@@ -168,9 +256,31 @@ class Generator {
             const exit = sc.loop === 'for' && this.chance(0.5) ? 'continue' : 'break';
             return [`if (${this.cond(sc, 0)}) ${exit};`];
         }
-        if (roll < 0.75) return [`if (${this.cond(sc, 0)}) return ${this.expr(sc, 0)};`];
+        if (roll < 0.75) return [`if (${this.cond(sc, 0)}) return ${this.answer(sc)};`];
         if (roll < 0.9 && sc.depth < 2 && sc.counters.length < 2) return this.loop(sc);
         return [`${this.pick(sc.writes)} = ${this.expr(sc, 0)};`];
+    }
+
+    private answer(sc: Scope): string {
+        return this.ret === 'string' ? this.text(sc, 0) : this.expr(sc, 0);
+    }
+
+    private textStmt(sc: Scope): string[] {
+        if (sc.textWrites.length === 0 || this.chance(0.3)) {
+            const t = this.fresh('t');
+            const line = `let ${t}: string = ${this.text(sc, 0)};`;
+            sc.texts.push(t);
+            sc.textWrites.push(t);
+            return [line];
+        }
+        const t = this.pick(sc.textWrites);
+        if (sc.loop) {
+            // In a loop: cut to a bound, or grow by a piece that is short.
+            if (this.chance(0.5)) return [`${t} = ${this.text(sc, 1)}.slice(0, ${this.pick([0, 3, 12, 40, -2])});`];
+            return [`${t} += ${this.chance(0.5) ? this.lit() : `String(${this.expr(sc, 1)})`};`];
+        }
+        if (this.chance(0.4)) return [`${t} += ${this.chance(0.6) ? this.text(sc, 0) : this.expr(sc, 0)};`];
+        return [`${t} = ${this.text(sc, 0)};`];
     }
 
     private loop(sc: Scope): string[] {
@@ -214,17 +324,19 @@ class Generator {
         const name = this.fresh(prefix);
         const nums = Array.from({ length: 1 + Math.floor(this.r() * 3) }, () => this.fresh('p'));
         const arrays = this.chance(0.7) ? Array.from({ length: this.chance(0.3) ? 2 : 1 }, () => this.fresh('a')) : [];
+        const texts = this.strings && this.chance(0.6) ? Array.from({ length: this.chance(0.3) ? 2 : 1 }, () => this.fresh('s')) : [];
+        this.ret = this.strings && this.chance(0.4) ? 'string' : 'number';
         const types = arrays.map(() => this.pick(ARRAYS));
         arrays.forEach((a, k) => this.arrayTypes.set(a, types[k]!));
         this.hasLoop = false;
-        const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays, loop: null, depth: 0 };
+        const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays, texts: [...texts], textWrites: [], loop: null, depth: 0 };
         // The body's own statements in this scope, so its locals reach the return.
         const body: string[] = [];
         for (let k = 2 + Math.floor(this.r() * 5); k > 0; k--) body.push(...this.stmt(sc));
-        const ret = this.expr(sc, 0);
-        const params = [...nums.map((p) => `${p}: number`), ...arrays.map((a, k) => `${a}: ${types[k]}`)];
-        this.fns.push({ name, params: [...nums.map(() => 'number'), ...types], loops: this.hasLoop });
-        const lines = [`export function ${name}(${params.join(', ')}): number {`, ...body.map((l) => `    ${l}`),
+        const ret = this.answer(sc);
+        const params = [...nums.map((p) => `${p}: number`), ...arrays.map((a, k) => `${a}: ${types[k]}`), ...texts.map((t) => `${t}: string`)];
+        this.fns.push({ name, params: [...nums.map(() => 'number'), ...types, ...texts.map(() => 'string')], ret: this.ret, loops: this.hasLoop });
+        const lines = [`export function ${name}(${params.join(', ')}): ${this.ret} {`, ...body.map((l) => `    ${l}`),
             `    return ${ret};`, '}'];
         return { source: lines.join('\n'), name };
     }
