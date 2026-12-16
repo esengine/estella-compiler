@@ -11,13 +11,19 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "esbuild src/cli.ts --bundle --platform=node --format=esm --outfile=dist/cli.mjs --external:typescript",
+    "prepare": "npm run build"
   },
   "dependencies": {
     "typescript": "^6.0.3"
   },
   "devDependencies": {
     "@types/node": "^25.9.3",
-    "vitest": "^2.1.9"
+    "vitest": "^2.1.9",
+    "esbuild": "^0.27.0"
+  },
+  "bin": {
+    "estella-compile": "dist/cli.mjs"
   }
 }

@@ -18,3 +18,5 @@ export { emitModuleC, moduleHeader, CFLAGS, WASM_LINK_FLAGS, type CFunctionModul
 export { findHostCC, proveHostCC } from './hostCC';
 export { printFn, type ArrayElem, type EirFn, type EirType, type Expr, type Local, type Stmt, type StructDef } from './eir';
 export { uninstallEngine, withAnyEngine } from './engine';
+export { build, findEmcc, type BuildOptions, type BuildReport, type BuildTarget } from './build';
+export { openmpFlags, compilerFlags } from './hostCC';

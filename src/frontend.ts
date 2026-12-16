@@ -2157,6 +2157,8 @@ export interface ModuleLowering {
     readonly exports: readonly string[];
     /** One per exported function that did not lower, saying why. */
     readonly diagnostics: readonly Diagnostic[];
+    /** The exported functions that did not lower, and why: what a wrapper leaves to JS. */
+    readonly refused: readonly { readonly name: string; readonly why: string }[];
     /** The object shapes the functions use, by name. */
     readonly structs: ReadonlyMap<string, StructDef>;
 }
@@ -2330,6 +2332,8 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
         return {
             fns, structs: types.structs, diagnostics,
             exports: candidates.filter((c) => c.exported && fns.has(c.name)).map((c) => c.name),
+            refused: candidates.filter((c) => c.exported && !fns.has(c.name))
+                .map((c) => ({ name: c.name, why: failures.get(c.name) ?? 'not lowered' })),
         };
     });
 }

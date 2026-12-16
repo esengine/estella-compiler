@@ -4,6 +4,35 @@ Compiles a typed subset of TypeScript to C that an engine links in or loads.
 The pipeline is: TypeScript (through the real `tsc` checker) → EIR → verifier →
 C, with a reference interpreter over the same EIR as the correctness oracle.
 
+## Use it
+
+```sh
+npm install                      # builds dist/cli.mjs
+npx estella-compile kernels.ts --out dist/kernels            # WebAssembly + a JS wrapper
+npx estella-compile kernels.ts --out native --target c       # C and a header
+```
+
+The wasm target writes `kernels.wasm` beside `kernels.js` and `kernels.d.ts`.
+Import the wrapper as you imported `kernels.ts`: it has the same exports and
+types. Each function the compiler covers runs as wasm, its typed arrays copied
+into wasm memory and back, so what it writes is in your arrays; every other
+export is the original, compiled to JS beside it (`js/`). A call whose arrays
+are not the typed arrays it was compiled for, or whose arrays share bytes (two
+views of one buffer, which copying would split), runs the JS function, so the
+answer is the same either way. The wrapper loads in Node and in browsers.
+
+```ts
+import { blend } from './dist/kernels/kernels.js';
+blend(out, a, b, 0.25);                           // runs as wasm
+```
+
+The C target writes `kernels.c`, `kernels.h` and `estella_lang.h`: each export
+a C function of its own name (an array is a pointer and a length, an object a
+pointer to a struct the header declares). Build it with `CFLAGS` and
+`compilerFlags(cc)`, and `openmpFlags(cc)` for parallel loops. The same is a
+library call: `build({ files, out, target })` in `@estella/compiler-core/lang`.
+The wasm target needs emcc: `--emcc`, `$EMCC`, `emcc` on `PATH`, or `$EMSDK`.
+
 ## Two layers
 
 **The language** (`@estella/compiler-core/lang`) compiles a module of plain
@@ -145,4 +174,5 @@ pnpm typecheck
 - `ranges.test.ts` — every value a run makes lies in the range the analysis gave it;
 - `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), every function run the three ways; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
 - `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does;
+- `build.test.ts` — `estella-compile`: the C builds clean, and the wasm wrapper answers as the TypeScript for every export (`$EMCC` or emcc on `PATH`);
 - `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.
