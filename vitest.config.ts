@@ -5,14 +5,13 @@ export default defineConfig({
     test: {
         include: ['tests/**/*.test.ts'],
         environment: 'node',
-        // The differentials need a C compiler; a run without one must declare
-        // it rather than skip. See globalSetup.ts.
+        // The compiler owns no engine; every test file runs against the small
+        // one in fixtureEngine.ts, installed before the file is imported.
+        setupFiles: ['tests/fixtureEngine.ts'],
         globalSetup: ['tests/globalSetup.ts'],
     },
     resolve: {
         alias: {
-            // So a test can import a real example system, whose own imports the
-            // stub answers. Without this the oracle would be a re-typed copy.
             esengine: fileURLToPath(new URL('./tests/stubs/esengine.ts', import.meta.url)),
         },
     },

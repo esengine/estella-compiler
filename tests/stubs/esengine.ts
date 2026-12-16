@@ -38,7 +38,12 @@ export function ResMut(resource: unknown): unknown {
     return { kind: 'resmut', resource };
 }
 export const Input = { _name: 'Input' };
-export { exact } from '../../../sdk/src/math/exact';
+import { engine } from '../../src/engine';
+/** The installed engine's trig, so a fixture's oracle is the engine's own answer. */
+export const exact = {
+    sin: (x: number): number => engine().exact.sin(x),
+    cos: (x: number): number => engine().exact.cos(x),
+};
 export function defineEvent<T>(name: string, payload?: T & object): { _name: string } {
     void (undefined as T | undefined);
     void payload;

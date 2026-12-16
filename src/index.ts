@@ -3,17 +3,17 @@
 /**
  * @file    index.ts
  * @brief   Estella AOT compiler — public surface.
+ *
+ * @details Nothing here knows an engine until one is installed: call
+ *          `installEngine` with the engine's facts before lowering anything.
  */
+export * from './engine';
 export * from './eir';
-export { brokenPromises, lowerProgram, type Diagnostic, type LowerResult } from './frontend';
-export { verifySystem, type VerifyError } from './verify';
-export { runSystem, type EirWorld, type Fns, type Row } from './interp';
-export { inlineModule, inlineSystem } from './inline';
-export {
-    AbiMemory, abiHandshake, abiHashFor, abiHost, flushCommands, materialize, packLayout, planFor,
-    runOnAbi,
-    CMD_DESPAWN, CMD_REMOVE, CMD_WORDS, QUERYROWS_WORDS, SYSCTX_WORDS,
-    type AbiCall, type AbiHandshake, type AbiLayout, type FieldOffsets, type Leaf, type SysPlan,
-} from './abi';
-export { ADDR_MIX, CFLAGS, RUNTIME_H, WASM_LINK_FLAGS, cSymbol, emitC, type CModule } from './codegen';
-export { builtinShapes } from './builtins';
+export * from './frontend';
+export * from './verify';
+export * from './interp';
+export * from './inline';
+export * from './abi';
+export * from './codegen';
+export * from './builtins';
+export * from './hostCC';

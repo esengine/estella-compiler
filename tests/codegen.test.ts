@@ -33,25 +33,18 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { lowerProgram } from '../src/frontend';
-import { verifySystem } from '../src/verify';
-import { inlineSystem } from '../src/inline';
-import { builtinShapes } from '../src/builtins';
-import { AbiMemory, flushCommands, materialize, packLayout, planFor, runOnAbi } from '../src/abi';
-import { CFLAGS, cSymbol, emitC, type CModule } from '../src/codegen';
-import { findHostCC } from '../src/hostCC';
-import { abiHashFor } from '../src/abi';
-import type { AbiLayout } from '../src/abi';
-import { F64, type EirSystem } from '../src/eir';
-import type { Row } from '../src/interp';
+import {
+    lowerProgram, verifySystem, inlineSystem, builtinShapes, AbiMemory, flushCommands, materialize, packLayout, planFor, runOnAbi, CFLAGS, cSymbol, emitC, type CModule, findHostCC, abiHashFor, F64, type EirSystem, builtinShapes as shapesForPins,
+} from '../src/index';
+import type { AbiLayout } from '../src';
+import type { Row } from '../src';
 
-import { moveSystem } from '../../examples/ecs-basics/src/systems/move';
+import { moveSystem } from './fixtures/move';
 import { driftSystem, gateSystem } from './fixtures/in-subset';
 import { PROBE } from './probe';
-import { builtinShapes as shapesForPins } from '../src/builtins';
 import type { StubSystem } from './stubs/esengine';
 
-const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const MOVE = resolve(fileURLToPath(new URL('./fixtures/move.ts', import.meta.url)));
 const FIXTURE = resolve(fileURLToPath(new URL('./fixtures/in-subset.ts', import.meta.url)));
 const N = 24;
 const FRAMES = 12;
@@ -226,10 +219,7 @@ function frameOfC(exe: string, mem: AbiMemory, sys: EirSystem): void {
 // the corpus: one shipped system, and the fixtures covering the rest of the subset
 // =============================================================================
 
-const shipped = lowerProgram([
-    resolve(ROOT, 'examples/ecs-basics/src/systems/move.ts'),
-    resolve(ROOT, 'examples/ecs-basics/src/components.ts'),
-], builtinShapes());
+const shipped = lowerProgram([MOVE], builtinShapes());
 
 const fixtures = lowerProgram([FIXTURE], builtinShapes());
 
@@ -482,17 +472,14 @@ describe.skipIf(!CC)('the emitted C says what the interpreter says', () => {
         }
     });
 
-    it('an offset comes from EHT, and a repack cannot guess it', () => {
-        // Most engine layouts ARE dense once alignment is applied, which is why
-        // a repack agreed for so long. These four have a member EHT does not
-        // expose in front, so a repack reads into it.
+    it('an offset comes from the engine, and a repack cannot guess it', () => {
+        // A layout with a member the engine does not expose in front: a repack
+        // would put the first visible field at 0 and read into that member.
         const shapes = shapesForPins();
-        const at = (comp: string, path: string): number | null =>
-            shapes.get(comp)!.fields.get(path)!.offset;
-        expect(at('BitmapText', 'color.r'), 'a repack would say 0').toBe(12);
-        expect(at('DragonBonesAnimation', 'timeScale'), 'a repack would say 0').toBe(48);
-        expect(at('SpineAnimation', 'timeScale'), 'a repack would say 0').toBe(48);
-        expect(at('UINode', 'alignSelf'), 'a repack would say 73').toBe(76);
+        expect(shapes.get('Gapped')!.fields.get('value')!.offset, 'a repack would say 0').toBe(12);
+        expect(shapes.get('Gapped')!.fields.get('tint.r')!.offset, 'a repack would say 4').toBe(16);
+        const layout = packLayout(shapes);
+        expect(layout.comps.get('Gapped')!.leaves.get('value')!.byteOffset).toBe(12);
     });
 
     it('a bool is one byte, and an integer leaf is refused rather than guessed', () => {
