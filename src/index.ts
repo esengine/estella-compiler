@@ -18,3 +18,5 @@ export * from './codegen';
 export * from './builtins';
 export * from './moduleState';
 export * from './hostCC';
+export * from './ssa';
+export * from './ranges';

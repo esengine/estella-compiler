@@ -99,10 +99,18 @@ describe('a module of plain functions, with no engine installed', () => {
             'export function viaField(a: Float64Array, i: number): boolean { const o = { x: a[i], y: 0 }; return o.x === a[i]; }',
             'export function viaChoice(a: Float64Array, i: number): boolean { const v = i > 0 ? a[i] : 1; return v === a[0]; }',
             'export function oneSide(a: Float64Array, i: number): boolean { return a[i] === i && a[i] + 0 === a[0] + 0; }',
+            // A parameter is such a read when a call passes it one, and JS passes undefined on.
+            'function same(p: number, q: number): boolean { return p === q; }',
+            'export function passes(a: Float64Array, i: number): boolean { return same(a[i], a[i + 1]); }',
+            'function alike(p: number, q: number): boolean { return p === q; }',
+            'export function numbers(x: number, y: number): boolean { return alike(x, y); }',
+            // Compared, a read was a number on the side where the comparison held.
+            'export function checked(a: Float64Array, i: number): boolean { const v = a[i]; return v < 10 ? v === a[0] : false; }',
         ].join('\n'));
         const r = lowerModule([file]);
-        expect(r.exports).toEqual(['oneSide']);
-        expect(r.diagnostics.map((d) => d.message.split(':')[0])).toEqual(['self', 'viaCall', 'viaField', 'viaChoice']);
+        expect(r.exports).toEqual(['oneSide', 'numbers', 'checked']);
+        expect(r.diagnostics.map((d) => d.message.split(':')[0]).sort())
+            .toEqual(['passes', 'self', 'viaCall', 'viaChoice', 'viaField']);
     });
 
     it('writes an element back through its own conversion', () => {

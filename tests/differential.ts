@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-    CFLAGS, callFn, emitModuleC, findHostCC,
+    CFLAGS, compilerFlags, callFn, emitModuleC, findHostCC,
     type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
 } from '../src/index';
 
@@ -31,16 +31,17 @@ export interface DifferentialResult {
     readonly calls: number;
 }
 
-/**
- * `names`' functions from `lowered`, each called `calls` times with inputs drawn
- * from `seed`, against `native` — the same functions as JavaScript.
- */
-export function differential(
+/** How a module's calls are drawn and shown: inputs from a seed, answers as text. */
+export interface Codec {
+    tuples(types: readonly EirType[]): Generator<FnArg[]>;
+    decode(result: number | boolean | FnObject | undefined, args: readonly FnArg[]): string;
+    encode(args: readonly FnArg[]): string;
+}
+
+export function codec(
     lowered: ModuleLowering,
-    native: Native,
-    names: readonly string[],
     { calls = 400, seed = 0x2545f491 }: { calls?: number; seed?: number } = {},
-): DifferentialResult {
+): Codec & { harness(fns: readonly EirFn[]): string } {
     type TypedArray = Exclude<FnArg, number | boolean | FnObject>;
 
     /** Each number or boolean an object holds, by path, in its shape's order. */
@@ -206,6 +207,20 @@ export function differential(
     `;
     }
 
+    return { tuples, decode, encode, harness };
+}
+
+/**
+ * `names`' functions from `lowered`, each called `calls` times with inputs drawn
+ * from `seed`, against `native` — the same functions as JavaScript.
+ */
+export function differential(
+    lowered: ModuleLowering,
+    native: Native,
+    names: readonly string[],
+    options: { calls?: number; seed?: number } = {},
+): DifferentialResult {
+    const { tuples, decode, encode, harness } = codec(lowered, options);
     const fns = names.map((n) => lowered.fns.get(n)!);
     const c = emitModuleC(lowered.fns, names, lowered.structs);
     const dir = mkdtempSync(join(tmpdir(), 'estella-differential-'));
@@ -215,7 +230,7 @@ export function differential(
     writeFileSync(join(dir, 'module.c'), c.source);
     writeFileSync(join(dir, 'main.c'), harness(fns));
     const exe = join(dir, `module${process.platform === 'win32' ? '.exe' : ''}`);
-    const built = spawnSync(findHostCC()!, [...CFLAGS, '-Wall', '-Wextra', '-o', exe,
+    const built = spawnSync(findHostCC()!, [...CFLAGS, ...compilerFlags(findHostCC()!), '-Wall', '-Wextra', '-o', exe,
         join(dir, 'main.c'), join(dir, 'module.c'), '-lm'], { encoding: 'utf8' });
     // A warning in generated code is one nobody will read: the bar is none.
     const build = built.status !== 0 || built.stderr.trim() !== '' ? `${built.stderr}`.trim() || 'failed' : null;

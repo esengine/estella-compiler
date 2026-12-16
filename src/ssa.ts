@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
+/**
+ * @file    ssa.ts
+ * @brief   A module function as a control-flow graph in SSA form.
+ *
+ * @details Every value is defined once. A local written in two places meets at
+ *          a phi; `&&`, `||` and `?:` are branches, since an arm may call a
+ *          function that writes an array; a branch on a comparison gives each
+ *          target a `pi` of the locals it compared, a copy the analyses may know
+ *          more about (`i < n` holds in the loop body). Built with the method of
+ *          Braun et al. (CC 2013): a block's phis are filled once it is sealed,
+ *          when every predecessor is known.
+ *
+ *          The analyses read this; the C is still emitted from the EIR.
+ */
+import type { ArrayElem, BinOp, EirFn, EirType, Expr, MathFn, Place, Stmt } from './eir';
+
+export type ValueId = number;
+
+export type SsaOp =
+    | { readonly op: 'param'; readonly index: number; readonly args: readonly ValueId[] }
+    | { readonly op: 'const'; readonly value: number | boolean; readonly args: readonly ValueId[] }
+    | { readonly op: 'bin'; readonly bin: BinOp; readonly args: readonly ValueId[] }
+    | { readonly op: 'neg' | 'not' | 'len'; readonly args: readonly ValueId[] }
+    | { readonly op: 'math'; readonly fn: MathFn; readonly args: readonly ValueId[] }
+    | { readonly op: 'call'; readonly fn: string; readonly args: readonly ValueId[] }
+    | { readonly op: 'load' | 'store'; readonly elem: ArrayElem; readonly args: readonly ValueId[] }
+    | { readonly op: 'object'; readonly names: readonly string[]; readonly args: readonly ValueId[] }
+    | { readonly op: 'field' | 'setField'; readonly path: readonly string[]; readonly args: readonly ValueId[] }
+    /** One argument per predecessor, in the block's `preds` order. */
+    | { readonly op: 'phi'; readonly args: ValueId[] }
+    /** args[0], on the side of a branch where `cond` was `truth`. */
+    | { readonly op: 'pi'; readonly cond: ValueId; readonly truth: boolean; readonly args: readonly ValueId[] }
+    /** A read in code nothing reaches. */
+    | { readonly op: 'dead'; readonly args: readonly ValueId[] };
+
+export type SsaInst = SsaOp & { readonly id: ValueId; readonly type: EirType; readonly block: number };
+
+export type SsaTerm =
+    | { readonly k: 'jump'; readonly to: number }
+    | { readonly k: 'branch'; readonly cond: ValueId; readonly then: number; readonly otherwise: number }
+    | { readonly k: 'return'; readonly value: ValueId | null };
+
+export interface SsaBlock {
+    readonly id: number;
+    readonly preds: number[];
+    readonly phis: SsaInst[];
+    readonly insts: SsaInst[];
+    term: SsaTerm | null;
+}
+
+export interface SsaFn {
+    readonly name: string;
+    readonly ret: EirType;
+    readonly params: readonly ValueId[];
+    readonly blocks: readonly SsaBlock[];
+    /** Every value by id. */
+    readonly values: readonly SsaInst[];
+    /** The `===`/`!==` comparisons, by the value each defines. */
+    readonly equalities: readonly ValueId[];
+}
+
+const BOOL: EirType = { k: 'bool' };
+const F64: EirType = { k: 'f64' };
+const COMPARISONS: ReadonlySet<BinOp> = new Set<BinOp>(['<', '<=', '>', '>=', '==', '!=']);
+
+class Builder {
+    private readonly blocks: SsaBlock[] = [];
+    private readonly values: SsaInst[] = [];
+    private readonly defs = new Map<number, Map<number, ValueId>>();
+    private readonly sealed = new Set<number>();
+    private readonly incomplete = new Map<number, Map<number, SsaInst>>();
+    private readonly types = new Map<number, EirType>();
+    private readonly equalities: ValueId[] = [];
+    /** Innermost last: where `break` and `continue` go. */
+    private readonly loops: { header: number; exit: number }[] = [];
+    private cur: number;
+
+    constructor(private readonly fn: EirFn) {
+        for (const l of [...fn.params, ...fn.locals]) this.types.set(l.id, l.type);
+        this.cur = this.block();
+        this.seal(this.cur);
+    }
+
+    private block(): number {
+        const id = this.blocks.length;
+        this.blocks.push({ id, preds: [], phis: [], insts: [], term: null });
+        return id;
+    }
+
+    private emit(op: SsaOp, type: EirType, block = this.cur): ValueId {
+        const id = this.values.length;
+        const inst = { ...op, id, type, block } as SsaInst;
+        this.values.push(inst);
+        if (op.op === 'phi') this.blocks[block]!.phis.push(inst); else this.blocks[block]!.insts.push(inst);
+        return id;
+    }
+
+    private end(term: SsaTerm): void {
+        const b = this.blocks[this.cur]!;
+        if (b.term) return;
+        b.term = term;
+        if (term.k === 'jump') this.blocks[term.to]!.preds.push(this.cur);
+        if (term.k === 'branch') {
+            this.blocks[term.then]!.preds.push(this.cur);
+            this.blocks[term.otherwise]!.preds.push(this.cur);
+        }
+    }
+
+    /** Start emitting into `b`; after a `return` or `break`, a block nothing reaches. */
+    private enter(b: number): void {
+        this.cur = b;
+    }
+
+    private afterExit(): void {
+        const dead = this.block();
+        this.seal(dead);
+        this.enter(dead);
+    }
+
+    // --- Braun et al.: variables, phis, sealing ---------------------------------
+
+    private write(v: number, b: number, value: ValueId): void {
+        let m = this.defs.get(v);
+        if (!m) this.defs.set(v, (m = new Map()));
+        m.set(b, value);
+    }
+
+    private read(v: number, b: number): ValueId {
+        const local = this.defs.get(v)?.get(b);
+        if (local !== undefined) return local;
+        return this.readRecursive(v, b);
+    }
+
+    private readRecursive(v: number, b: number): ValueId {
+        const type = this.types.get(v) ?? F64;
+        const block = this.blocks[b]!;
+        let value: ValueId;
+        if (!this.sealed.has(b)) {
+            value = this.emit({ op: 'phi', args: [] }, type, b);
+            let m = this.incomplete.get(b);
+            if (!m) this.incomplete.set(b, (m = new Map()));
+            m.set(v, this.values[value]!);
+        } else if (block.preds.length === 0) {
+            value = this.emit({ op: 'dead', args: [] }, type, b);
+        } else if (block.preds.length === 1) {
+            value = this.read(v, block.preds[0]!);
+        } else {
+            value = this.emit({ op: 'phi', args: [] }, type, b);
+            this.write(v, b, value);
+            this.fill(v, this.values[value]!);
+        }
+        this.write(v, b, value);
+        return value;
+    }
+
+    private fill(v: number, phi: SsaInst): void {
+        const args = (phi as { args: ValueId[] }).args;
+        for (const p of this.blocks[phi.block]!.preds) args.push(this.read(v, p));
+    }
+
+    private seal(b: number): void {
+        for (const [v, phi] of this.incomplete.get(b) ?? []) this.fill(v, phi);
+        this.incomplete.delete(b);
+        this.sealed.add(b);
+    }
+
+    // --- expressions ------------------------------------------------------------
+
+    private place(p: Place): ValueId {
+        if (p.p === 'local') return this.read(p.id, this.cur);
+        throw new Error('ssa: a field place is read through `field`');
+    }
+
+    expr(e: Expr): ValueId {
+        switch (e.e) {
+            case 'const': return this.emit({ op: 'const', value: e.value, args: [] }, e.type);
+            case 'str': throw new Error('ssa: strings are not in the language layer');
+            case 'read': {
+                if (e.place.p === 'local') return this.read(e.place.id, this.cur);
+                const base = this.place(e.place.base);
+                return this.emit({ op: 'field', path: e.place.path, args: [base] }, e.type);
+            }
+            case 'bin': {
+                const l = this.expr(e.l);
+                const r = this.expr(e.r);
+                const id = this.emit({ op: 'bin', bin: e.op, args: [l, r] }, e.type);
+                if (e.op === '==' || e.op === '!=') this.equalities.push(id);
+                return id;
+            }
+            case 'neg': return this.emit({ op: 'neg', args: [this.expr(e.v)] }, e.type);
+            case 'not': return this.emit({ op: 'not', args: [this.expr(e.v)] }, e.type);
+            case 'logic': {
+                // `l && r` is `l ? r : false`; `l || r` is `l ? true : r`.
+                const l = this.expr(e.l);
+                const fromLeft = this.cur;
+                const right = this.block();
+                const join = this.block();
+                const short = this.emit({ op: 'const', value: e.op === '||', args: [] }, BOOL);
+                this.end(e.op === '&&'
+                    ? { k: 'branch', cond: l, then: right, otherwise: join }
+                    : { k: 'branch', cond: l, then: join, otherwise: right });
+                this.seal(right);
+                this.enter(right);
+                const r = this.expr(e.r);
+                this.end({ k: 'jump', to: join });
+                this.seal(join);
+                this.enter(join);
+                // preds: fromLeft first (its branch was ended first), then the right arm's end.
+                const args = this.blocks[join]!.preds.map((p) => (p === fromLeft ? short : r));
+                return this.emit({ op: 'phi', args }, BOOL);
+            }
+            case 'select': {
+                const cond = this.expr(e.cond);
+                const then = this.block();
+                const otherwise = this.block();
+                const join = this.block();
+                this.end({ k: 'branch', cond, then, otherwise });
+                this.seal(then);
+                this.seal(otherwise);
+                this.enter(then);
+                this.refine(cond, true);
+                const a = this.expr(e.then);
+                const aEnd = this.cur;
+                this.end({ k: 'jump', to: join });
+                this.enter(otherwise);
+                this.refine(cond, false);
+                const b = this.expr(e.otherwise);
+                this.end({ k: 'jump', to: join });
+                this.seal(join);
+                this.enter(join);
+                const args = this.blocks[join]!.preds.map((p) => (p === aEnd ? a : b));
+                return this.emit({ op: 'phi', args }, e.type);
+            }
+            case 'svc': throw new Error('ssa: a service question is not in the language layer');
+            case 'call': {
+                const args = e.args.map((a) => this.expr(a));
+                if (e.target.k === 'math') return this.emit({ op: 'math', fn: e.target.fn, args }, e.type);
+                return this.emit({ op: 'call', fn: e.target.name, args }, e.type);
+            }
+            case 'index': {
+                const arr = this.place(e.arr);
+                const i = this.expr(e.index);
+                return this.emit({ op: 'load', elem: this.elemOf(e.arr), args: [arr, i] }, e.type);
+            }
+            case 'len': return this.emit({ op: 'len', args: [this.place(e.arr)] }, e.type);
+            case 'object': {
+                const args = e.fields.map(([, v]) => this.expr(v));
+                return this.emit({ op: 'object', names: e.fields.map(([n]) => n), args }, e.type);
+            }
+        }
+    }
+
+    private elemOf(p: Place): ArrayElem {
+        const t = p.p === 'local' ? this.types.get(p.id) : undefined;
+        if (t?.k !== 'array') throw new Error('ssa: an index of something that is not an array');
+        return t.elem;
+    }
+
+    /**
+     * On one side of a branch on a comparison, a `pi` of each local whose value
+     * the comparison read: from here on, reads of that local see the pi.
+     */
+    private refine(cond: ValueId, truth: boolean): void {
+        const c = this.values[cond]!;
+        if (c.op !== 'bin' || !COMPARISONS.has(c.bin)) return;
+        const pred = this.blocks[this.cur]!.preds[0];
+        if (pred === undefined) return;
+        for (const [v, m] of this.defs) {
+            const t = this.types.get(v);
+            if (t?.k !== 'f64') continue;
+            // The local's value where the branch was taken: a local the comparison
+            // read was read in that block, so its value is recorded there.
+            const at = m.get(pred);
+            if (at === undefined || !c.args.includes(at)) continue;
+            this.write(v, this.cur, this.emit({ op: 'pi', cond, truth, args: [at] }, t));
+        }
+    }
+
+    // --- statements -------------------------------------------------------------
+
+    stmts(list: readonly Stmt[]): void {
+        for (const s of list) this.stmt(s);
+    }
+
+    private stmt(s: Stmt): void {
+        switch (s.s) {
+            // The value first: evaluating it may move on to another block.
+            case 'let': { const v = this.expr(s.value); this.write(s.id, this.cur, v); break; }
+            case 'assign':
+                if (s.target.p === 'local') {
+                    const v = this.expr(s.value);
+                    this.write(s.target.id, this.cur, v);
+                } else {
+                    const base = this.place(s.target.base);
+                    const v = this.expr(s.value);
+                    this.emit({ op: 'setField', path: s.target.path, args: [base, v] }, { k: 'void' });
+                }
+                break;
+            case 'store': {
+                const arr = this.place(s.arr);
+                const i = this.expr(s.index);
+                const v = this.expr(s.value);
+                this.emit({ op: 'store', elem: this.elemOf(s.arr), args: [arr, i, v] }, { k: 'void' });
+                break;
+            }
+            case 'do': this.expr(s.value); break;
+            case 'return':
+                { const v = s.value ? this.expr(s.value) : null; this.end({ k: 'return', value: v }); }
+                this.afterExit();
+                break;
+            case 'break':
+                this.end({ k: 'jump', to: this.loops[this.loops.length - 1]!.exit });
+                this.afterExit();
+                break;
+            case 'continue':
+                this.end({ k: 'jump', to: this.loops[this.loops.length - 1]!.header });
+                this.afterExit();
+                break;
+            case 'if': {
+                const cond = this.expr(s.cond);
+                const then = this.block();
+                const otherwise = this.block();
+                const join = this.block();
+                this.end({ k: 'branch', cond, then, otherwise });
+                this.seal(then);
+                this.seal(otherwise);
+                this.enter(then);
+                this.refine(cond, true);
+                this.stmts(s.then);
+                this.end({ k: 'jump', to: join });
+                this.enter(otherwise);
+                this.refine(cond, false);
+                this.stmts(s.otherwise);
+                this.end({ k: 'jump', to: join });
+                this.seal(join);
+                this.enter(join);
+                break;
+            }
+            case 'while': {
+                const header = this.block();
+                const exit = this.block();
+                this.end({ k: 'jump', to: header });
+                this.enter(header);
+                const cond = this.expr(s.cond);
+                const body = this.block();
+                const out = this.block();
+                this.end({ k: 'branch', cond, then: body, otherwise: out });
+                this.seal(body);
+                this.seal(out);
+                this.enter(out);
+                this.refine(cond, false);
+                this.end({ k: 'jump', to: exit });
+                this.loops.push({ header, exit });
+                this.enter(body);
+                this.refine(cond, true);
+                this.stmts(s.body);
+                this.end({ k: 'jump', to: header });
+                this.loops.pop();
+                this.seal(header);
+                this.seal(exit);
+                this.enter(exit);
+                break;
+            }
+            case 'random': case 'emit': case 'rowLoop':
+                throw new Error(`ssa: '${s.s}' is not in the language layer`);
+        }
+    }
+
+    finish(): SsaFn {
+        // A function that returns nothing may run off its end.
+        this.end({ k: 'return', value: null });
+        for (const b of this.blocks) if (!b.term) b.term = { k: 'return', value: null };
+        return {
+            name: this.fn.name,
+            ret: this.fn.ret,
+            params: this.paramIds,
+            blocks: this.blocks,
+            values: this.values,
+            equalities: this.equalities,
+        };
+    }
+
+    paramIds: ValueId[] = [];
+
+    params(): void {
+        this.paramIds = this.fn.params.map((p, i) => {
+            const id = this.emit({ op: 'param', index: i, args: [] }, p.type);
+            this.write(p.id, this.cur, id);
+            return id;
+        });
+    }
+}
+
+/** A module function in SSA form. */
+export function buildSsa(fn: EirFn): SsaFn {
+    const b = new Builder(fn);
+    b.params();
+    b.stmts(fn.body);
+    return b.finish();
+}
+
+/** The SSA as text, for a test or a reader. */
+export function printSsa(f: SsaFn): string {
+    const v = (id: ValueId): string => `%${id}`;
+    const inst = (i: SsaInst): string => {
+        const args = i.args.map(v).join(', ');
+        const what = i.op === 'bin' ? `${i.bin} ${args}` : i.op === 'const' ? String(i.value)
+            : i.op === 'math' ? `Math.${i.fn}(${args})` : i.op === 'call' ? `${i.fn}(${args})`
+                : i.op === 'pi' ? `pi ${args} if ${v(i.cond)} is ${i.truth}`
+                    : i.op === 'field' || i.op === 'setField' ? `${i.op} ${args} .${i.path.join('.')}`
+                        : i.op === 'param' ? `param ${i.index}` : `${i.op} ${args}`;
+        return `    ${v(i.id)} = ${what}`;
+    };
+    const out = [`fn ${f.name}(${f.params.map(v).join(', ')})`];
+    for (const b of f.blocks) {
+        out.push(`  b${b.id} <- [${b.preds.map((p) => `b${p}`).join(', ')}]`);
+        for (const i of [...b.phis, ...b.insts]) out.push(inst(i));
+        const t = b.term!;
+        out.push(t.k === 'jump' ? `    jump b${t.to}` : t.k === 'branch'
+            ? `    branch ${v(t.cond)} ? b${t.then} : b${t.otherwise}` : `    return ${t.value === null ? '' : v(t.value)}`);
+    }
+    return out.join('\n');
+}

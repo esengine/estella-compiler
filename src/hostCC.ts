@@ -64,6 +64,27 @@ export function findHostCC(): string | null {
     return null;
 }
 
+/**
+ * What GCC needs beyond CFLAGS: its range reasoning (GCC 16.1, MinGW-w64) bounds
+ * a factor on the false side of `x * y > c` as if a NaN factor could not make
+ * the product NaN, and folds later code wrongly. tests/gcc-ranges.test.ts shows it.
+ */
+export const GCC_FLAGS: readonly string[] = ['-fno-tree-vrp', '-fno-tree-dominator-opts'];
+
+const FLAVOUR = new Map<string, 'gcc' | 'other'>();
+
+/** The flags `cc` needs beside CFLAGS: GCC_FLAGS for GCC, none for clang or anything else. */
+export function compilerFlags(cc: string): readonly string[] {
+    let flavour = FLAVOUR.get(cc);
+    if (!flavour) {
+        const out = spawnSync(cc, ['--version'], { encoding: 'utf8' });
+        const text = `${out.stdout ?? ''}${out.stderr ?? ''}`;
+        flavour = !/clang/i.test(text) && /(\bgcc\b|GCC|Free Software Foundation)/.test(text) ? 'gcc' : 'other';
+        FLAVOUR.set(cc, flavour);
+    }
+    return flavour === 'gcc' ? GCC_FLAGS : [];
+}
+
 /** How a checkout with no compiler says so, rather than skipping in silence. */
 export const NO_HOST_CC = 'ESTELLA_NO_HOST_CC';
 

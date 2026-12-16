@@ -34,7 +34,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-    lowerProgram, verifySystem, inlineSystem, builtinShapes, AbiMemory, flushCommands, materialize, packLayout, planFor, runOnAbi, CFLAGS, cSymbol, emitC, type CModule, findHostCC, abiHashFor, F64, type EirSystem, builtinShapes as shapesForPins,
+    lowerProgram, verifySystem, inlineSystem, builtinShapes, AbiMemory, flushCommands, materialize, packLayout, planFor, runOnAbi, CFLAGS, compilerFlags, cSymbol, emitC, type CModule, findHostCC, abiHashFor, F64, type EirSystem, builtinShapes as shapesForPins,
 } from '../src/index';
 import type { AbiLayout } from '../src';
 import type { Row } from '../src';
@@ -386,7 +386,7 @@ describe.skipIf(!CC)('the emitted C says what the interpreter says', () => {
         writeFileSync(join(dir, 'estella_offsets.h'), cModule.offsets);
         writeFileSync(join(dir, 'systems.c'), cModule.source);
         const obj = join(dir, 'systems.o');
-        const out = spawnSync(CC!, [...CFLAGS, '-Wall', '-Wextra', '-c',
+        const out = spawnSync(CC!, [...CFLAGS, ...compilerFlags(CC!), '-Wall', '-Wextra', '-c',
             join(dir, 'systems.c'), '-o', obj], { encoding: 'utf8' });
         expect(out.status, out.stderr).toBe(0);
         expect(out.stderr.trim()).toBe('');
@@ -477,7 +477,7 @@ describe.skipIf(!CC)('the emitted C says what the interpreter says', () => {
 
         for (const [flags, bytes] of [[['-DES_ADDR_BASE'], 4], [[], 8]] as const) {
             const exe = join(dir, `h${bytes}${process.platform === 'win32' ? '.exe' : ''}`);
-            const built = spawnSync(CC!, [...CFLAGS, '-Wall', '-Wextra', ...flags, '-o', exe,
+            const built = spawnSync(CC!, [...CFLAGS, ...compilerFlags(CC!), '-Wall', '-Wextra', ...flags, '-o', exe,
                 join(dir, 'main.c'), join(dir, 'systems.c'), join(dir, 'systems_decl.c'), '-lm'],
                 { encoding: 'utf8' });
             expect(built.status, built.stderr).toBe(0);

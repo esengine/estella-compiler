@@ -13,7 +13,7 @@
  *          accesses skip the per-access test; when it fails, the loop as
  *          written runs. Both give the same numbers.
  */
-import type { EirFn, Expr, Place, Stmt } from './eir';
+import type { Expr, Place, Stmt } from './eir';
 
 /** What a counted loop's entry test needs, and which accesses it frees. */
 export interface CountedLoop {
@@ -334,98 +334,4 @@ export function movedLocals(
         if (elem && !readElsewhere.has(id) && storedAs.get(id) === elem) out.set(id, elem);
     }
     return out;
-}
-
-/**
- * The first `===` or `!==` in `body` whose two sides may both be a read from
- * outside an array, or null. Such a read is undefined in JS, which equals
- * itself, and NaN here, which does not; every other use of the two agrees.
- * A local may be one when anything it is given may be (found to a fixpoint).
- */
-export function undefinedEquality(body: readonly Stmt[], fns: ReadonlyMap<string, EirFn> = new Map()): Expr | null {
-    return mayUndefined(body, fns).equality;
-}
-
-/** Whether a function may return a read from outside an array, which JS returns as undefined. */
-function returnsUndefined(fn: EirFn, fns: ReadonlyMap<string, EirFn>): boolean {
-    let cached = RETURNS.get(fn);
-    if (cached === undefined) {
-        RETURNS.set(fn, false);
-        cached = mayUndefined(fn.body, fns).returns;
-        RETURNS.set(fn, cached);
-    }
-    return cached;
-}
-const RETURNS = new WeakMap<EirFn, boolean>();
-
-/**
- * Which values in `body` may be a read from outside an array: an element read,
- * a local or an object field given one (to a fixpoint), a call to a function
- * that may return one, a choice with one as an arm.
- */
-function mayUndefined(body: readonly Stmt[], fns: ReadonlyMap<string, EirFn>): { equality: Expr | null; returns: boolean } {
-    const given: [number, Expr][] = [];
-    // Object fields are taken together: one given such a read makes every field read one.
-    const fieldValues: Expr[] = [];
-    const collect = (list: readonly Stmt[]): void => {
-        for (const s of list) {
-            if (s.s === 'let') given.push([s.id, s.value]);
-            else if (s.s === 'assign' && s.target.p === 'local') given.push([s.target.id, s.value]);
-            else if (s.s === 'assign') fieldValues.push(s.value);
-            else if (s.s === 'if') { collect(s.then); collect(s.otherwise); }
-            else if (s.s === 'while' || s.s === 'rowLoop') collect(s.body);
-        }
-    };
-    collect(body);
-    const maybe = new Set<number>();
-    let fields = false;
-    const literals = (e: Expr, out: Expr[]): void => {
-        if (e.e === 'object') for (const [, v] of e.fields) { out.push(v); literals(v, out); }
-    };
-    for (const [, v] of given) literals(v, fieldValues);
-    const may = (e: Expr): boolean => e.e === 'index'
-        || (e.e === 'read' && e.place.p === 'local' && maybe.has(e.place.id))
-        || (e.e === 'read' && e.place.p === 'field' && fields)
-        || (e.e === 'select' && (may(e.then) || may(e.otherwise)))
-        || (e.e === 'call' && e.target.k === 'fn' && fns.has(e.target.name) && returnsUndefined(fns.get(e.target.name)!, fns));
-    for (let grew = true; grew;) {
-        grew = false;
-        for (const [id, v] of given) if (!maybe.has(id) && may(v)) { maybe.add(id); grew = true; }
-        if (!fields && fieldValues.some(may)) { fields = true; grew = true; }
-    }
-    let returns = false;
-    let found: Expr | null = null;
-    const expr = (e: Expr): void => {
-        if (found) return;
-        switch (e.e) {
-            case 'bin':
-                if ((e.op === '==' || e.op === '!=') && may(e.l) && may(e.r)) { found = e; return; }
-                expr(e.l); expr(e.r); break;
-            case 'logic': expr(e.l); expr(e.r); break;
-            case 'neg': case 'not': expr(e.v); break;
-            case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'call': e.args.forEach(expr); break;
-            case 'index': expr(e.index); break;
-            case 'object': e.fields.forEach(([, f]) => expr(f)); break;
-            default: break;
-        }
-    };
-    const walk = (list: readonly Stmt[]): void => {
-        for (const s of list) {
-            switch (s.s) {
-                case 'let': case 'assign': case 'do': expr(s.value); break;
-                case 'store': expr(s.index); expr(s.value); break;
-                case 'return':
-                    if (s.value) { expr(s.value); if (may(s.value)) returns = true; }
-                    break;
-                case 'emit': s.args.forEach(expr); break;
-                case 'if': expr(s.cond); walk(s.then); walk(s.otherwise); break;
-                case 'while': expr(s.cond); walk(s.body); break;
-                case 'rowLoop': walk(s.body); break;
-                default: break;
-            }
-        }
-    };
-    walk(body);
-    return { equality: found, returns };
 }

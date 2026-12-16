@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-    CFLAGS, abiHashFor, builtinShapes, emitC, findHostCC, inlineSystem, lowerProgram, packLayout,
+    CFLAGS, compilerFlags, abiHashFor, builtinShapes, emitC, findHostCC, inlineSystem, lowerProgram, packLayout,
 } from '../src/index';
 
 const CC = findHostCC();
@@ -48,7 +48,7 @@ describe.skipIf(!CC)('the link unit', () => {
         };
         for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
         const exe = join(dir, `host${process.platform === 'win32' ? '.exe' : ''}`);
-        const built = spawnSync(CC!, [...CFLAGS, '-Wall', '-Wextra', '-o', exe,
+        const built = spawnSync(CC!, [...CFLAGS, ...compilerFlags(CC!), '-Wall', '-Wextra', '-o', exe,
             ...['systems.c', 'systems_decl.c', 'systems_link.c', 'host.c'].map((f) => join(dir, f)), '-lm'],
         { encoding: 'utf8' });
         expect(built.status, built.stderr).toBe(0);

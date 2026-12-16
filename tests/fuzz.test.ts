@@ -43,7 +43,7 @@ describe('random programs', () => {
 
             const lowered = lowerModule([file]);
             // The layer refuses these on purpose; the functions are left to JS.
-            const KNOWN = [/compares two values that may both be a read from outside an array/];
+            const KNOWN = [/compares two values that may both be a read from outside an array/, /cannot be lowered: compares two values/];
             const refused = lowered.diagnostics.filter((d) => !KNOWN.some((k) => k.test(d.message)))
                 .map((d) => `${d.message}\n${sourceOf(source, d.message.split(':')[0]!)}`);
             expect(refused.slice(0, 3), `${where}: the generator wrote only what the layer covers`).toEqual([]);

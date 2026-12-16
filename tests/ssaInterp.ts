@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
+/**
+ * @file    ssaInterp.ts — runs a module's SSA, block by block: test scaffolding
+ *          that checks buildSsa against the EIR interpreter, and the range
+ *          analysis against every value a run makes.
+ *
+ * @details Its answers are the compiled code's: a read from outside an array
+ *          is NaN. Beside each value it keeps whether that NaN came from such a
+ *          read (JS's undefined), which only an observer looks at.
+ */
+import type { FnArg, FnObject, SsaFn, SsaInst } from '../src/index';
+
+type Value = number | boolean | FnObject | ArrayLike<number> | undefined;
+
+/** Sees each value an instruction makes, and whether it is a read from outside an array. */
+export type Observer = (fn: SsaFn, inst: SsaInst, value: Value, undef: boolean) => void;
+
+interface Out { value: Value; undef: boolean }
+
+/** Which fields of an object hold a read from outside an array. */
+const UNDEF_FIELDS = new WeakMap<object, Set<string>>();
+
+function walk(o: FnObject, path: readonly string[]): { owner: FnObject; key: string } {
+    let cur = o;
+    for (const k of path.slice(0, -1)) cur = cur[k] as FnObject;
+    return { owner: cur, key: path[path.length - 1]! };
+}
+
+export function runSsa(fns: ReadonlyMap<string, SsaFn>, name: string, args: readonly FnArg[], observe?: Observer): Value {
+    return run(fns, fns.get(name)!, args.map((a) => ({ value: a as Value, undef: false })), observe).value;
+}
+
+function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], observe?: Observer): Out {
+    const env = new Map<number, Out>();
+    const set = (inst: SsaInst, out: Out): void => {
+        env.set(inst.id, out);
+        observe?.(f, inst, out.value, out.undef);
+    };
+    const get = (id: number): Out => {
+        const v = env.get(id);
+        if (!v) throw new Error(`ssa interp: %${id} read before it is defined in ${f.name}`);
+        return v;
+    };
+    const num = (id: number): number => get(id).value as number;
+    let prev = -1;
+    let at = 0;
+    for (let steps = 0; ; steps++) {
+        if (steps > 50_000_000) throw new Error(`ssa interp: ${f.name} does not end`);
+        const block = f.blocks[at]!;
+        // Phis read their arguments as the block is entered, all at once.
+        const k = block.preds.indexOf(prev);
+        const incoming = block.phis.map((p) => get(p.args[k]!));
+        block.phis.forEach((p, i) => set(p, incoming[i]!));
+        for (const inst of block.insts) {
+            const a = inst.args;
+            switch (inst.op) {
+                case 'param': set(inst, args[inst.index]!); break;
+                case 'const': set(inst, { value: inst.value, undef: false }); break;
+                case 'dead': throw new Error(`ssa interp: a dead value ran in ${f.name}`);
+                case 'pi': set(inst, get(a[0]!)); break;
+                case 'neg': set(inst, { value: -num(a[0]!), undef: false }); break;
+                case 'not': set(inst, { value: !get(a[0]!).value, undef: false }); break;
+                case 'len': set(inst, { value: (get(a[0]!).value as ArrayLike<number>).length, undef: false }); break;
+                case 'bin': {
+                    const l = num(a[0]!);
+                    const r = num(a[1]!);
+                    const v = ((): number | boolean => {
+                        switch (inst.bin) {
+                            case '+': return l + r;
+                            case '-': return l - r;
+                            case '*': return l * r;
+                            case '/': return l / r;
+                            case '%': return l % r;
+                            case '<': return l < r;
+                            case '<=': return l <= r;
+                            case '>': return l > r;
+                            case '>=': return l >= r;
+                            case '==': return l === r;
+                            case '!=': return l !== r;
+                            case '|': return l | r;
+                            case '&': return l & r;
+                            case '^': return l ^ r;
+                            case '<<': return l << r;
+                            case '>>': return l >> r;
+                            case '>>>': return l >>> r;
+                        }
+                    })();
+                    set(inst, { value: v, undef: false });
+                    break;
+                }
+                case 'math': {
+                    const m = (Math as unknown as Record<string, (...xs: number[]) => number>)[inst.fn]!;
+                    set(inst, { value: m(...a.map(num)), undef: false });
+                    break;
+                }
+                case 'call': set(inst, run(fns, fns.get(inst.fn)!, a.map(get), observe)); break;
+                case 'load': {
+                    const arr = get(a[0]!).value as ArrayLike<number>;
+                    const v = arr[num(a[1]!)];
+                    set(inst, v === undefined ? { value: NaN, undef: true } : { value: v, undef: false });
+                    break;
+                }
+                case 'store': {
+                    (get(a[0]!).value as Record<number, number>)[num(a[1]!)] = num(a[2]!);
+                    break;
+                }
+                case 'object': {
+                    const o: FnObject = {};
+                    const undef = new Set<string>();
+                    inst.names.forEach((n, i) => {
+                        const v = get(a[i]!);
+                        o[n] = v.value as number;
+                        if (v.undef) undef.add(n);
+                    });
+                    UNDEF_FIELDS.set(o, undef);
+                    set(inst, { value: o, undef: false });
+                    break;
+                }
+                case 'field': {
+                    const { owner, key } = walk(get(a[0]!).value as FnObject, inst.path);
+                    set(inst, { value: owner[key] as Value, undef: UNDEF_FIELDS.get(owner)?.has(key) ?? false });
+                    break;
+                }
+                case 'setField': {
+                    const { owner, key } = walk(get(a[0]!).value as FnObject, inst.path);
+                    const v = get(a[1]!);
+                    owner[key] = v.value as number;
+                    let undef = UNDEF_FIELDS.get(owner);
+                    if (!undef) UNDEF_FIELDS.set(owner, (undef = new Set()));
+                    if (v.undef) undef.add(key); else undef.delete(key);
+                    break;
+                }
+                case 'phi': throw new Error('ssa interp: a phi among instructions');
+            }
+        }
+        const t = block.term!;
+        if (t.k === 'return') return t.value === null ? { value: undefined, undef: false } : get(t.value);
+        prev = at;
+        at = t.k === 'jump' ? t.to : get(t.cond).value ? t.then : t.otherwise;
+    }
+}

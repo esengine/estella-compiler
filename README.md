@@ -30,7 +30,8 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   reading NaN (JS: undefined) and writing nothing, a store converting as the
   constructor does. The two agree everywhere but in `===`/`!==` (undefined
   equals itself, NaN does not), so comparing two values that may both be such a
-  read is refused; a function that returns one returns NaN;
+  read — as the range analysis decides, a parameter included when some call
+  passes it one — is refused; a function that returns one returns NaN;
 - objects of numbers, booleans and such objects, held by reference as JS holds
   them (a parameter is `Shape *`). A new object stands only where nothing else
   can hold it yet — a `const`'s value, a `return`, a field of another new
@@ -65,6 +66,8 @@ interpreter and C emitter.
 |---|---|
 | `eir.ts`, `verify.ts`, `interp.ts`, `inline.ts` | the IR and its checks; systems use the same statements and expressions |
 | `frontend.ts` | `lowerModule` (language) and `lowerProgram` (ECS) share one lowerer |
+| `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare |
+| `ranges.ts` | range analysis over the SSA: each value's interval, and whether it may be a fraction, NaN, -0 or a read from outside an array |
 | `codegen.ts` | `emitModuleC` (language) and `emitC` (ECS) share one emitter and one math runtime |
 | `engine.ts`, `abi.ts`, `builtins.ts`, `moduleState.ts` | ECS dialect only |
 
@@ -103,5 +106,7 @@ pnpm typecheck
 - `subset.test.ts` — what falls outside the subset is refused with a line and a reason;
 - `codegen.test.ts` — the emitted C, compiled by the host compiler, gives the same memory image as the interpreter.
 - `module.test.ts` — the language layer with no engine: each export run as TypeScript, through the interpreter and as C, bit for bit.
+- `ssa.test.ts` — the SSA, run by its own interpreter, answers as the EIR interpreter does;
+- `ranges.test.ts` — every value a run makes lies in the range the analysis gave it;
 - `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), every function run the three ways; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
 - `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.

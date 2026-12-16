@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
+/**
+ * @file    ranges.ts
+ * @brief   What each number in a module function's SSA can be.
+ *
+ * @details For every value: an interval holding each of its non-NaN values,
+ *          and whether it may be a non-integer, NaN, -0, or a read from outside
+ *          an array (JS's undefined). Abstract interpretation over the SSA in
+ *          reverse post-order until nothing changes; a loop header's phi that
+ *          keeps growing is widened to the next of a few fixed bounds, so the
+ *          fixpoint is reached. A `pi` narrows its value by the comparison it
+ *          was taken under.
+ *
+ *          Every bound is sound under rounding: a result that is not exact is
+ *          moved one double outward. tests/ranges.test.ts checks each value a
+ *          run of random programs makes against what this says it can be.
+ */
+import type { BinOp, MathFn } from './eir';
+import type { SsaFn, SsaInst, ValueId } from './ssa';
+
+export interface Range {
+    /** Every non-NaN value v has lo <= v <= hi; an empty interval when lo > hi. */
+    readonly lo: number;
+    readonly hi: number;
+    /** Some value may be finite and not a whole number. */
+    readonly frac: boolean;
+    readonly nan: boolean;
+    readonly negz: boolean;
+    /** Some value may be a read from outside an array: NaN here, undefined in JS. */
+    readonly undef: boolean;
+}
+
+export const TOP: Range = { lo: -Infinity, hi: Infinity, frac: true, nan: true, negz: true, undef: false };
+const NONE: Range = { lo: Infinity, hi: -Infinity, frac: false, nan: false, negz: false, undef: false };
+const INT32: Range = { lo: -2147483648, hi: 2147483647, frac: false, nan: false, negz: false, undef: false };
+
+function exact(v: number): Range {
+    if (Number.isNaN(v)) return { ...NONE, nan: true };
+    return { lo: v, hi: v, frac: Number.isFinite(v) && !Number.isInteger(v), nan: false, negz: Object.is(v, -0), undef: false };
+}
+
+function interval(lo: number, hi: number, rest: Partial<Range> = {}): Range {
+    return { lo, hi, frac: false, nan: false, negz: false, undef: false, ...rest };
+}
+
+const empty = (r: Range): boolean => r.lo > r.hi;
+
+export function join(a: Range, b: Range): Range {
+    return {
+        lo: Math.min(a.lo, b.lo), hi: Math.max(a.hi, b.hi),
+        frac: a.frac || b.frac, nan: a.nan || b.nan, negz: a.negz || b.negz, undef: a.undef || b.undef,
+    };
+}
+
+function same(a: Range, b: Range): boolean {
+    return Object.is(a.lo, b.lo) && Object.is(a.hi, b.hi) && a.frac === b.frac && a.nan === b.nan
+        && a.negz === b.negz && a.undef === b.undef;
+}
+
+// --- one double outward --------------------------------------------------------
+
+const F64 = new Float64Array(1);
+const U64 = new BigUint64Array(F64.buffer);
+
+function nextUp(x: number): number {
+    if (Number.isNaN(x) || x === Infinity) return x;
+    if (x === 0) return Number.MIN_VALUE;
+    F64[0] = x;
+    U64[0] = x > 0 ? U64[0]! + 1n : U64[0]! - 1n;
+    return F64[0]!;
+}
+
+function nextDown(x: number): number {
+    return -nextUp(-x);
+}
+
+/** A computed bound: exact when it is a whole number within 2^53 made from whole numbers, else moved out. */
+function down(x: number, exactInputs: boolean): number {
+    if (Number.isNaN(x)) return -Infinity;
+    return exactInputs && Number.isInteger(x) && Math.abs(x) <= 2 ** 53 ? x : nextDown(x);
+}
+
+function up(x: number, exactInputs: boolean): number {
+    if (Number.isNaN(x)) return Infinity;
+    return exactInputs && Number.isInteger(x) && Math.abs(x) <= 2 ** 53 ? x : nextUp(x);
+}
+
+const mayZero = (r: Range): boolean => r.negz || (r.lo <= 0 && r.hi >= 0);
+const hasInf = (r: Range): boolean => r.lo === -Infinity || r.hi === Infinity;
+const ints = (a: Range, b: Range): boolean => !a.frac && !b.frac;
+
+// --- arithmetic ------------------------------------------------------------------
+
+function neg(a: Range): Range {
+    return { lo: -a.hi, hi: -a.lo, frac: a.frac, nan: a.nan, negz: a.lo <= 0 && a.hi >= 0 && !empty(a), undef: false };
+}
+
+function add(a: Range, b: Range): Range {
+    if (empty(a) || empty(b)) return { ...NONE, nan: a.nan || b.nan || empty(a) || empty(b) };
+    const e = ints(a, b);
+    return {
+        lo: down(a.lo + b.lo, e), hi: up(a.hi + b.hi, e), frac: a.frac || b.frac,
+        nan: a.nan || b.nan || (a.hi === Infinity && b.lo === -Infinity) || (a.lo === -Infinity && b.hi === Infinity),
+        // -0 + -0 is the only sum that is -0.
+        negz: a.negz && b.negz, undef: false,
+    };
+}
+
+function mul(a: Range, b: Range): Range {
+    if (empty(a) || empty(b)) return { ...NONE, nan: true };
+    const e = ints(a, b);
+    const corners = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi];
+    const infZero = (hasInf(a) && mayZero(b)) || (hasInf(b) && mayZero(a));
+    const lo = corners.some(Number.isNaN) ? -Infinity : Math.min(...corners);
+    const hi = corners.some(Number.isNaN) ? Infinity : Math.max(...corners);
+    // A product of two non-negative numbers, neither -0, is never -0; any other
+    // may be, by a zero or by underflow.
+    const negz = !((a.lo >= 0 && !a.negz && b.lo >= 0 && !b.negz));
+    return {
+        lo: down(Math.min(lo, mayZero(a) || mayZero(b) ? 0 : lo), e),
+        hi: up(Math.max(hi, mayZero(a) || mayZero(b) ? 0 : hi), e),
+        frac: a.frac || b.frac, nan: a.nan || b.nan || infZero, negz, undef: false,
+    };
+}
+
+function div(a: Range, b: Range): Range {
+    if (empty(a) || empty(b) || mayZero(b) || hasInf(b)) {
+        return { ...TOP, nan: true };
+    }
+    const corners = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi];
+    return {
+        lo: nextDown(Math.min(...corners)), hi: nextUp(Math.max(...corners)),
+        frac: true, nan: a.nan || b.nan, negz: true, undef: false,
+    };
+}
+
+function rem(a: Range, b: Range): Range {
+    // fmod: the dividend's sign, a magnitude below the divisor's and at most the dividend's.
+    const nan = a.nan || b.nan || mayZero(b) || hasInf(a) || empty(a) || empty(b);
+    if (empty(a) || empty(b)) return { ...NONE, nan: true };
+    const m = Math.max(Math.abs(b.lo), Math.abs(b.hi));
+    const lo = Math.max(Math.min(0, a.lo), -m);
+    const hi = Math.min(Math.max(0, a.hi), m);
+    return { lo, hi, frac: a.frac || b.frac, nan, negz: a.negz || a.lo < 0, undef: false };
+}
+
+/** ToInt32 of a range that is already whole numbers in int32 and never NaN: itself. */
+function asInt32(a: Range): Range | null {
+    return !a.frac && !a.nan && a.lo >= -2147483648 && a.hi <= 2147483647 ? { ...a, negz: false, undef: false } : null;
+}
+
+function bits(op: BinOp, a: Range, b: Range): Range {
+    const x = asInt32(a);
+    const y = asInt32(b);
+    if (op === '>>>') {
+        if (x && x.lo >= 0 && y && y.lo === y.hi) return interval(Math.floor(x.lo / 2 ** (y.lo & 31)), Math.floor(x.hi / 2 ** (y.lo & 31)));
+        return interval(0, 4294967295);
+    }
+    if (op === '&') {
+        // A non-negative int32 operand bounds the result.
+        const n = [x, y].filter((r): r is Range => r !== null && r.lo >= 0).map((r) => r.hi);
+        if (n.length > 0) return interval(0, Math.min(...n));
+    }
+    if (op === '>>' && x && y && y.lo === y.hi) {
+        const s = 2 ** (y.lo & 31);
+        return interval(Math.floor(x.lo / s), Math.floor(x.hi / s));
+    }
+    if ((op === '|' || op === '^') && x && y && x.lo >= 0 && y.lo >= 0) {
+        // Below the next power of two of the larger.
+        const top = 2 ** Math.ceil(Math.log2(Math.max(x.hi, y.hi) + 1)) - 1;
+        return interval(0, Math.min(top, 2147483647));
+    }
+    return INT32;
+}
+
+function math(fn: MathFn, args: readonly Range[]): Range {
+    const a = args[0]!;
+    const monotone = (f: (x: number) => number, frac: boolean, negz: boolean): Range => (empty(a)
+        ? { ...NONE, nan: a.nan }
+        : { lo: f(a.lo), hi: f(a.hi), frac, nan: a.nan, negz, undef: false });
+    switch (fn) {
+        case 'abs': {
+            if (empty(a)) return { ...NONE, nan: a.nan };
+            const lo = a.lo <= 0 && a.hi >= 0 ? 0 : Math.min(Math.abs(a.lo), Math.abs(a.hi));
+            return { lo, hi: Math.max(Math.abs(a.lo), Math.abs(a.hi)), frac: a.frac, nan: a.nan, negz: false, undef: false };
+        }
+        case 'floor': return monotone(Math.floor, false, a.negz);
+        case 'ceil': return monotone(Math.ceil, false, a.negz || a.lo < 0);
+        case 'round': return monotone(Math.round, false, a.negz || a.lo < 0);
+        case 'trunc': return monotone(Math.trunc, false, a.negz || a.lo < 0);
+        case 'fround': return monotone(Math.fround, a.frac, a.negz);
+        case 'sqrt': {
+            if (empty(a)) return { ...NONE, nan: a.nan };
+            return { lo: Math.sqrt(Math.max(a.lo, 0)), hi: Math.sqrt(a.hi), frac: true, nan: a.nan || a.lo < 0, negz: a.negz, undef: false };
+        }
+        case 'sign': return { lo: a.lo < 0 ? -1 : 0, hi: a.hi > 0 ? 1 : 0, frac: false, nan: a.nan, negz: a.negz, undef: false };
+        case 'min': case 'max': {
+            const b = args[1]!;
+            const pick = fn === 'min' ? Math.min : Math.max;
+            if (empty(a) || empty(b)) return { ...NONE, nan: true };
+            return { lo: pick(a.lo, b.lo), hi: pick(a.hi, b.hi), frac: a.frac || b.frac, nan: a.nan || b.nan, negz: a.negz || b.negz, undef: false };
+        }
+        case 'imul': return INT32;
+        case 'clz32': return interval(0, 32);
+        case 'sin': case 'cos': return { lo: -1, hi: 1, frac: true, nan: true, negz: true, undef: false };
+    }
+}
+
+const LOADS: Record<string, Range> = {
+    f64: { ...TOP }, f32: { ...TOP },
+    i32: INT32, u32: interval(0, 4294967295), i16: interval(-32768, 32767), u16: interval(0, 65535),
+    i8: interval(-128, 127), u8: interval(0, 255), u8c: interval(0, 255),
+};
+
+/**
+ * `v` on the side of a branch where `v op w` (or `w op v`) was `truth`. A true
+ * ordering or `===` saw two non-NaN values, so v's NaN and undefined go and its
+ * interval narrows by w's. A false one narrows v's non-NaN values only when w
+ * cannot be NaN, and leaves v's NaN: that alone makes it false.
+ */
+function narrow(v: Range, op: BinOp, w: Range, vLeft: boolean, truth: boolean): Range {
+    const flip: Record<string, BinOp> = { '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
+    const negate: Record<string, BinOp> = { '<': '>=', '<=': '>', '>': '<=', '>=': '<' };
+    const o = vLeft ? op : (flip[op] ?? op);
+    if (truth) {
+        if (o === '!=') return v;
+        return narrowTo(v, o, w, false, false);
+    }
+    if (o === '==') return v;
+    if (o === '!=') return narrowTo(v, '==', w, false, false);
+    if (w.nan) return v;
+    return narrowTo(v, negate[o]!, w, v.nan, v.undef);
+}
+
+function narrowTo(v: Range, o: BinOp, w: Range, nan: boolean, undef: boolean): Range {
+    // A whole-number v below 2.5 is at most 2.
+    const whole = !v.frac;
+    let { lo, hi } = v;
+    switch (o) {
+        case '<': hi = Math.min(hi, whole ? Math.ceil(w.hi) - 1 : nextDown(w.hi)); break;
+        case '<=': hi = Math.min(hi, whole ? Math.floor(w.hi) : w.hi); break;
+        case '>': lo = Math.max(lo, whole ? Math.floor(w.lo) + 1 : nextUp(w.lo)); break;
+        case '>=': lo = Math.max(lo, whole ? Math.ceil(w.lo) : w.lo); break;
+        case '==':
+            return { lo: Math.max(lo, w.lo), hi: Math.min(hi, w.hi), frac: v.frac && w.frac, nan, negz: v.negz && mayZero(w), undef };
+        default: return v;
+    }
+    return { ...v, lo, hi, nan, undef };
+}
+
+// --- the analysis ---------------------------------------------------------------
+
+export interface Ranges {
+    of(id: ValueId): Range;
+    /** What the function may return: the join of its returns. */
+    readonly returns: Range;
+    /** Blocks some path from the entry reaches. */
+    readonly reachable: ReadonlySet<number>;
+}
+
+const WIDEN = [-(2 ** 53), -4294967296, -2147483648, -1, 0, 1, 2147483647, 4294967295, 2 ** 53];
+
+function widen(old: Range, now: Range): Range {
+    const lo = now.lo < old.lo ? ([...WIDEN].reverse().find((t) => t <= now.lo) ?? -Infinity) : now.lo;
+    const hi = now.hi > old.hi ? (WIDEN.find((t) => t >= now.hi) ?? Infinity) : now.hi;
+    return { ...now, lo, hi };
+}
+
+/**
+ * The range of every value in `f`. `callee` gives what a called function may
+ * return; a module's functions are analysed callee first.
+ */
+export function analyzeRanges(
+    f: SsaFn,
+    callee: (name: string) => Range = () => ({ ...TOP, undef: true }),
+    /** Whether some call passes the parameter a read from outside an array; JS passes it on as undefined. */
+    paramUndef: (index: number) => boolean = () => false,
+): Ranges {
+    const ranges = new Map<ValueId, Range>();
+    const reachable = new Set<number>();
+    const order: number[] = [];
+    const seen = new Set<number>();
+    const visit = (b: number): void => {
+        if (seen.has(b)) return;
+        seen.add(b);
+        const t = f.blocks[b]!.term!;
+        if (t.k === 'jump') visit(t.to);
+        if (t.k === 'branch') { visit(t.then); visit(t.otherwise); }
+        order.push(b);
+    };
+    visit(0);
+    order.reverse();
+    for (const b of order) reachable.add(b);
+    const rank = new Map(order.map((b, i) => [b, i]));
+
+    const get = (id: ValueId): Range => ranges.get(id) ?? NONE;
+    // Object fields are taken together: a field may hold an outside read if any field was given one.
+    let fieldsUndef = false;
+    const visits = new Map<ValueId, number>();
+
+    const transfer = (i: SsaInst): Range => {
+        const a = i.args.map(get);
+        switch (i.op) {
+            case 'param': return i.type.k === 'f64' ? { ...TOP, undef: paramUndef(i.index) } : NONE;
+            case 'const': return typeof i.value === 'number' ? exact(i.value) : NONE;
+            case 'dead': return NONE;
+            case 'neg': return neg(a[0]!);
+            case 'not': return NONE;
+            case 'len': return interval(0, 4294967295);
+            case 'bin':
+                switch (i.bin) {
+                    case '+': return add(a[0]!, a[1]!);
+                    case '-': return add(a[0]!, neg(a[1]!));
+                    case '*': return mul(a[0]!, a[1]!);
+                    case '/': return div(a[0]!, a[1]!);
+                    case '%': return rem(a[0]!, a[1]!);
+                    case '|': case '&': case '^': case '<<': case '>>': case '>>>': return bits(i.bin, a[0]!, a[1]!);
+                    default: return NONE;
+                }
+            case 'math': return math(i.fn, a);
+            case 'call': return i.type.k === 'f64' ? callee(i.fn) : NONE;
+            case 'load': return { ...LOADS[i.elem]!, nan: true, undef: true };
+            case 'object': return NONE;
+            case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
+            case 'store': case 'setField': return NONE;
+            case 'pi': {
+                const c = f.values[i.cond]!;
+                if (c.op !== 'bin') return a[0]!;
+                const [l, r] = c.args;
+                const v = a[0]!;
+                // The pi copies the operand it stands for; read the other side as it was compared.
+                const vLeft = l === i.args[0];
+                return narrow(v, c.bin, get(vLeft ? r! : l!), vLeft, i.truth);
+            }
+            case 'phi': {
+                const block = f.blocks[i.block]!;
+                let r = NONE;
+                i.args.forEach((arg, k) => { if (reachable.has(block.preds[k]!)) r = join(r, get(arg)); });
+                return r;
+            }
+        }
+    };
+
+    for (let changed = true, rounds = 0; changed; rounds++) {
+        if (rounds > 200) throw new Error(`ranges: ${f.name} reached no fixpoint`);
+        changed = false;
+        for (const b of order) {
+            const block = f.blocks[b]!;
+            for (const i of [...block.phis, ...block.insts]) {
+                if ((i.op === 'object' || i.op === 'setField')
+                    && i.args.slice(i.op === 'setField' ? 1 : 0).some((x) => get(x).undef) && !fieldsUndef) {
+                    fieldsUndef = true;
+                    changed = true;
+                }
+                let now = transfer(i);
+                const old = ranges.get(i.id);
+                if (old && same(old, now)) continue;
+                // A phi on a loop's back edge that keeps growing is widened.
+                const back = i.op === 'phi' && f.blocks[i.block]!.preds.some((p) => (rank.get(p) ?? -1) >= (rank.get(i.block) ?? 0));
+                const n = (visits.get(i.id) ?? 0) + 1;
+                visits.set(i.id, n);
+                if (back && old && n > 2) now = join(old, widen(old, now));
+                if (old && same(old, now)) continue;
+                ranges.set(i.id, now);
+                changed = true;
+            }
+        }
+    }
+
+    let returns = NONE;
+    for (const b of order) {
+        const t = f.blocks[b]!.term!;
+        if (t.k === 'return' && t.value !== null) returns = join(returns, get(t.value));
+    }
+    return { of: get, returns, reachable };
+}
+
+/**
+ * The ranges of every function in a module, each analysed after the ones it
+ * calls — the order `lowerModule` lowers them in.
+ */
+export function analyzeModule(fns: ReadonlyMap<string, SsaFn>): Map<string, Ranges> {
+    // A parameter may be undefined when some call passes it an outside read: which
+    // calls do is only known once their callers are analysed, so to a fixpoint.
+    const undefParams = new Map<string, Set<number>>();
+    for (let round = 0; ; round++) {
+        if (round > fns.size + 2) throw new Error('ranges: parameters reached no fixpoint');
+        const out = new Map<string, Ranges>();
+        const of = (name: string): Ranges => {
+            let r = out.get(name);
+            if (!r) {
+                r = analyzeRanges(fns.get(name)!, (callee) => of(callee).returns,
+                    (k) => undefParams.get(name)?.has(k) ?? false);
+                out.set(name, r);
+            }
+            return r;
+        };
+        for (const name of fns.keys()) of(name);
+        let grew = false;
+        for (const [name, f] of fns) {
+            const r = out.get(name)!;
+            for (const inst of f.values) {
+                if (inst.op !== 'call' || !r.reachable.has(inst.block)) continue;
+                inst.args.forEach((a, k) => {
+                    if (!r.of(a).undef) return;
+                    let set = undefParams.get(inst.fn);
+                    if (!set) undefParams.set(inst.fn, (set = new Set()));
+                    if (!set.has(k)) { set.add(k); grew = true; }
+                });
+            }
+        }
+        if (!grew) return out;
+    }
+}
+
+/** The first `===`/`!==` both of whose sides may be a read from outside an array, or null. */
+export function undefinedComparison(f: SsaFn, r: Ranges): ValueId | null {
+    for (const id of f.equalities) {
+        const inst = f.values[id]!;
+        if (!r.reachable.has(inst.block)) continue;
+        if (inst.args.every((a) => r.of(a).undef)) return id;
+    }
+    return null;
+}

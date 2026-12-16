@@ -12,7 +12,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CFLAGS, emitModuleC, findHostCC, lowerModule, uninstallEngine, type FnArg } from '../src/index';
+import { CFLAGS, compilerFlags, emitModuleC, findHostCC, lowerModule, uninstallEngine, type FnArg } from '../src/index';
 import * as nbody from './fixtures/bench/nbody';
 import * as spectral from './fixtures/bench/spectral';
 import * as fannkuch from './fixtures/bench/fannkuch';
@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
 }
 `);
             const exe = join(dir, `bench${process.platform === 'win32' ? '.exe' : ''}`);
-            const built = spawnSync(findHostCC()!, [...CFLAGS, '-Wall', '-Wextra', '-o', exe,
+            const built = spawnSync(findHostCC()!, [...CFLAGS, ...compilerFlags(findHostCC()!), '-Wall', '-Wextra', '-o', exe,
                 join(dir, 'main.c'), join(dir, 'kernel.c'), '-lm'], { encoding: 'utf8' });
             expect(built.status, built.stderr).toBe(0);
             expect(built.stderr.trim(), 'the generated C must compile without a warning').toBe('');

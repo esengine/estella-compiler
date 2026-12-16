@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
+/**
+ * @file    gcc-ranges.test.ts — the program that showed GCC 16 narrowing a factor
+ *          of a product as if the product could not be NaN (see GCC_FLAGS). Built
+ *          with CFLAGS and compilerFlags it must answer 88.3333: whatever the
+ *          host compiler, the flags it is given keep this meaning.
+ */
+import { expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CFLAGS, compilerFlags, findHostCC } from '../src/index';
+
+const PROGRAM = `#include <stdio.h>
+#include <stdint.h>
+#include <math.h>
+static inline int at(double i, uint32_t n) {
+    uint32_t k;
+    if (!(i >= 0.0 && i < 4294967296.0)) return 0;
+    k = (uint32_t)i;
+    return k < n && (double)k == i;
+}
+static inline double ld(const uint16_t *p, uint32_t n, double i) { return at(i, n) ? (double)p[(uint32_t)i] : (double)NAN; }
+static inline double mx(double a, double b) {
+    if (isnan(a) || isnan(b)) return (double)NAN;
+    if (a == b) return signbit(a) ? b : a;
+    return a > b ? a : b;
+}
+__attribute__((noinline)) double g(double i, double v, const uint16_t *a, uint32_t n) {
+    if (ld(a, n, i) * v > -2147483649.0) return 1.0;
+    return mx(v + 256.0 / v, -6.0);
+}
+int main(void) { uint16_t a[1] = { 65535 }; printf("%.4f\\n", g(3.0, 3.0, a, 1)); return 0; }
+`;
+
+it('a NaN factor leaves the other unbounded, at every optimisation level', () => {
+    const cc = findHostCC();
+    expect(cc, 'a host C compiler').not.toBeNull();
+    const dir = mkdtempSync(join(tmpdir(), 'estella-gcc-ranges-'));
+    writeFileSync(join(dir, 'p.c'), PROGRAM);
+    for (const level of ['-O1', '-O2', '-O3']) {
+        const exe = join(dir, `p${level}${process.platform === 'win32' ? '.exe' : ''}`);
+        const flags = [...CFLAGS.filter((f) => !/^-O/.test(f)), level, ...compilerFlags(cc!)];
+        const built = spawnSync(cc!, [...flags, '-o', exe, join(dir, 'p.c'), '-lm'], { encoding: 'utf8' });
+        expect(built.status, built.stderr).toBe(0);
+        expect(spawnSync(exe, [], { encoding: 'utf8' }).stdout.trim(), `${cc} ${level}`).toBe('88.3333');
+    }
+});

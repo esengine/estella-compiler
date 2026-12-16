@@ -10,7 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-    CFLAGS, findHostCC, flushCommands, materialize, planFor, type AbiMemory, type CModule, type EirSystem,
+    CFLAGS, compilerFlags, findHostCC, flushCommands, materialize, planFor, type AbiMemory, type CModule, type EirSystem,
 } from '../src/index';
 
 const CC = findHostCC();
@@ -123,7 +123,7 @@ export function build(dir: string, cModule: CModule, symbol: string, how: Addres
     writeFileSync(join(dir, 'main.c'), MAIN_C);
     const exe = join(dir, `${symbol}${process.platform === 'win32' ? '.exe' : ''}`);
     const out = spawnSync(CC!, [
-        ...CFLAGS, '-Wall', '-Wextra',
+        ...CFLAGS, ...compilerFlags(CC!), '-Wall', '-Wextra',
         ...(how === 'offset' ? ['-DES_ADDR_BASE'] : []),
         `-DES_ENTRY=${symbol}`,
         '-o', exe,
