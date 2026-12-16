@@ -1092,7 +1092,7 @@ class SystemLowerer {
         // The two namespaces divide by who specifies the answer, and the message
         // has to say so: refusing `Math.sin` without naming `exact.sin` reads as
         // "trigonometry cannot be compiled", which is no longer true.
-        if (receiver === 'Math' && specified) {
+        if (receiver === 'Math' && specified && !engine().exact.replacesMath) {
             throw new NotInSubset(node,
                 `Math.${fn} is implementation-defined, so a compiled build may disagree with the `
                 + `interpreter — call exact.${fn} instead, which the engine specifies`);

@@ -94,6 +94,13 @@ export interface EngineExactCoefficients {
 
 export interface EngineExact {
     readonly coefficients: EngineExactCoefficients;
+    /**
+     * Set when the engine's builds run a project's `Math.sin` and `Math.cos` as
+     * `sin` and `cos` here: then both roads compute one function, and a compiled
+     * `Math.sin` is as exact as a compiled `exact.sin`. Unset, `Math.sin` is the
+     * host's, which no compiled build can promise to match.
+     */
+    readonly replacesMath?: boolean;
     /** The interpreted answer the emitted C must match bit for bit. */
     sin(x: number): number;
     cos(x: number): number;
