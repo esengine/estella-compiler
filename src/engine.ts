@@ -166,6 +166,42 @@ export function installEngine(facts: EngineFacts): void {
 }
 
 /** The installed engine; throws if none was installed. */
+/** What a fact of no engine answers when something asks for it anyway. */
+function none(what: string): never {
+    throw new Error(`compiler: ${what}, and no engine is installed — the language layer has none of its own`);
+}
+
+/**
+ * The facts a program compiles against when no engine is installed: no
+ * components, no resources, no strings, no random state, no exact sin and cos.
+ * What is left is the language — numbers, booleans and functions — which is all
+ * `lowerModule` needs.
+ */
+export const NO_ENGINE: EngineFacts = {
+    components: {},
+    resources: {
+        names: [], declared: () => null, layout: () => null, blockBytes: () => 0, methodBit: () => null,
+    },
+    get abi(): EngineAbi { return none('an ECS ABI was asked for'); },
+    exact: {
+        replacesMath: false,
+        get coefficients(): EngineExactCoefficients { return none('exact trigonometry was asked for'); },
+        sin: () => none('exact sin was asked for'),
+        cos: () => none('exact cos was asked for'),
+    },
+};
+
+/**
+ * Run `fn` against the installed engine, or against `NO_ENGINE` when there is
+ * none: the language layer's entry points work either way, and an engine's
+ * facts (its exact sin and cos, say) apply when one is there.
+ */
+export function withAnyEngine<T>(fn: () => T): T {
+    if (installed) return fn();
+    installed = NO_ENGINE;
+    try { return fn(); } finally { installed = null; }
+}
+
 export function engine(): EngineFacts {
     if (!installed) {
         throw new Error('compiler: no engine installed. Call installEngine(...) first: '

@@ -35,6 +35,8 @@ class Verifier {
         private readonly sys: EirSystem,
         private readonly comps: ReadonlyMap<string, CompShape>,
         private readonly fns: ReadonlyMap<string, EirFn>,
+        /** What a `return` must carry: a function's return type, or null in a system. */
+        private readonly returns: EirType | null = null,
     ) {
         for (const l of [...sys.params, ...sys.locals]) {
             if (this.byId.has(l.id)) this.fail(`local %${l.id} ('${l.name}') is declared twice`);
@@ -184,9 +186,16 @@ class Verifier {
             case 'continue': case 'break':
                 if (this.loopDepth === 0) this.fail(`'${s.s}' outside a row loop`);
                 break;
-            case 'return':
-                if (s.value !== null) this.fail('a system statement returns a value');
+            case 'return': {
+                if (!this.returns) {
+                    if (s.value !== null) this.fail('a system statement returns a value');
+                    break;
+                }
+                const t = s.value ? this.exprType(s.value) : null;
+                if (!s.value) this.fail(`a return with no value where ${typeName(this.returns)} is declared`);
+                else if (t && t.k !== this.returns.k) this.fail(`returns a ${typeName(t)} where ${typeName(this.returns)} is declared`);
                 break;
+            }
             case 'random': {
                 if (!engine().random) this.fail('Math.random, and the engine gives no random state');
                 const local = this.local(s.id)?.type;
@@ -338,5 +347,18 @@ export function verifySystem(
 ): VerifyError[] {
     const v = new Verifier(sys, comps, fns);
     for (const s of sys.body) v.stmt(s);
+    return v.errors;
+}
+
+/**
+ * Every type claim in a module function, re-proved: its returns carry its
+ * declared type, and its parameters are values, not world references.
+ */
+export function verifyFn(fn: EirFn, fns: ReadonlyMap<string, EirFn>): VerifyError[] {
+    const v = new Verifier({ name: fn.name, params: fn.params, locals: fn.locals, body: fn.body }, new Map(), fns, fn.ret);
+    for (const p of fn.params) {
+        if (p.type.k !== 'f64' && p.type.k !== 'bool') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
+    }
+    for (const s of fn.body) v.stmt(s);
     return v.errors;
 }

@@ -26,7 +26,7 @@
  */
 import { dirname, sep } from 'node:path';
 import ts from 'typescript';
-import { engine } from './engine';
+import { engine, withAnyEngine } from './engine';
 import { moduleStateOf, type ModuleState } from './moduleState';
 import {
     BOOL, ENTITY, F64, HOST_ENC, STR,
@@ -34,7 +34,7 @@ import {
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
-    type MathFn,
+    type MathFn, typeName,
 } from './eir';
 
 export interface Diagnostic {
@@ -226,6 +226,12 @@ function literalKey(node: ts.Expression | undefined): string | number | null {
 }
 
 /** Whether any place in `tree` is rooted in local `id`. */
+/** Whether every path through `stmts` ends at a `return`. */
+function alwaysReturns(stmts: readonly Stmt[]): boolean {
+    return stmts.some((st) => st.s === 'return'
+        || (st.s === 'if' && alwaysReturns(st.then) && alwaysReturns(st.otherwise)));
+}
+
 function mentions(tree: unknown, id: number): boolean {
     if (Array.isArray(tree)) return tree.some((t) => mentions(t, id));
     if (tree === null || typeof tree !== 'object') return false;
@@ -304,6 +310,9 @@ class SystemLowerer {
      * which may not draw at all.
      */
     private pending: Stmt[] | null = null;
+    /** The type a whole-bodied function returns (`lowerBody`); null in a system,
+     *  whose `return` leaves it with no value. */
+    private fnReturn: EirType | null = null;
 
     constructor(
         private readonly comps: Map<string, CompShape>,
@@ -350,15 +359,7 @@ class SystemLowerer {
 
     /** Lower a module-level function; `lower` does the same for a system body. */
     lowerFn(name: string, params: readonly ts.ParameterDeclaration[], body: ts.ConciseBody): EirFn {
-        const bound = params.map((p) => {
-            if (!ts.isIdentifier(p.name)) throw new NotInSubset(p, 'a parameter must be a plain name');
-            if (!p.type) {
-                throw new NotInSubset(p, `parameter '${p.name.text}' needs a type annotation`);
-            }
-            const t = annotatedType(p.type);
-            if (!t) throw new NotInSubset(p.type, 'a parameter must be annotated number or boolean');
-            return this.define(p.name.text, t);
-        });
+        const bound = this.bindParams(params);
         // One `return <expr>` and nothing else: that is what makes inlining a
         // substitution rather than a control-flow splice, and it covers the
         // numeric helpers the corpus writes.
@@ -379,6 +380,45 @@ class SystemLowerer {
             body: [{ s: 'return', value }],
             ret: value.type,
         };
+    }
+
+    /**
+     * A function with a whole body: statements, and a `return` of `ret` on every
+     * path. What `lowerModule` compiles; a helper a system calls stays one
+     * `return` (`lowerFn`), because the inliner substitutes it.
+     */
+    lowerBody(name: string, params: readonly ts.ParameterDeclaration[], body: ts.ConciseBody, ret: EirType): EirFn {
+        const bound = this.bindParams(params);
+        this.fnReturn = ret;
+        const stmts = ts.isBlock(body)
+            ? this.scoped(() => body.statements.flatMap((st) => this.stmt(st)))
+            : [this.returnOf(body)];
+        // C has no `undefined` to fall off the end with, and JS would return one.
+        if (!alwaysReturns(stmts)) {
+            throw new NotInSubset(body, `'${name}' can reach its end without returning a ${typeName(ret)}`);
+        }
+        const paramIds = new Set(bound.map((b) => b.id));
+        return { name, params: bound, locals: this.locals.filter((l) => !paramIds.has(l.id)), body: stmts, ret };
+    }
+
+    private returnOf(node: ts.Expression): Stmt {
+        const value = this.expr(node);
+        if (value.type.k !== this.fnReturn!.k) {
+            throw new NotInSubset(node, `returns a ${typeName(value.type)} where ${typeName(this.fnReturn!)} is declared`);
+        }
+        return { s: 'return', value };
+    }
+
+    private bindParams(params: readonly ts.ParameterDeclaration[]): Local[] {
+        return params.map((p) => {
+            if (!ts.isIdentifier(p.name)) throw new NotInSubset(p, 'a parameter must be a plain name');
+            if (!p.type) {
+                throw new NotInSubset(p, `parameter '${p.name.text}' needs a type annotation`);
+            }
+            const t = annotatedType(p.type);
+            if (!t) throw new NotInSubset(p.type, 'a parameter must be annotated number or boolean');
+            return this.define(p.name.text, t);
+        });
     }
 
     /** The constant a dotted path names, or null when the root is not one. */
@@ -619,6 +659,10 @@ class SystemLowerer {
         // A bare `return` leaves the SYSTEM; one with a value belongs to a
         // module function, which `fn()` lowers on its own.
         if (ts.isReturnStatement(node)) {
+            if (this.fnReturn) {
+                if (!node.expression) throw new NotInSubset(node, `a return needs a ${typeName(this.fnReturn)}`);
+                return [this.returnOf(node.expression)];
+            }
             if (node.expression) throw new NotInSubset(node, 'a system returns no value');
             return [{ s: 'return', value: null }];
         }
@@ -1611,35 +1655,7 @@ export function lowerProgram(
     // Constants and components first: a system in one file names both from another.
     // Only top-level `const`: a module `let` is state another system writes, folding it compiles a stale value.
     // A name two files declare folds only when both give the same value: a system names it unqualified.
-    const initializers = new Map<string, ts.Expression[]>();
-    for (const sf of sources) {
-        for (const st of sf.statements) {
-            if (!ts.isVariableStatement(st) || !(st.declarationList.flags & ts.NodeFlags.Const)) continue;
-            for (const d of st.declarationList.declarations) {
-                if (!ts.isIdentifier(d.name) || !d.initializer) continue;
-                const list = initializers.get(d.name.text);
-                if (list) list.push(d.initializer); else initializers.set(d.name.text, [d.initializer]);
-            }
-        }
-    }
-    const resolving = new Set<string>();
-    const resolved = new Map<string, ConstValue | null>();
-    const named = (name: string): ConstValue | null => {
-        if (resolved.has(name)) return resolved.get(name)!;
-        const inits = initializers.get(name);
-        if (!inits || resolving.has(name)) return null;
-        resolving.add(name);
-        const values = inits.map((init) => constValue(init, named));
-        resolving.delete(name);
-        const first = values[0] ?? null;
-        const agreed = first !== null && values.every((v) => JSON.stringify(v) === JSON.stringify(first)) ? first : null;
-        resolved.set(name, agreed);
-        return agreed;
-    };
-    for (const name of initializers.keys()) {
-        const v = named(name);
-        if (v !== null) consts.set(name, v);
-    }
+    for (const [name, v] of moduleConsts(sources)) consts.set(name, v);
     // Interfaces first: an event's payload may name one declared in another file.
     const interfaces = new Map<string, ts.InterfaceDeclaration>();
     for (const sf of sources) {
@@ -1822,6 +1838,139 @@ export function lowerProgram(
 }
 
 /** The deepest directory every file is in. */
+/** What `lowerModule` made of a program's functions. */
+export interface ModuleLowering {
+    /** Every function that lowered, exported or not: an export may call any of them. */
+    readonly fns: ReadonlyMap<string, EirFn>;
+    /** The exported functions that lowered, in source order: the module's entry points. */
+    readonly exports: readonly string[];
+    /** One per exported function that did not lower, saying why. */
+    readonly diagnostics: readonly Diagnostic[];
+}
+
+/**
+ * The language layer's front door: the functions a program declares at module
+ * level, each with its whole body, as EIR. No engine is needed — nothing here
+ * is a component, a query or a resource — and the exported ones are the entry
+ * points a backend makes callable.
+ */
+export function lowerModule(files: readonly string[]): ModuleLowering {
+    return withAnyEngine(() => {
+        const program = ts.createProgram([...files], {
+            target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext,
+            strict: true, noEmit: true, skipLibCheck: true, allowJs: false,
+        });
+        const checker = program.getTypeChecker();
+        const wanted = new Set(files.map(normalizePath));
+        const sources = program.getSourceFiles()
+            .filter((sf) => wanted.has(normalizePath(sf.fileName)) && !sf.isDeclarationFile);
+        const consts = moduleConsts(sources);
+
+        interface Candidate {
+            readonly name: string;
+            readonly decl: ts.SignatureDeclaration;
+            readonly params: readonly ts.ParameterDeclaration[];
+            readonly body: ts.ConciseBody;
+            readonly exported: boolean;
+            readonly sf: ts.SourceFile;
+        }
+        const exportedOf = (st: ts.Statement): boolean =>
+            (ts.canHaveModifiers(st) ? ts.getModifiers(st) : undefined)
+                ?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false;
+        const candidates: Candidate[] = [];
+        for (const sf of sources) {
+            for (const st of sf.statements) {
+                if (ts.isFunctionDeclaration(st) && st.name && st.body) {
+                    candidates.push({ name: st.name.text, decl: st, params: st.parameters, body: st.body, exported: exportedOf(st), sf });
+                } else if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.Const)) {
+                    for (const d of st.declarationList.declarations) {
+                        const init = d.initializer;
+                        if (!ts.isIdentifier(d.name) || !init || !(ts.isArrowFunction(init) || ts.isFunctionExpression(init))) continue;
+                        candidates.push({ name: d.name.text, decl: init, params: init.parameters, body: init.body, exported: exportedOf(st), sf });
+                    }
+                }
+            }
+        }
+        // The checker answers the return type, so a function need not annotate it.
+        const returnOf = (decl: ts.SignatureDeclaration): EirType | null => {
+            const sig = checker.getSignatureFromDeclaration(decl);
+            if (!sig) return null;
+            const flags = checker.getReturnTypeOfSignature(sig).flags;
+            if (flags & ts.TypeFlags.NumberLike) return F64;
+            if (flags & ts.TypeFlags.BooleanLike) return BOOL;
+            return null;
+        };
+
+        const fns = new Map<string, EirFn>();
+        const failures = new Map<string, string>();
+        // In dependency order by repeated passes, until one lowers nothing: a
+        // function may call one declared after it.
+        let pending = candidates;
+        for (let progress = true; progress && pending.length > 0;) {
+            progress = false;
+            const left: Candidate[] = [];
+            for (const c of pending) {
+                const ret = returnOf(c.decl);
+                if (!ret) { failures.set(c.name, 'a function must return a number or a boolean'); continue; }
+                try {
+                    fns.set(c.name, new SystemLowerer(new Map(), new Map(), consts, fns, failures)
+                        .lowerBody(c.name, c.params, c.body, ret));
+                    failures.delete(c.name);
+                    progress = true;
+                } catch (e) {
+                    if (!(e instanceof NotInSubset)) throw e;
+                    failures.set(c.name, e.message);
+                    left.push(c);
+                }
+            }
+            pending = left;
+        }
+        const diagnostics: Diagnostic[] = candidates
+            .filter((c) => c.exported && !fns.has(c.name))
+            .map((c) => ({
+                file: c.sf.fileName, line: lineOf(c.sf, c.decl), kind: 'pending' as const, severity: 'note' as const,
+                message: `${c.name}: ${failures.get(c.name) ?? 'not lowered'}`,
+            }));
+        return { fns, exports: candidates.filter((c) => c.exported && fns.has(c.name)).map((c) => c.name), diagnostics };
+    });
+}
+
+/** Module-level `const`s whose value is a literal, by name. A name two files
+ *  declare folds only when both give the same value. */
+function moduleConsts(sources: readonly ts.SourceFile[]): Map<string, ConstValue> {
+    const out = new Map<string, ConstValue>();
+    const initializers = new Map<string, ts.Expression[]>();
+    for (const sf of sources) {
+        for (const st of sf.statements) {
+            if (!ts.isVariableStatement(st) || !(st.declarationList.flags & ts.NodeFlags.Const)) continue;
+            for (const d of st.declarationList.declarations) {
+                if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+                const list = initializers.get(d.name.text);
+                if (list) list.push(d.initializer); else initializers.set(d.name.text, [d.initializer]);
+            }
+        }
+    }
+    const resolving = new Set<string>();
+    const resolved = new Map<string, ConstValue | null>();
+    const named = (name: string): ConstValue | null => {
+        if (resolved.has(name)) return resolved.get(name)!;
+        const inits = initializers.get(name);
+        if (!inits || resolving.has(name)) return null;
+        resolving.add(name);
+        const values = inits.map((init) => constValue(init, named));
+        resolving.delete(name);
+        const first = values[0] ?? null;
+        const agreed = first !== null && values.every((v) => JSON.stringify(v) === JSON.stringify(first)) ? first : null;
+        resolved.set(name, agreed);
+        return agreed;
+    };
+    for (const name of initializers.keys()) {
+        const v = named(name);
+        if (v !== null) out.set(name, v);
+    }
+    return out;
+}
+
 function commonDirectory(files: readonly string[]): string {
     const split = files.map((f) => dirname(normalizePath(f)).split('/'));
     const first = split[0] ?? [];

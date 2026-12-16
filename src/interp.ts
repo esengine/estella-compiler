@@ -13,8 +13,8 @@
  *          obviously correct, not fast; anything clever here would be a second
  *          place for a bug to hide from the backend it exists to check.
  */
-import { engine } from './engine';
-import type { EirFn, EirSystem, Expr, Place, QueryArg, Stmt } from './eir';
+import { engine, withAnyEngine } from './engine';
+import { BOOL, F64, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -349,4 +349,30 @@ export function jsHost(world: EirWorld): EirHost {
 /** Run against a JS-object world. Shorthand for runSystemOn(sys, jsHost(world)). */
 export function runSystem(sys: EirSystem, world: EirWorld, fns: Fns = new Map()): void {
     runSystemOn(sys, jsHost(world), fns);
+}
+
+/** A host for code that touches no world: every question is a compiler bug. */
+const NO_WORLD: EirHost = {
+    rows: () => { throw new Error('EIR: a module function has no world to query'); },
+    readField: () => { throw new Error('EIR: a module function has no world to read'); },
+    writeField: () => { throw new Error('EIR: a module function has no world to write'); },
+    resource: () => { throw new Error('EIR: a module function has no resources'); },
+    service: () => { throw new Error('EIR: a module function has no services'); },
+    str: () => { throw new Error('EIR: a module function holds no strings'); },
+    emit: () => { throw new Error('EIR: a module function sends nothing'); },
+    flush: () => undefined,
+};
+
+/**
+ * Call one of a module's functions by name: the reference answer every backend
+ * is compared against, as `runSystem` is for a system.
+ */
+export function callFn(fns: Fns, name: string, args: readonly (number | boolean)[]): number | boolean {
+    const def = fns.get(name);
+    if (!def) throw new Error(`EIR: no function '${name}'`);
+    const call: Expr = {
+        e: 'call', target: { k: 'fn', name }, type: def.ret,
+        args: args.map((v) => ({ e: 'const', value: v, type: typeof v === 'boolean' ? BOOL : F64 })),
+    };
+    return withAnyEngine(() => evalExpr(call, new Frame(), fns, NO_WORLD, new Map()));
 }

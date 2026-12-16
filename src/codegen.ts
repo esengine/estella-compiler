@@ -27,7 +27,7 @@
  *          `-ffp-contract=off` in CFLAGS — a fused multiply-add is more accurate
  *          than what JS computes, and more accurate is still different.
  */
-import { engine } from './engine';
+import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
 import {
     abiHandshake, planFor,
     type AbiHandshake, type AbiLayout, type FieldOffsets, type Leaf, type SysPlan,
@@ -119,6 +119,154 @@ export interface CModule {
 // the runtime header — memory access, and the Math ECMAScript actually specifies
 // =============================================================================
 
+/** The includes and the floating-point pragma every emitted header opens with. */
+const PRELUDE = `#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+
+/* A fused multiply-add is MORE accurate than the double rounding JS does, and
+   more accurate is still a different number. GCC does not implement this pragma
+   and warns about it, so the flag in CFLAGS is the one that has to be there. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
+`;
+
+/** ES_EXPORT: what makes a symbol loadable by name on every platform. */
+const EXPORT_MACRO = `/* A host that LOADS this asks the platform for a symbol by name, and on
+   Windows nothing is exported from a DLL unless it says so — the module
+   builds, loads, and answers null to every lookup. A wasm link names its
+   exports on the command line instead, so this is inert there. */
+#if defined(_WIN32)
+#define ES_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__)
+#define ES_EXPORT __attribute__((visibility("default")))
+#else
+#define ES_EXPORT
+#endif
+`;
+
+/**
+ * The language's runtime: the Math operations ECMAScript specifies exactly, each
+ * written out where libm differs, and the exact trigonometry when an engine
+ * supplies its coefficients. Shared by a system module and a function module.
+ */
+function mathRuntime(EX: EngineExactCoefficients | null): string {
+    const trig = EX ? `/* ---------------------------------------------------------------------------
+   Trigonometry, SPECIFIED. Math.sin is implementation-defined, so an
+   interpreted build and a compiled one may both be right and disagree — which
+   for a differential pixel gate is a red frame with no bug behind it.
+
+   These are the same range reduction, the same polynomial and the same ORDER as
+   sdk/src/math/exact.ts, line for line. Reordering either side is a change to
+   the result, and a differential compares them bit for bit.
+
+   The COEFFICIENTS come from that file, written in below: what is implemented
+   twice here is the structure, which a differential can compare, and not
+   fifteen decimals, which retyping only puts at risk.
+   --------------------------------------------------------------------------- */
+#define ES_PIO2_HI ${num(EX.PIO2_HI)}
+#define ES_PIO2_LO ${num(EX.PIO2_LO)}
+#define ES_TWO_OVER_PI ${num(EX.TWO_OVER_PI)}
+
+static inline double es_kernel_sin(double x) {
+    double z = x * x;
+    double r = ${num(EX.S1)} + z * (${num(EX.S2)}
+        + z * (${num(EX.S3)} + z * (${num(EX.S4)}
+        + z * (${num(EX.S5)} + z * ${num(EX.S6)}))));
+    return x + x * z * r;
+}
+
+static inline double es_kernel_cos(double x) {
+    double z = x * x;
+    double r = ${num(EX.C1)} + z * (${num(EX.C2)}
+        + z * (${num(EX.C3)} + z * (${num(EX.C4)}
+        + z * (${num(EX.C5)} + z * ${num(EX.C6)}))));
+    return 1.0 - 0.5 * z + z * z * r;
+}
+
+/* Math.round's rule, as floor(x + 0.5) rather than es_round: the TS side
+   reduces with that same expression, and the two must agree on a tie. */
+static inline double es_trig_quadrant(double x, double *r) {
+    double n = floor(x * ES_TWO_OVER_PI + 0.5);
+    *r = (x - n * ES_PIO2_HI) - n * ES_PIO2_LO;
+    double q = fmod(n, 4.0);
+    if (q < 0.0) q += 4.0;
+    return q;
+}
+
+static inline double es_exact_sin(double x) {
+    if (!isfinite(x)) return (double)NAN;
+    double r;
+    double q = es_trig_quadrant(x, &r);
+    if (q == 0.0) return es_kernel_sin(r);
+    if (q == 1.0) return es_kernel_cos(r);
+    if (q == 2.0) return -es_kernel_sin(r);
+    return -es_kernel_cos(r);
+}
+
+static inline double es_exact_cos(double x) {
+    if (!isfinite(x)) return (double)NAN;
+    double r;
+    double q = es_trig_quadrant(x, &r);
+    if (q == 0.0) return es_kernel_cos(r);
+    if (q == 1.0) return -es_kernel_sin(r);
+    if (q == 2.0) return -es_kernel_cos(r);
+    return es_kernel_sin(r);
+}
+
+` : '';
+    return `/* ---------------------------------------------------------------------------
+   Math. Only the operations ECMAScript specifies EXACTLY are in the subset, but
+   "exactly specified" is not the same as "what libm does" — three of them
+   differ, and each difference is one bit of one pixel that would take a day to
+   find. So each is written out rather than forwarded.
+   --------------------------------------------------------------------------- */
+static inline double es_abs(double x) { return fabs(x); }
+static inline double es_floor(double x) { return floor(x); }
+static inline double es_ceil(double x) { return ceil(x); }
+static inline double es_trunc(double x) { return trunc(x); }
+static inline double es_sqrt(double x) { return sqrt(x); }
+
+${trig}/* Math.sign returns x itself for NaN and for both zeroes, so the sign of zero
+   survives — and the sign of zero is a distinct bit pattern in the image. */
+static inline double es_sign(double x) {
+    if (isnan(x) || x == 0.0) return x;
+    return x > 0.0 ? 1.0 : -1.0;
+}
+
+/* C's round() breaks ties AWAY from zero; ECMAScript breaks them toward +Inf.
+   And floor(x + 0.5) — the usual fix — is wrong for the double just below 0.5,
+   where the addition itself rounds up to 1. Subtracting the floor is exact for
+   every finite x, so the comparison sees the true fraction. */
+static inline double es_round(double x) {
+    if (!isfinite(x) || x == 0.0) return x;
+    double f = floor(x);
+    double r = (x - f) < 0.5 ? f : f + 1.0;
+    /* Math.round(-0.2) is -0, and -0 is not the same bytes as +0. */
+    return (r == 0.0 && x < 0.0) ? -0.0 : r;
+}
+
+/* fmin/fmax return the non-NaN operand and are free to pick either zero;
+   Math.min/max propagate NaN and distinguish -0 from +0. */
+static inline double es_min(double a, double b) {
+    if (isnan(a) || isnan(b)) return (double)NAN;
+    if (a == b) return signbit(a) ? a : b;
+    return a < b ? a : b;
+}
+static inline double es_max(double a, double b) {
+    if (isnan(a) || isnan(b)) return (double)NAN;
+    if (a == b) return signbit(a) ? b : a;
+    return a > b ? a : b;
+}
+
+/* JS % on doubles is the truncated remainder, which is fmod. */
+static inline double es_rem(double a, double b) { return fmod(a, b); }
+`;
+}
+
 /**
  * Everything the generated code is allowed to reach. All of it is `static
  * inline`, so the object file has no undefined symbol and the wasm has no
@@ -135,19 +283,7 @@ export function runtimeHeader(): string {
 #ifndef ESTELLA_ABI_H
 #define ESTELLA_ABI_H
 
-#include <stddef.h>
-#include <stdint.h>
-#include <string.h>
-#include <math.h>
-
-/* A fused multiply-add is MORE accurate than the double rounding JS does, and
-   more accurate is still a different number. GCC does not implement this pragma
-   and warns about it, so the flag in CFLAGS is the one that has to be there. */
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#endif
-
-/* An address is a POINTER, and on wasm32 a pointer IS a 32-bit offset into
+${PRELUDE}/* An address is a POINTER, and on wasm32 a pointer IS a 32-bit offset into
    linear memory — which is why one emitted source serves both back ends. The
    OFFSETS below are the contract; the address width is the machine, and it is
    mixed into the handshake so a 32-bit artifact cannot load into a 64-bit host.
@@ -164,18 +300,7 @@ typedef uintptr_t es_addr_t;
 #define ES_PTR(a) ((unsigned char *)(a))
 #endif
 
-/* A host that LOADS this asks the platform for a symbol by name, and on
-   Windows nothing is exported from a DLL unless it says so — the module
-   builds, loads, and answers null to every lookup. A wasm link names its
-   exports on the command line instead, so this is inert there. */
-#if defined(_WIN32)
-#define ES_EXPORT __declspec(dllexport)
-#elif defined(__GNUC__)
-#define ES_EXPORT __attribute__((visibility("default")))
-#else
-#define ES_EXPORT
-#endif
-
+${EXPORT_MACRO}
 /* The packed rows the host materialised: for each row, the entity and
    then one base address per component the query named, in that order. */
 typedef struct EsQueryRows {
@@ -279,116 +404,7 @@ static inline int es_bool(const unsigned char *p) { return *p != 0; }
 static inline int es_bit(const unsigned char *p, unsigned bit) { return (*p >> bit) & 1u; }
 static inline void es_set_bool(unsigned char *p, int v) { *p = (unsigned char)(v ? 1 : 0); }
 
-/* ---------------------------------------------------------------------------
-   Math. Only the operations ECMAScript specifies EXACTLY are in the subset, but
-   "exactly specified" is not the same as "what libm does" — three of them
-   differ, and each difference is one bit of one pixel that would take a day to
-   find. So each is written out rather than forwarded.
-   --------------------------------------------------------------------------- */
-static inline double es_abs(double x) { return fabs(x); }
-static inline double es_floor(double x) { return floor(x); }
-static inline double es_ceil(double x) { return ceil(x); }
-static inline double es_trunc(double x) { return trunc(x); }
-static inline double es_sqrt(double x) { return sqrt(x); }
-
-/* ---------------------------------------------------------------------------
-   Trigonometry, SPECIFIED. Math.sin is implementation-defined, so an
-   interpreted build and a compiled one may both be right and disagree — which
-   for a differential pixel gate is a red frame with no bug behind it.
-
-   These are the same range reduction, the same polynomial and the same ORDER as
-   sdk/src/math/exact.ts, line for line. Reordering either side is a change to
-   the result, and a differential compares them bit for bit.
-
-   The COEFFICIENTS come from that file, written in below: what is implemented
-   twice here is the structure, which a differential can compare, and not
-   fifteen decimals, which retyping only puts at risk.
-   --------------------------------------------------------------------------- */
-#define ES_PIO2_HI ${num(EX.PIO2_HI)}
-#define ES_PIO2_LO ${num(EX.PIO2_LO)}
-#define ES_TWO_OVER_PI ${num(EX.TWO_OVER_PI)}
-
-static inline double es_kernel_sin(double x) {
-    double z = x * x;
-    double r = ${num(EX.S1)} + z * (${num(EX.S2)}
-        + z * (${num(EX.S3)} + z * (${num(EX.S4)}
-        + z * (${num(EX.S5)} + z * ${num(EX.S6)}))));
-    return x + x * z * r;
-}
-
-static inline double es_kernel_cos(double x) {
-    double z = x * x;
-    double r = ${num(EX.C1)} + z * (${num(EX.C2)}
-        + z * (${num(EX.C3)} + z * (${num(EX.C4)}
-        + z * (${num(EX.C5)} + z * ${num(EX.C6)}))));
-    return 1.0 - 0.5 * z + z * z * r;
-}
-
-/* Math.round's rule, as floor(x + 0.5) rather than es_round: the TS side
-   reduces with that same expression, and the two must agree on a tie. */
-static inline double es_trig_quadrant(double x, double *r) {
-    double n = floor(x * ES_TWO_OVER_PI + 0.5);
-    *r = (x - n * ES_PIO2_HI) - n * ES_PIO2_LO;
-    double q = fmod(n, 4.0);
-    if (q < 0.0) q += 4.0;
-    return q;
-}
-
-static inline double es_exact_sin(double x) {
-    if (!isfinite(x)) return (double)NAN;
-    double r;
-    double q = es_trig_quadrant(x, &r);
-    if (q == 0.0) return es_kernel_sin(r);
-    if (q == 1.0) return es_kernel_cos(r);
-    if (q == 2.0) return -es_kernel_sin(r);
-    return -es_kernel_cos(r);
-}
-
-static inline double es_exact_cos(double x) {
-    if (!isfinite(x)) return (double)NAN;
-    double r;
-    double q = es_trig_quadrant(x, &r);
-    if (q == 0.0) return es_kernel_cos(r);
-    if (q == 1.0) return -es_kernel_sin(r);
-    if (q == 2.0) return -es_kernel_cos(r);
-    return es_kernel_sin(r);
-}
-
-/* Math.sign returns x itself for NaN and for both zeroes, so the sign of zero
-   survives — and the sign of zero is a distinct bit pattern in the image. */
-static inline double es_sign(double x) {
-    if (isnan(x) || x == 0.0) return x;
-    return x > 0.0 ? 1.0 : -1.0;
-}
-
-/* C's round() breaks ties AWAY from zero; ECMAScript breaks them toward +Inf.
-   And floor(x + 0.5) — the usual fix — is wrong for the double just below 0.5,
-   where the addition itself rounds up to 1. Subtracting the floor is exact for
-   every finite x, so the comparison sees the true fraction. */
-static inline double es_round(double x) {
-    if (!isfinite(x) || x == 0.0) return x;
-    double f = floor(x);
-    double r = (x - f) < 0.5 ? f : f + 1.0;
-    /* Math.round(-0.2) is -0, and -0 is not the same bytes as +0. */
-    return (r == 0.0 && x < 0.0) ? -0.0 : r;
-}
-
-/* fmin/fmax return the non-NaN operand and are free to pick either zero;
-   Math.min/max propagate NaN and distinguish -0 from +0. */
-static inline double es_min(double a, double b) {
-    if (isnan(a) || isnan(b)) return (double)NAN;
-    if (a == b) return signbit(a) ? a : b;
-    return a < b ? a : b;
-}
-static inline double es_max(double a, double b) {
-    if (isnan(a) || isnan(b)) return (double)NAN;
-    if (a == b) return signbit(a) ? b : a;
-    return a > b ? a : b;
-}
-
-/* JS % on doubles is the truncated remainder, which is fmod. */
-static inline double es_rem(double a, double b) { return fmod(a, b); }
-
+${mathRuntime(EX)}
 #endif /* ESTELLA_ABI_H */
 `;
 }
@@ -656,9 +672,13 @@ class Emitter {
                 return `(${l} ${e.op} ${r})`;
             }
             case 'call': {
-                const args = e.args.map((a) => coerce(this.expr(a), a.type, F64));
-                if (e.target.k === 'math') return `${MATH_C[e.target.fn]}(${args.join(', ')})`;
-                return `${cFn(e.target.name)}(${args.join(', ')})`;
+                if (e.target.k === 'math') {
+                    const args = e.args.map((a) => coerce(this.expr(a), a.type, F64));
+                    return `${MATH_C[e.target.fn]}(${args.join(', ')})`;
+                }
+                // The frontend matched each argument's type to its parameter's,
+                // so a boolean goes over as the int it is and not as a double.
+                return `${cFn(e.target.name)}(${e.args.map((a) => this.expr(a)).join(', ')})`;
             }
         }
     }
@@ -802,9 +822,12 @@ class Emitter {
     /** A module-level pure function: numbers in, one number out, no world. */
     fn(f: EirFn): void {
         this.bind([...f.params, ...f.locals]);
-        const params = f.params.map((p) => decl(cType(p.type), cName(p))).join(', ');
-        this.line(0, `static ${cType(f.ret)} ${cFn(f.name)}(${params || 'void'}) {`);
-        this.declare(f.locals, null, 1);
+        this.line(0, `${fnSignature(f)} {`);
+        // An unread parameter or local is a warning, and generated code has none.
+        const reads = new Set<number>();
+        readsOf(f.body, reads);
+        for (const p of f.params) if (!reads.has(p.id)) this.line(1, `(void)${cName(p)};`);
+        this.declare(f.locals, reads, 1);
         this.stmts(f.body, 1);
         this.line(0, '}');
         this.line(0, '');
@@ -1192,4 +1215,120 @@ function writesCommands(sys: EirSystem, plan: SysPlan): boolean {
         return false;
     });
     return walk(sys.body);
+}
+
+/** `static double es_fn_name(double a_0, int b_1)` — a module function's C head. */
+function fnSignature(f: EirFn): string {
+    const params = f.params.map((p) => decl(cType(p.type), cName(p))).join(', ');
+    return `static ${cType(f.ret)} ${cFn(f.name)}(${params || 'void'})`;
+}
+
+// =============================================================================
+// a module of functions — the language layer's backend, with no ECS in it
+// =============================================================================
+
+/** A module of plain functions as C: what `lowerModule` lowered. */
+export interface CFunctionModule {
+    /** `estella_lang.h`: the language runtime, and nothing of an engine's ABI. */
+    readonly header: string;
+    /** The functions; each export is a symbol of its own name, with C parameters and a C return. */
+    readonly source: string;
+    /** The exports' prototypes, for a C caller to include. */
+    readonly decls: string;
+    /** The exported symbols, in the order the exports were given. */
+    readonly symbols: readonly string[];
+}
+
+/**
+ * Names an export may not take as a C symbol: a C keyword, or a name the C
+ * library declares in a header the module includes.
+ */
+const C_RESERVED = new Set([
+    'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double', 'else', 'enum', 'extern',
+    'float', 'for', 'goto', 'if', 'inline', 'int', 'long', 'register', 'restrict', 'return', 'short', 'signed',
+    'sizeof', 'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while',
+    'abs', 'acos', 'asin', 'atan', 'atan2', 'cbrt', 'ceil', 'cos', 'cosh', 'exp', 'exp2', 'expm1', 'fabs', 'floor',
+    'fma', 'fmax', 'fmin', 'fmod', 'frexp', 'hypot', 'ldexp', 'log', 'log10', 'log1p', 'log2', 'lround', 'modf',
+    'nan', 'pow', 'remainder', 'round', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc', 'memcpy', 'memset',
+    'strlen', 'main',
+]);
+
+/** The header a function module includes: the language runtime and no engine. */
+export function moduleHeader(exact: EngineExactCoefficients | null = null): string {
+    return `/* GENERATED by @estella/compiler — do not edit. */
+/* The language runtime: what a module of plain functions needs, and no engine. */
+#ifndef ESTELLA_LANG_H
+#define ESTELLA_LANG_H
+
+${PRELUDE}${EXPORT_MACRO}
+${mathRuntime(exact)}
+#endif /* ESTELLA_LANG_H */
+`;
+}
+
+/** The functions `roots` call, transitively, the roots included, in a stable order. */
+function reachableFns(fns: ReadonlyMap<string, EirFn>, roots: readonly string[]): EirFn[] {
+    const seen = new Set<string>();
+    const visit = (name: string): void => {
+        if (seen.has(name)) return;
+        const f = fns.get(name);
+        if (!f) throw new Error(`codegen: no function '${name}'`);
+        seen.add(name);
+        JSON.stringify(f.body, (_k, v: unknown) => {
+            const call = v as { e?: string; target?: { k: string; name?: string } } | null;
+            if (call && call.e === 'call' && call.target?.k === 'fn') visit(call.target.name!);
+            return v;
+        });
+    };
+    roots.forEach(visit);
+    return [...fns.values()].filter((f) => seen.has(f.name));
+}
+
+/**
+ * C for a module of functions: each export under its own name, as a C function
+ * a caller links or loads, every function it calls beside it as a static. No
+ * context block, no offsets, no handshake — the parameters are the interface.
+ */
+export function emitModuleC(fns: ReadonlyMap<string, EirFn>, exports: readonly string[]): CFunctionModule {
+    return withAnyEngine(() => {
+        for (const name of exports) {
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || C_RESERVED.has(name)) {
+                throw new Error(`codegen: '${name}' cannot be a C symbol; rename the export`);
+            }
+        }
+        const reached = reachableFns(fns, exports);
+        const trig = JSON.stringify(reached.map((f) => f.body)).match(/"fn":"(sin|cos)"/);
+        const exact = trig ? engine().exact.coefficients : null;
+        const layout: AbiLayout = { comps: new Map(), resources: new Map() };
+        const offsets = new Map<string, number>();
+        const bodies = reached.map((f) => {
+            const e = new Emitter(layout, offsets, null);
+            e.fn(f);
+            return e.text;
+        });
+        const exported = exports.map((name) => {
+            const f = fns.get(name)!;
+            const params = f.params.map((p) => decl(cType(p.type), cName(p))).join(', ');
+            return { head: `ES_EXPORT ${cType(f.ret)} ${name}(${params || 'void'})`, call: `${cFn(f.name)}(${f.params.map(cName).join(', ')})` };
+        });
+        const source = [
+            '/* GENERATED by @estella/compiler — do not edit. */',
+            '#include "estella_lang.h"',
+            '',
+            // Declared first, so one function may call another written after it.
+            ...reached.map((f) => `${fnSignature(f)};`),
+            '',
+            ...bodies,
+            ...exported.map((x) => `${x.head} { return ${x.call}; }`),
+            '',
+        ].join('\n');
+        const decls = [
+            '/* GENERATED by @estella/compiler — do not edit. */',
+            '#include "estella_lang.h"',
+            '',
+            ...exported.map((x) => `${x.head};`),
+            '',
+        ].join('\n');
+        return { header: moduleHeader(exact), source, decls, symbols: [...exports] };
+    });
 }
