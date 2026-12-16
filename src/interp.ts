@@ -41,6 +41,9 @@ export interface EirHost {
      * mirrored the answer into. Agreeing is what the differential proves.
      */
     service(resource: string, method: string, key: string | number): boolean;
+    /** A string literal as this host holds strings: the text itself in a JS
+     *  object, the engine's id for it in flat memory. */
+    str(value: string): unknown;
     /** `channel` is the parameter appended to: the command queue, or one
      *  event's writer. Two queues, and a record means nothing without it. */
     emit(channel: string, record: string, args: readonly (number | boolean)[]): void;
@@ -109,6 +112,7 @@ function writePlace(p: Place, frame: Frame, host: EirHost, owners: Owners, value
 function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners): number | boolean {
     switch (e.e) {
         case 'const': return e.value;
+        case 'str': return host.str(e.value) as number | boolean;
         case 'read': return readPlace(e.place, frame, host, owners) as number | boolean;
         case 'neg': return -(evalExpr(e.v, frame, fns, host, owners) as number);
         case 'not': return !(evalExpr(e.v, frame, fns, host, owners) as boolean);
@@ -297,6 +301,9 @@ export function jsHost(world: EirWorld): EirHost {
             const row = world.resources.get(name);
             if (!row) throw new Error(`EIR: no resource '${name}' in the world`);
             return row;
+        },
+        str(value) {
+            return value;
         },
         service(name, method, key) {
             // Over live objects there is nothing to mirror: ask the service.

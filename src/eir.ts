@@ -23,6 +23,11 @@
 export type EirType =
     | { readonly k: 'f64' }
     | { readonly k: 'bool' }
+    /**
+     * A string, as the engine's id for it (`EngineStrings.id`). Only ever
+     * compared with a literal or replaced by one; see engine.ts for why.
+     */
+    | { readonly k: 'str' }
     | { readonly k: 'entity' }
     /** A component row — its fields come from the component's declared shape. */
     | { readonly k: 'comp'; readonly name: string }
@@ -38,6 +43,7 @@ export type EirType =
 
 export const F64: EirType = { k: 'f64' };
 export const BOOL: EirType = { k: 'bool' };
+export const STR: EirType = { k: 'str' };
 export const ENTITY: EirType = { k: 'entity' };
 
 /** One component a query asks for, and whether the system may write it. */
@@ -61,6 +67,9 @@ export type LogicOp = '&&' | '||';
 
 export type Expr =
     | { readonly e: 'const'; readonly value: number | boolean; readonly type: EirType }
+    /** A string literal. Kept as its text: each backend turns it into its own
+     *  representation — the text itself over live objects, the id elsewhere. */
+    | { readonly e: 'str'; readonly value: string; readonly type: EirType }
     | { readonly e: 'read'; readonly place: Place; readonly type: EirType }
     | { readonly e: 'bin'; readonly op: BinOp; readonly l: Expr; readonly r: Expr; readonly type: EirType }
     | { readonly e: 'neg'; readonly v: Expr; readonly type: EirType }
@@ -261,6 +270,7 @@ function placeName(p: Place, locals: ReadonlyMap<number, Local>): string {
 function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
     switch (e.e) {
         case 'const': return String(e.value);
+        case 'str': return JSON.stringify(e.value);
         case 'read': return placeName(e.place, locals);
         case 'bin':
         case 'logic': return `(${exprText(e.l, locals)} ${e.op} ${exprText(e.r, locals)})`;

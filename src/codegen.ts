@@ -91,6 +91,13 @@ export interface CModule {
     /** All symbols the runtime calls to identify the artifact and dispatch its systems. */
     readonly symbols: readonly string[];
     /**
+     * Every string literal the code compares or stores, sorted. It holds each
+     * as the engine's id, a constant; the engine has to know the text behind
+     * that id before the module runs, and to refuse the module if another
+     * string already has it. The manifest carries this list for that.
+     */
+    readonly strings: readonly string[];
+    /**
      * The handshake: what this module baked in about the ENGINE and about the
      * PROJECT, each so a loader can say which one moved.
      */
@@ -393,6 +400,8 @@ function decl(type: string, name: string): string {
 function cType(t: EirType): string {
     switch (t.k) {
         case 'f64': return 'double';
+        // The engine's id for the string: a whole number in the f64 slot.
+        case 'str': return 'double';
         case 'bool': return 'int';
         case 'entity': return 'uint32_t';
         // A component or resource base: the byte address the host handed over,
@@ -465,7 +474,7 @@ function readsOf(stmts: readonly Stmt[], out: Set<number>): void {
     };
     const expr = (e: Expr): void => {
         switch (e.e) {
-            case 'const': break;
+            case 'const': case 'str': break;
             case 'read': place(e.place); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
@@ -588,6 +597,13 @@ class Emitter {
         switch (e.e) {
             case 'const':
                 return typeof e.value === 'boolean' ? (e.value ? '1' : '0') : num(e.value);
+            case 'str': {
+                // The id, as a constant: the engine registers the literal under
+                // it before the module runs (see CModule.strings).
+                const strings = engine().strings;
+                if (!strings) throw new Error('codegen: a string literal, and the engine stores no strings');
+                return num(strings.id(e.value));
+            }
             case 'read':
                 return this.read(e.place, e.type);
             case 'svc': {
@@ -865,7 +881,8 @@ export function emitC(
     });
 
     const manifest = emitManifest(systems, plans);
-    const handshake = abiHandshake(module.comps, plans, addressBytes);
+    const strings = stringsOf(module, systems);
+    const handshake = abiHandshake(module.comps, plans, addressBytes, strings);
     const contractWords = [
         ['es_module_contract_lo', handshake.moduleContract.slice(8)],
         ['es_module_contract_hi', handshake.moduleContract.slice(0, 8)],
@@ -927,8 +944,40 @@ export function emitC(
         source,
         decls,
         symbols: [...systems.map((s) => cSymbol(s.name)), ...contractWords.map(([name]) => name)],
+        strings,
         handshake,
     };
+}
+
+/** The string literals the emitted code holds, sorted and once each. */
+function stringsOf(module: EirModule, systems: readonly EirSystem[]): string[] {
+    const out = new Set<string>();
+    const expr = (e: Expr): void => {
+        switch (e.e) {
+            case 'str': out.add(e.value); break;
+            case 'bin': case 'logic': expr(e.l); expr(e.r); break;
+            case 'neg': case 'not': expr(e.v); break;
+            case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
+            case 'call': for (const a of e.args) expr(a); break;
+            default: break;
+        }
+    };
+    const stmts = (list: readonly Stmt[]): void => {
+        for (const s of list) {
+            switch (s.s) {
+                case 'let': expr(s.value); break;
+                case 'assign': expr(s.value); break;
+                case 'return': if (s.value) expr(s.value); break;
+                case 'emit': for (const a of s.args) expr(a); break;
+                case 'if': expr(s.cond); stmts(s.then); stmts(s.otherwise); break;
+                case 'rowLoop': stmts(s.body); break;
+                default: break;
+            }
+        }
+    };
+    for (const name of calledFns(module, systems)) stmts(module.fns.get(name)!.body);
+    for (const sys of systems) stmts(sys.body);
+    return [...out].sort();
 }
 
 /**

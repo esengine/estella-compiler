@@ -99,12 +99,26 @@ export interface EngineExact {
     cos(x: number): number;
 }
 
+/**
+ * A script string field is stored as `id(text)`: a whole number below 2^53, never 0.
+ *
+ * Compiled code only compares a field with a literal and assigns a literal, so
+ * the engine may drop any id no field holds. `CModule.strings` lists the
+ * literals for the engine to register first, and refuse on a collision.
+ */
+export interface EngineStrings {
+    id(text: string): number;
+}
+
 export interface EngineFacts {
     /** Every engine component, by name. */
     readonly components: Readonly<Record<string, EngineComponentLayout>>;
     readonly resources: EngineResources;
     readonly abi: EngineAbi;
     readonly exact: EngineExact;
+    /** Absent when the engine's script storage cannot hold a string field: a
+     *  component with one is then refused, as it was before strings existed. */
+    readonly strings?: EngineStrings;
 }
 
 let installed: EngineFacts | null = null;

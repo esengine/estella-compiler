@@ -102,7 +102,7 @@ export class AbiMemory {
     }
 
     /** Give `entity` a row of `comp`, returning its base address. */
-    addComponent(comp: string, entity: number, fields: Record<string, number | boolean>): number {
+    addComponent(comp: string, entity: number, fields: Record<string, number | boolean | string>): number {
         const shape = this.layout.comps.get(comp);
         if (!shape) throw new Error(`ABI: no layout for component '${comp}'`);
         if (!this.entities.includes(entity)) this.entities.push(entity);
@@ -136,7 +136,7 @@ export class AbiMemory {
 
     private readonly payloads = new Map<string, number[]>();
 
-    addResource(name: string, fields: Record<string, number | boolean>): number {
+    addResource(name: string, fields: Record<string, number | boolean | string>): number {
         const shape = this.layout.resources.get(name);
         if (!shape) throw new Error(`ABI: no layout for resource '${name}'`);
         const base = this.alloc(shape.stride);
@@ -158,7 +158,7 @@ export class AbiMemory {
         else this.u8[byte] = (this.u8[byte]! & ~(1 << at.bit));
     }
 
-    private writeLeaf(shape: FieldOffsets, base: number, path: string, v: number | boolean): void {
+    private writeLeaf(shape: FieldOffsets, base: number, path: string, v: number | boolean | string): void {
         const leaf = shape.leaves.get(path);
         if (!leaf) throw new Error(`ABI: no field '${path}'`);
         store(this, base + leaf.byteOffset, leaf.enc, v);
@@ -199,7 +199,14 @@ function load(mem: AbiMemory, at: number, enc: LeafEnc): number | boolean {
     }
 }
 
-function store(mem: AbiMemory, at: number, enc: LeafEnc, v: number | boolean): void {
+function store(mem: AbiMemory, at: number, enc: LeafEnc, v: number | boolean | string): void {
+    // A string is stored as the engine's id for it, which is what compiled code
+    // compares; flat memory has nowhere to put the text.
+    if (typeof v === 'string') {
+        const strings = engine().strings;
+        if (!strings) throw new Error(`ABI: the string ${JSON.stringify(v)}, and the engine stores no strings`);
+        v = strings.id(v);
+    }
     switch (enc) {
         case 'f64': mem.f64[at >> 3] = typeof v === 'boolean' ? (v ? 1 : 0) : v; break;
         case 'f32': mem.f32[at >> 2] = typeof v === 'boolean' ? (v ? 1 : 0) : v; break;
@@ -391,6 +398,11 @@ export function abiHost(mem: AbiMemory, layout: AbiLayout, plan: SysPlan, call: 
             const leaf = leafAt(owner, path);
             store(mem, (base as number) + leaf.byteOffset, leaf.enc, v);
         },
+        str(value) {
+            const strings = engine().strings;
+            if (!strings) throw new Error('ABI: a string literal, and the engine stores no strings');
+            return strings.id(value);
+        },
         service(name, method, key) {
             // The mirrored answer, read as one bit — which is exactly what the
             // compiled code does, and the reason the interpreter over live
@@ -484,6 +496,9 @@ export function abiHandshake(
     comps: ReadonlyMap<string, CompShape>,
     plans: readonly SysPlan[],
     addressBytes: 4 | 8 = 4,
+    /** The string literals the code compares and stores, as ids the engine
+     *  must register first: part of what the module IS, so part of its contract. */
+    strings: readonly string[] = [],
 ): AbiHandshake {
     // Scoped to the components the compiled systems NAME: adding an unrelated
     // component to a project must not invalidate a module that never reads it.
@@ -521,7 +536,11 @@ export function abiHandshake(
     return {
         engineAbi,
         projectShapes,
-        moduleContract: abi.fnv1a64([projectShapes, ...plans.map(contractLine)].join('\n')),
+        // A module with no strings keeps the contract it had before they existed.
+        moduleContract: abi.fnv1a64([
+            projectShapes, ...plans.map(contractLine),
+            ...(strings.length > 0 ? [`strings ${JSON.stringify(strings)}`] : []),
+        ].join('\n')),
     };
 }
 

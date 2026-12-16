@@ -112,7 +112,7 @@ class Inliner {
 
     private expr(e: Expr): Expr {
         switch (e.e) {
-            case 'const': case 'read': case 'svc': return e;
+            case 'const': case 'str': case 'read': case 'svc': return e;
             case 'neg': return { ...e, v: this.expr(e.v) };
             case 'not': return { ...e, v: this.expr(e.v) };
             case 'bin': return { ...e, l: this.expr(e.l), r: this.expr(e.r) };
@@ -142,7 +142,7 @@ class Inliner {
 /** Replace reads of the given locals with the expressions bound to them. */
 function substitute(e: Expr, subst: ReadonlyMap<number, Expr>): Expr {
     switch (e.e) {
-        case 'const': return e;
+        case 'const': case 'str': return e;
         case 'read':
             return e.place.p === 'local' ? (subst.get(e.place.id) ?? e) : e;
         // A service question is asked of a PARAMETER, which inlining never

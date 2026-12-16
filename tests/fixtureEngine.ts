@@ -101,6 +101,19 @@ function trig(x: number, wantCos: boolean): number {
     return q === 0 ? s : q === 1 ? k : q === 2 ? -s : -k;
 }
 
+/** Two 32-bit FNV-1a hashes of the text, from different bases, as 52 bits: a
+ *  whole number an f64 holds exactly. Never 0, which an empty slot reads as. */
+function stringId(text: string): number {
+    let a = 0x811c9dc5;
+    let b = 0x01000193;
+    for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i);
+        a = Math.imul(a ^ c, 0x01000193) >>> 0;
+        b = Math.imul(b ^ c, 0x01000193) >>> 0;
+    }
+    return (a & 0xfffff) * 0x100000000 + b || 1;
+}
+
 export const fixtureEngine: EngineFacts = {
     components: {
         Transform: {
@@ -149,6 +162,7 @@ export const fixtureEngine: EngineFacts = {
                 .map((s) => `${s.name}=${s.fields.join(',')}`).join('\n')),
         fnv1a64,
     },
+    strings: { id: stringId },
     exact: {
         coefficients: COEFFICIENTS,
         sin: (x) => trig(x, false),

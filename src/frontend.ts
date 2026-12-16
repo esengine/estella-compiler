@@ -28,7 +28,7 @@ import { sep } from 'node:path';
 import ts from 'typescript';
 import { engine } from './engine';
 import {
-    BOOL, ENTITY, F64, HOST_ENC,
+    BOOL, ENTITY, F64, HOST_ENC, STR,
     type CompShape, type EirModule, type EirSystem, type EirType,
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
@@ -147,7 +147,7 @@ const COMMAND_RECORDS: Record<string, number | undefined> = { despawn: 1 };
  * record of them. `WORLD_HALF_W` and `FOLLOW.damping` are values, not storage,
  * so a system reading one gets a constant rather than a load.
  */
-export type ConstValue = number | boolean | { readonly [k: string]: ConstValue };
+export type ConstValue = number | boolean | string | { readonly [k: string]: ConstValue };
 
 /** Arithmetic a constant initializer may use: JS's own double operations, so folding them here is exact. */
 const CONST_ARITH: ReadonlyMap<ts.SyntaxKind, (a: number, b: number) => number> = new Map([
@@ -166,6 +166,7 @@ function constValue(node: ts.Expression, named: (name: string) => ConstValue | n
     const value = (n: ts.Expression): ConstValue | null => constValue(n, named);
     if (ts.isParenthesizedExpression(node)) return value(node.expression);
     if (ts.isNumericLiteral(node)) return Number(node.text);
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
     if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
     if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
     if (ts.isIdentifier(node)) return named(node.text);
@@ -464,7 +465,9 @@ class SystemLowerer {
             if (!ts.isIdentifier(d.name)) throw new NotInSubset(d, 'a declaration must bind a plain name');
             if (!d.initializer) throw new NotInSubset(d, 'a local must be initialized where it is declared');
             const value = this.expr(d.initializer);
-            if (value.type.k !== 'f64' && value.type.k !== 'bool') {
+            // A string local holds an id, which nothing can drop while the
+            // system runs; only storing it into a field is a copy.
+            if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str') {
                 // A component or query is a reference, and the contract has no
                 // reference values — only memory it was handed, and numbers.
                 throw new NotInSubset(d, `a local cannot hold a ${value.type.k}`, 'permanent');
@@ -704,6 +707,10 @@ class SystemLowerer {
         this.refuseBareResourceWrite(node.left, target);
         if (compound) {
             const type = this.placeType(node.left);
+            if (type.k === 'str') {
+                throw new NotInSubset(node, `'${tokenText(node.operatorToken.kind)}' on a string needs a heap; `
+                    + 'compiled code only assigns a string literal', 'permanent');
+            }
             const read: Expr = { e: 'read', place: target, type };
             const r = this.expr(node.right);
             return { s: 'assign', target, value: { e: 'bin', op: compound, l: read, r, type } };
@@ -714,8 +721,13 @@ class SystemLowerer {
         // Resolved for its REFUSALS: a plain `=` needs no read, so a field no
         // declared shape has reached the IR verifier rather than being refused
         // here, which coverage.test.ts calls a frontend bug.
-        this.placeType(node.left);
-        return { s: 'assign', target, value: this.expr(node.right) };
+        const targetType = this.placeType(node.left);
+        const value = this.expr(node.right);
+        if (targetType.k === 'str' && target.p === 'field' && !isLiteralString(value)) {
+            throw new NotInSubset(node, 'a string field is assigned something other than a literal; '
+                + 'compiled code never copies a string, so the engine can drop one no field holds', 'permanent');
+        }
+        return { s: 'assign', target, value };
     }
 
     /**
@@ -970,6 +982,7 @@ class SystemLowerer {
         }
         const v = this.constAt(cur.text, path);
         if (v === null || typeof v === 'object') return null;
+        if (typeof v === 'string') return stringLiteral(node, v);
         return typeof v === 'boolean'
             ? { e: 'const', value: v, type: BOOL }
             : { e: 'const', value: v, type: F64 };
@@ -978,6 +991,7 @@ class SystemLowerer {
     private expr(node: ts.Expression): Expr {
         if (ts.isParenthesizedExpression(node)) return this.expr(node.expression);
         if (ts.isNumericLiteral(node)) return { e: 'const', value: Number(node.text), type: F64 };
+        if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return stringLiteral(node, node.text);
         if (node.kind === ts.SyntaxKind.TrueKeyword) return { e: 'const', value: true, type: BOOL };
         if (node.kind === ts.SyntaxKind.FalseKeyword) return { e: 'const', value: false, type: BOOL };
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken) {
@@ -996,6 +1010,7 @@ class SystemLowerer {
             if (!op) throw new NotInSubset(node, `operator '${tokenText(node.operatorToken.kind)}' is not in this subset`);
             const l = this.expr(node.left);
             const r = this.expr(node.right);
+            if (l.type.k === 'str' || r.type.k === 'str') stringComparison(node, op, l, r);
             const type = op === '<' || op === '<=' || op === '>' || op === '>=' || op === '==' || op === '!='
                 ? BOOL : F64;
             return { e: 'bin', op, l, r, type };
@@ -1023,6 +1038,41 @@ class SystemLowerer {
 }
 
 /**
+ * A string literal, where the engine can store one. Without that a component
+ * with a string field never got a shape, so there is nothing to compare it to.
+ */
+function stringLiteral(node: ts.Node, value: string): Expr {
+    if (!engine().strings) {
+        throw new NotInSubset(node, 'a string needs an engine whose script storage holds string fields', 'permanent');
+    }
+    return { e: 'str', value, type: STR };
+}
+
+/** A literal, or a choice between literals: what may be stored in a string field. */
+function isLiteralString(e: Expr): boolean {
+    if (e.e === 'str') return true;
+    return e.e === 'select' && isLiteralString(e.then) && isLiteralString(e.otherwise);
+}
+
+/**
+ * What compiled code may do with a string: compare it with a LITERAL. Two
+ * fields compared would agree on ids for two equal strings only while both are
+ * strings — a field can hold anything JS writes into it, and the engine keeps
+ * what is not a string out of the id column. A literal is always a string.
+ */
+function stringComparison(node: ts.BinaryExpression, op: BinOp, l: Expr, r: Expr): void {
+    if (op !== '==' && op !== '!=') {
+        throw new NotInSubset(node, `'${tokenText(node.operatorToken.kind)}' on a string needs a heap; `
+            + 'compiled code only compares a string with a literal', 'permanent');
+    }
+    if (l.type.k !== r.type.k) throw new NotInSubset(node, 'a string compared with something that is not one');
+    if (l.e !== 'str' && r.e !== 'str') {
+        throw new NotInSubset(node, 'two strings compared where neither is a literal; '
+            + 'compiled code only compares a string with a literal', 'permanent');
+    }
+}
+
+/**
   * `defineComponent('Mover', { speed: 100 })` or `defineTag('Player')` -> a
   * shape, or null when a default is not a literal scalar. A TAG is a shape with
   * no fields, which is a thing a query can filter on and nothing can read.
@@ -1043,7 +1093,11 @@ function componentShape(call: ts.CallExpression, tag: boolean): CompShape | null
             ? prop.initializer.operand
             : prop.initializer;
         if (ts.isNumericLiteral(init)) fields.set(prop.name.text, { type: F64, enc: HOST_ENC, offset: null });
-        else if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) {
+        else if ((ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init))
+            && init === prop.initializer && engine().strings) {
+            // The engine's id for it, in the same f64 slot a number takes.
+            fields.set(prop.name.text, { type: STR, enc: HOST_ENC, offset: null });
+        } else if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) {
             fields.set(prop.name.text, { type: BOOL, enc: HOST_ENC, offset: null });
         } else return null;
     }

@@ -80,6 +80,10 @@ class Verifier {
                     this.fail(`constant ${String(e.value)} is declared ${typeName(e.type)}`);
                 }
                 return e.type;
+            case 'str':
+                if (!engine().strings) this.fail(`string ${JSON.stringify(e.value)}, and the engine stores no strings`);
+                if (e.type.k !== 'str') this.fail(`string ${JSON.stringify(e.value)} is declared ${typeName(e.type)}`);
+                return e.type;
             case 'read': {
                 const t = this.placeType(e.place);
                 if (t && t.k !== e.type.k) {
@@ -119,7 +123,17 @@ class Verifier {
                 return e.type;
             }
             case 'bin': {
-                for (const t of [this.exprType(e.l), this.exprType(e.r)]) {
+                const l = this.exprType(e.l);
+                const r = this.exprType(e.r);
+                // A string is compared with a literal and nothing else: ids of
+                // two fields agree only while both hold strings (see engine.ts).
+                if (l?.k === 'str' || r?.k === 'str') {
+                    if (e.op !== '==' && e.op !== '!=') this.fail(`operator '${e.op}' applied to a string`);
+                    else if (l?.k !== r?.k) this.fail(`a string compared with a ${typeName(l?.k === 'str' ? r! : l!)}`);
+                    else if (e.l.e !== 'str' && e.r.e !== 'str') this.fail('two strings compared where neither is a literal');
+                    return e.type;
+                }
+                for (const t of [l, r]) {
                     if (t && t.k !== 'f64') this.fail(`operator '${e.op}' applied to a ${typeName(t)}`);
                 }
                 return e.type;
@@ -186,6 +200,11 @@ class Verifier {
                 const value = this.exprType(s.value);
                 if (target && value && target.k !== value.k) {
                     this.fail(`assigning ${typeName(value)} into a ${typeName(target)}`);
+                }
+                // Into a field, only a literal: a copied id would be one the
+                // engine may drop while this field still holds it.
+                if (target?.k === 'str' && s.target.p === 'field' && !literalString(s.value)) {
+                    this.fail('a string field is assigned something other than a literal');
                 }
                 // The read-only half of ResMut, proved on the IR: a host writes
                 // a resource block back only when the declaration asked for it,
@@ -291,6 +310,12 @@ class Verifier {
         }
         return false;
     }
+}
+
+/** A literal, or a choice between literals: what may be stored in a string field. */
+function literalString(e: Expr): boolean {
+    if (e.e === 'str') return true;
+    return e.e === 'select' && literalString(e.then) && literalString(e.otherwise);
 }
 
 /** Every type claim in `sys`, re-proved. An empty array means it holds. */
