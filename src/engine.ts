@@ -110,9 +110,18 @@ export interface EngineStrings {
     id(text: string): number;
 }
 
+/** What one field of a script component holds, in its f64 slot. */
+export type ScriptFieldKind = 'number' | 'boolean' | 'string';
+
 export interface EngineFacts {
     /** Every engine component, by name. */
     readonly components: Readonly<Record<string, EngineComponentLayout>>;
+    /**
+     * Components the engine defines in script rather than in its native core:
+     * each one's fields in slot order, as its script storage lays them out. A
+     * project's own components come from the project's source; these do not.
+     */
+    readonly scriptComponents?: Readonly<Record<string, readonly (readonly [string, ScriptFieldKind])[]>>;
     readonly resources: EngineResources;
     readonly abi: EngineAbi;
     readonly exact: EngineExact;

@@ -147,6 +147,10 @@ export const fixtureEngine: EngineFacts = {
             ],
         },
     },
+    // An engine component kept in script storage, as `Health` is in Estella.
+    scriptComponents: {
+        FixtureVitals: [['current', 'number'], ['label', 'string'], ['dead', 'boolean']],
+    },
     resources: {
         names: Object.keys(RESOURCES),
         declared: (name) => RESOURCES[name]?.fields ?? null,

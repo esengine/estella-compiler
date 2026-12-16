@@ -14,7 +14,7 @@
  *          file exists to avoid.
  */
 import { engine } from './engine';
-import { BOOL, F64, HOST_ENC, type CompShape, type FieldSpec, type LeafEnc } from './eir';
+import { BOOL, F64, HOST_ENC, STR, type CompShape, type FieldSpec, type LeafEnc } from './eir';
 
 /** Leaf member names per composite field, in memory order. Every one is f32. */
 const MEMBERS: Record<string, readonly string[]> = {
@@ -65,7 +65,26 @@ export function builtinShapes(): Map<string, CompShape> {
     for (const name of engine().resources.names) {
         out.set(name, resourceShape(name));
     }
+    for (const [name, fields] of Object.entries(engine().scriptComponents ?? {})) {
+        const shape = scriptShape(name, fields);
+        if (shape) out.set(name, shape);
+    }
     return out;
+}
+
+/**
+ * An engine component kept in script storage: a host record like a project's
+ * own, f64 per field in the order given. Absent when it has a string field and
+ * the engine stores no strings — the same answer a project component gets.
+ */
+function scriptShape(name: string, declared: readonly (readonly [string, string])[]): CompShape | null {
+    const fields = new Map<string, FieldSpec>();
+    for (const [field, kind] of declared) {
+        if (kind === 'string' && !engine().strings) return null;
+        const type = kind === 'boolean' ? BOOL : kind === 'string' ? STR : F64;
+        fields.set(field, { type, enc: HOST_ENC, offset: null });
+    }
+    return { name, storage: 'host', fields };
 }
 
 /**
