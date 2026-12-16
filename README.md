@@ -57,6 +57,23 @@ at that same statement in the plain copy — a deoptimisation, decided and laid
 out at compile time. The plain copy is the function as written, so the answer
 never changes; tests plant a guard that never fails and see the answers change.
 
+A counted loop whose passes are independent (`src/parallel.ts`: each array it
+writes is written and read only at `i + c`, every local it writes is declared in
+its body, it calls only functions that write nothing, and it never leaves early)
+becomes an OpenMP loop: `#pragma omp parallel for`, inside `#ifdef _OPENMP`, so
+a build without OpenMP runs it serially with the same answers. It runs on
+threads only when it has passes enough (`ES_PARALLEL_MIN`, `_NESTED` when each
+pass loops) and no array it writes shares memory with another it touches — JS
+lets two parameters be views of one buffer, and then it runs as written. A sum
+is never split across threads: in another order its additions are another
+number. `openmpFlags(cc)` turns OpenMP on where the compiler has it.
+
+Element-wise loops are written for a vectorising compiler: an int64 counter
+indexes as it is, one induction variable, and GCC gets
+`-fvect-cost-model=dynamic` (`compilerFlags`), which clang's `-O2` has already.
+Lane by lane each element is the same number, so vectorising changes nothing;
+a reduction is not vectorised, for the same reason a sum is not threaded.
+
 Where the analysis cannot prove it, loops over typed arrays are still made fast
 without changing a result (`src/loops.ts`):
 
@@ -127,4 +144,5 @@ pnpm typecheck
 - `ssa.test.ts` — the SSA, run by its own interpreter, answers as the EIR interpreter does;
 - `ranges.test.ts` — every value a run makes lies in the range the analysis gave it;
 - `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), every function run the three ways; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
+- `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does;
 - `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.

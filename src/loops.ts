@@ -42,7 +42,7 @@ export function offsetOf(index: Expr, v: number): number | null {
 }
 
 /** `v = v + 1`. */
-function isStep(s: Stmt, v: number): boolean {
+export function isStep(s: Stmt, v: number): boolean {
     return s.s === 'assign' && s.target.p === 'local' && s.target.id === v
         && s.value.e === 'bin' && s.value.op === '+'
         && s.value.l.e === 'read' && s.value.l.place.p === 'local' && s.value.l.place.id === v
@@ -68,7 +68,7 @@ function onlySteps(list: readonly Stmt[], v: number, top: boolean, nested: boole
 }
 
 /** The locals anything in `list` writes. */
-function written(list: readonly Stmt[], out = new Set<number>()): Set<number> {
+export function written(list: readonly Stmt[], out = new Set<number>()): Set<number> {
     for (const s of list) {
         if (s.s === 'assign' && s.target.p === 'local') out.add(s.target.id);
         else if (s.s === 'let' || s.s === 'random') out.add(s.id);
@@ -84,7 +84,7 @@ function written(list: readonly Stmt[], out = new Set<number>()): Set<number> {
 }
 
 /** Whether `e` has one value for the whole loop: constants, unwritten locals, lengths, pure arithmetic. */
-function invariant(e: Expr, changed: ReadonlySet<number>): boolean {
+export function invariant(e: Expr, changed: ReadonlySet<number>): boolean {
     switch (e.e) {
         case 'const': return true;
         case 'len': return e.arr.p === 'local';

@@ -29,6 +29,7 @@
  */
 import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
 import { countedLoop, movedLocals, offsetOf, shadowLoop, stepOf } from './loops';
+import { parallelLoop, pureFunctions, type ParallelLoop } from './parallel';
 import { moduleFacts, wholeRange, type FnFacts, type Speculation } from './facts';
 import { GUARD_BOUND, type Range } from './ranges';
 import {
@@ -265,8 +266,17 @@ static inline double es_max(double a, double b) {
     return a > b ? a : b;
 }
 
-/* JS % on doubles is the truncated remainder, which is fmod. */
-static inline double es_rem(double a, double b) { return fmod(a, b); }
+/* JS % on doubles is the truncated remainder, which is fmod. Two whole numbers
+   within 2^53 take the integer remainder, the same number, with fmod's -0 for
+   a negative dividend divided exactly; fmod is a library call. */
+static inline double es_rem(double a, double b) {
+    if (a >= -9007199254740992.0 && a <= 9007199254740992.0 && b >= -9007199254740992.0 && b <= 9007199254740992.0
+        && b != 0.0 && (double)(int64_t)a == a && (double)(int64_t)b == b) {
+        int64_t r = (int64_t)a % (int64_t)b;
+        return r == 0 && (a < 0.0 || signbit(a)) ? -0.0 : (double)r;
+    }
+    return fmod(a, b);
+}
 
 /* ---------------------------------------------------------------------------
    Integers. JS has none: \`a | b\` takes each operand through ToInt32 —
@@ -330,6 +340,19 @@ static inline int es_at(double i, uint32_t n) {
 static inline int64_t es_shadow(double x) {
     return (x >= -9007199254740992.0 && x <= 9007199254740992.0 && (double)(int64_t)x == x) ? (int64_t)x : ES_FAR;
 }
+/* A parallel loop runs its passes on several threads when it has this many,
+   or this many with a loop inside each; a build may set either. */
+#ifndef ES_PARALLEL_MIN
+#define ES_PARALLEL_MIN 4096
+#endif
+#ifndef ES_PARALLEL_MIN_NESTED
+#define ES_PARALLEL_MIN_NESTED 16
+#endif
+/* Two arrays that share no byte: compared as integers, which unrelated pointers may be. */
+static inline int es_disjoint(const void *a, size_t an, const void *b, size_t bn) {
+    uintptr_t p = (uintptr_t)a, q = (uintptr_t)b;
+    return p + an <= q || q + bn <= p;
+}
 /* A speculated local's guard: a whole number within 2^52, never NaN or -0. */
 static inline int es_guard_whole(double x) {
     return x >= -4503599627370496.0 && x <= 4503599627370496.0 && (double)(int64_t)x == x && !(x == 0.0 && signbit(x));
@@ -343,8 +366,8 @@ static inline int es_isidx(double i) { return i >= 0.0 && i < 4294967296.0 && (d
         return es_at(i, n) ? (double)p[(uint32_t)i] : (double)NAN; } \\
     static inline void es_st_##ELEM(T *p, uint32_t n, double i, double v) { \\
         if (es_at(i, n)) p[(uint32_t)i] = STORE; } \\
-    static inline double es_lx_##ELEM(const T *p, uint32_t k) { return (double)p[k]; } \\
-    static inline void es_sx_##ELEM(T *p, uint32_t k, double v) { p[k] = STORE; } \\
+    static inline double es_lx_##ELEM(const T *p, int64_t k) { return (double)p[k]; } \\
+    static inline void es_sx_##ELEM(T *p, int64_t k, double v) { p[k] = STORE; } \\
     static inline double es_ldk_##ELEM(const T *p, uint32_t n, int64_t k) { \\
         return (uint64_t)k < n ? (double)p[k] : (double)NAN; } \\
     static inline void es_stk_##ELEM(T *p, uint32_t n, int64_t k, double v) { \\
@@ -765,9 +788,20 @@ class Emitter {
     private readonly owners = new Map<number, string>();
     private depth = 0;
     /** The counted loops whose fast copy is being emitted, innermost last. */
-    private readonly fast: { readonly v: number; readonly k: string; readonly arrays: ReadonlySet<number> }[] = [];
+    private readonly fast: {
+        readonly v: number;
+        /** The index the frame's accesses use: a uint32_t beside the counter, or an int64 counter itself. */
+        readonly k: string;
+        /** Set when `k` is the counter (an int64 local, or a parallel loop's own), which its step moves. */
+        readonly own: boolean;
+        readonly arrays: ReadonlySet<number>;
+    }[] = [];
     /** Numbers the per-loop index names, so two loops never declare one twice. */
     private counters = 0;
+    /** Emitting the body of a parallel loop, or the serial loop beside it: no loop in it is made parallel. */
+    private inParallel = false;
+    /** The module's functions that write nothing a caller sees (parallel.ts). */
+    pure: ReadonlySet<string> = new Set();
     /** The shadow loops whose fast copy is being emitted: local -> its int64 shadow. */
     private readonly shadows: Map<number, string>[] = [];
     /** Per shadow loop, the shadows that hold their local's value outright while its fast copy runs. */
@@ -804,6 +838,7 @@ class Emitter {
             return typeof v === 'number' && Number.isInteger(v) && Math.abs(v) <= 2 ** 53 && !Object.is(v, -0) ? `${v}LL` : null;
         }
         if (e.e === 'read') return e.place.p === 'local' && this.intLocal(e.place.id) ? this.lname(e.place.id) : null;
+        if (e.e === 'len') return `((int64_t)${this.arrayOf(e.arr).name}_len)`;
         const r = this.view?.range(e);
         if (!r || !wholeRange(r)) return null;
         if (e.e === 'neg') {
@@ -943,6 +978,18 @@ class Emitter {
      * a uint32_t kept beside the counter.
      */
     private whileLoop(s: Stmt & { s: 'while' }, indent: number): void {
+        // Independent passes run on several threads; not inside another such
+        // loop, and not where a guard's jump leaves or lands in the body: no
+        // jump may cross into or out of a parallel region.
+        const jumps = this.spec?.guarded ?? this.landings;
+        if (this.view && !this.inParallel && !(jumps && holdsAny(s.body, jumps))) {
+            const par = parallelLoop(s, (id) => this.intLocal(id), (fn) => this.pure.has(fn));
+            const hi = par ? this.intExpr(par.bound) : null;
+            if (par && hi) {
+                this.parallelFor(s, par, hi, indent);
+                return;
+            }
+        }
         const cond = `while (${coerce(this.expr(s.cond), s.cond.type, BOOL)}) {`;
         // The plain copy behind a fast one is written once, as it stands: its
         // statements are where a failed guard lands.
@@ -974,11 +1021,14 @@ class Emitter {
             const end = u.max === 0 ? `(${bound})` : `(${bound}) + ${num(u.max)}`;
             tests.push(`${end} ${loop.op === '<' ? '<=' : '<'} (double)${a}_len`);
         }
-        const k = `${cName(this.local(loop.v))}_k${this.counters++}`;
+        // An int64 counter indexes as it is: one induction variable, which a
+        // vectorising compiler follows; a double one gets a uint32_t beside it.
+        const own = this.intLocal(loop.v);
+        const k = own ? this.lname(loop.v) : `${cName(this.local(loop.v))}_k${this.counters++}`;
         this.line(indent, `if (${tests.join(' && ')}) {`);
-        this.line(indent + 1, `uint32_t ${k} = (uint32_t)${i};`);
+        if (!own) this.line(indent + 1, `uint32_t ${k} = (uint32_t)${i};`);
         this.line(indent + 1, cond);
-        this.fast.push({ v: loop.v, k, arrays: new Set(loop.uses.keys()) });
+        this.fast.push({ v: loop.v, k, own, arrays: new Set(loop.uses.keys()) });
         this.stmts(s.body, indent + 2);
         this.fast.pop();
         this.line(indent + 1, '}');
@@ -1088,7 +1138,7 @@ class Emitter {
         const ie = this.intExpr(index);
         // Proved inside wherever it runs: no test at all.
         if (this.view?.insideIndex.has(index)) {
-            return { mode: 'direct', at: `((uint32_t)${ie ?? coerce(this.expr(index), index.type, F64)})` };
+            return { mode: 'direct', at: ie ?? `((int64_t)${coerce(this.expr(index), index.type, F64)})` };
         }
         const direct = this.direct(arr, index);
         if (direct) return { mode: 'direct', at: direct };
@@ -1103,6 +1153,61 @@ class Emitter {
         return { mode: 'checked', at: coerce(this.expr(index), index.type, F64) };
     }
 
+    /**
+     * A loop whose passes are independent (parallel.ts) as an OpenMP loop over
+     * the same counts, when it has passes enough and none of the arrays it
+     * writes shares memory with another it touches; otherwise as written. The
+     * counter ends where the loop as written leaves it.
+     */
+    private parallelFor(s: Stmt & { s: 'while' }, par: ParallelLoop, hi: string, indent: number): void {
+        const n = this.counters++;
+        const v = this.lname(par.v);
+        const [lo, top, i] = [`es_lo${n}`, `es_hi${n}`, `es_i${n}`];
+        const arrays = (id: number): string => cName(this.local(id));
+        const disjoint: string[] = [];
+        for (const w of par.writes.keys()) {
+            for (const x of new Set([...par.writes.keys(), ...par.reads])) {
+                if (x === w || (par.writes.has(x) && x < w)) continue;
+                const [a, b] = [arrays(w), arrays(x)];
+                disjoint.push(`es_disjoint(${a}, (size_t)${a}_len * sizeof *${a}, ${b}, (size_t)${b}_len * sizeof *${b})`);
+            }
+        }
+        // The accesses a counted loop would test at its entry, tested here once
+        // for the whole range: inside, the passes index by their own counter.
+        const counted = countedLoop(s, (index) => !!this.view?.insideIndex.has(index));
+        const ranges: string[] = [];
+        if (counted) {
+            const least = Math.min(...[...counted.uses.values()].map((u) => u.min));
+            if (least < 0) ranges.push(`${lo} + ${least}LL >= 0`);
+            for (const [id, u] of counted.uses) ranges.push(`${top} + ${u.max}LL <= (int64_t)${arrays(id)}_len`);
+        }
+        const min = par.nested ? 'ES_PARALLEL_MIN_NESTED' : 'ES_PARALLEL_MIN';
+        const privates = [...par.privates].map((id) => this.lname(id));
+        this.line(indent, '{');
+        this.line(indent + 1, `int64_t ${lo} = ${v};`);
+        this.line(indent + 1, `int64_t ${top} = ${hi}${par.op === '<=' ? ' + 1LL' : ''};`);
+        this.line(indent + 1, `if (${[`${top} - ${lo} >= ${min}`, ...disjoint, ...ranges].join(' && ')}) {`);
+        this.lines.push('#ifdef _OPENMP');
+        this.lines.push(`#pragma omp parallel for schedule(static) private(${privates.join(', ')})`);
+        this.lines.push('#endif');
+        this.line(indent + 2, `for (int64_t ${i} = ${lo}; ${i} < ${top}; ${i}++) {`);
+        this.line(indent + 3, `${v} = ${i};`);
+        this.inParallel = true;
+        if (counted) this.fast.push({ v: par.v, k: i, own: true, arrays: new Set(counted.uses.keys()) });
+        this.stmts(s.body.slice(0, -1), indent + 3);
+        if (counted) this.fast.pop();
+        this.inParallel = false;
+        this.line(indent + 2, '}');
+        this.line(indent + 2, `${v} = ${top} > ${lo} ? ${top} : ${lo};`);
+        this.line(indent + 1, '} else {');
+        // As written: the same loop, with what the serial emitter does for it.
+        this.inParallel = true;
+        this.whileLoop(s, indent + 2);
+        this.inParallel = false;
+        this.line(indent + 1, '}');
+        this.line(indent, '}');
+    }
+
     /** The C index of an access a counted loop's entry test proved inside its array, or null. */
     private direct(arr: Place, index: Expr): string | null {
         if (arr.p !== 'local') return null;
@@ -1111,6 +1216,7 @@ class Emitter {
             if (!frame.arrays.has(arr.id)) continue;
             const c = offsetOf(index, frame.v);
             if (c === null) continue;
+            if (frame.own) return c === 0 ? frame.k : `(${frame.k} + ${c}LL)`;
             return c === 0 ? frame.k : c > 0 ? `(${frame.k} + ${c}u)` : `(${frame.k} - ${-c}u)`;
         }
         return null;
@@ -1270,9 +1376,9 @@ class Emitter {
             case 'assign': {
                 const counted = s.target.p === 'local' ? this.fast.find((f) => f.v === (s.target as { id: number }).id) : undefined;
                 if (counted) {
-                    // The loop's step: the uint32_t index moves with the counter.
+                    // The loop's step: a uint32_t index beside the counter moves with it.
                     this.writeLocal(this.local(counted.v), s.value, s, indent);
-                    this.line(indent, `${counted.k}++;`);
+                    if (!counted.own) this.line(indent, `${counted.k}++;`);
                     break;
                 }
                 if (s.target.p === 'local') {
@@ -1884,6 +1990,13 @@ function writesCommands(sys: EirSystem, plan: SysPlan): boolean {
     return walk(sys.body);
 }
 
+/** Whether any statement in `list`, at any depth, is one of `set`. */
+function holdsAny(list: readonly Stmt[], set: { has(s: Stmt): boolean }): boolean {
+    return list.some((st) => set.has(st)
+        || (st.s === 'if' && (holdsAny(st.then, set) || holdsAny(st.otherwise, set)))
+        || ((st.s === 'while' || st.s === 'rowLoop') && holdsAny(st.body, set)));
+}
+
 /** `static double es_fn_name(double a_0, int b_1)` — a module function's C head. */
 function fnSignature(f: EirFn): string {
     const params = f.params.map(paramDecl);
@@ -1988,8 +2101,10 @@ export function emitModuleC(
         const offsets = new Map<string, number>();
         // What the range analysis proves decides int64 locals and untested accesses.
         const facts = moduleFacts(fns);
+        const pure = pureFunctions(fns);
         const bodies = reached.map((f) => {
             const e = new Emitter(layout, offsets, null);
+            e.pure = pure;
             e.fn(f, facts.get(f.name) ?? null);
             return e.text;
         });

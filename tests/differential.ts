@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-    CFLAGS, compilerFlags, callFn, emitModuleC, findHostCC,
+    CFLAGS, compilerFlags, callFn, emitModuleC, findHostCC, openmpFlags,
     type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
 } from '../src/index';
 
@@ -230,7 +230,10 @@ export function differential(
     writeFileSync(join(dir, 'module.c'), c.source);
     writeFileSync(join(dir, 'main.c'), harness(fns));
     const exe = join(dir, `module${process.platform === 'win32' ? '.exe' : ''}`);
-    const built = spawnSync(findHostCC()!, [...CFLAGS, ...compilerFlags(findHostCC()!), '-Wall', '-Wextra', '-o', exe,
+    // Parallel loops on, from their first pass: the differential sees them run on threads.
+    const parallel = openmpFlags(findHostCC()!).length > 0
+        ? [...openmpFlags(findHostCC()!), '-DES_PARALLEL_MIN=0', '-DES_PARALLEL_MIN_NESTED=0'] : [];
+    const built = spawnSync(findHostCC()!, [...CFLAGS, ...compilerFlags(findHostCC()!), ...parallel, '-Wall', '-Wextra', '-o', exe,
         join(dir, 'main.c'), join(dir, 'module.c'), '-lm'], { encoding: 'utf8' });
     // A warning in generated code is one nobody will read: the bar is none.
     const build = built.status !== 0 || built.stderr.trim() !== '' ? `${built.stderr}`.trim() || 'failed' : null;

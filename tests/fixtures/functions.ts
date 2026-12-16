@@ -411,3 +411,32 @@ export function doubling(a: Int32Array, n: number): number {
     for (let i = 0; i < n && i < 1100; i++) x = x + x + 1;
     return x;
 }
+
+/** Independent passes: each writes out[i] from inputs it only reads; runs on threads when they do not overlap. */
+export function blendInto(out: Float64Array, a: Float64Array, b: Float32Array, t: number): number {
+    for (let i = 0; i < out.length; i++) {
+        const x = a[i]!;
+        const y = b[i]!;
+        let w = x * (1 - t);
+        if (y > x) w = w + y * t;
+        out[i] = w;
+    }
+    return out.length;
+}
+
+/** A pass with a loop of its own, and an array read and written at the same place. */
+export function rowSums(sums: Float64Array, grid: Float64Array, width: number): number {
+    const rows = sums.length;
+    for (let r = 0; r < rows; r++) {
+        let s = sums[r]!;
+        for (let c = 0; c < width && c < 64; c++) s += grid[r * 8 + c]! * 0.5;
+        sums[r] = s;
+    }
+    return rows;
+}
+
+/** Not independent: each pass reads what the one before wrote. */
+export function prefix(a: Float64Array): number {
+    for (let i = 1; i < a.length; i++) a[i] = a[i]! + a[i - 1]!;
+    return a.length;
+}

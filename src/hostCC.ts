@@ -69,7 +69,12 @@ export function findHostCC(): string | null {
  * a factor on the false side of `x * y > c` as if a NaN factor could not make
  * the product NaN, and folds later code wrongly. tests/gcc-ranges.test.ts shows it.
  */
-export const GCC_FLAGS: readonly string[] = ['-fno-tree-vrp', '-fno-tree-dominator-opts'];
+export const GCC_FLAGS: readonly string[] = [
+    '-fno-tree-vrp', '-fno-tree-dominator-opts',
+    // GCC's -O2 vectorises only loops needing no runtime test; clang's -O2, as
+    // this, any that pays. Lane by lane, each element is the same number.
+    '-fvect-cost-model=dynamic',
+];
 
 const FLAVOUR = new Map<string, 'gcc' | 'other'>();
 
@@ -83,6 +88,27 @@ export function compilerFlags(cc: string): readonly string[] {
         FLAVOUR.set(cc, flavour);
     }
     return flavour === 'gcc' ? GCC_FLAGS : [];
+}
+
+const OPENMP = new Map<string, readonly string[]>();
+
+/**
+ * What turns on OpenMP for `cc`, so a parallel loop (parallel.ts) runs on
+ * several threads: `-fopenmp` where a program built with it runs, else none —
+ * the loops then run serially, with the same answers.
+ */
+export function openmpFlags(cc: string): readonly string[] {
+    let flags = OPENMP.get(cc);
+    if (!flags) {
+        const dir = mkdtempSync(join(tmpdir(), 'estella-omp-'));
+        const src = join(dir, 'probe.c');
+        const exe = join(dir, `probe${process.platform === 'win32' ? '.exe' : ''}`);
+        writeFileSync(src, '#include <omp.h>\nint main(void) { return omp_get_max_threads() > 0 ? 0 : 1; }\n');
+        const built = spawnSync(cc, ['-fopenmp', '-o', exe, src], { encoding: 'utf8' });
+        flags = built.status === 0 && spawnSync(exe, []).status === 0 ? ['-fopenmp'] : [];
+        OPENMP.set(cc, flags);
+    }
+    return flags;
 }
 
 /** How a checkout with no compiler says so, rather than skipping in silence. */
