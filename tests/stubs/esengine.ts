@@ -31,6 +31,9 @@ export function Mut(comp: unknown): unknown {
 export function Res(resource: unknown): unknown {
     return { kind: 'res', resource };
 }
+export function GetWorld(): unknown {
+    return { kind: 'world' };
+}
 export function Commands(): unknown {
     return { kind: 'commands' };
 }

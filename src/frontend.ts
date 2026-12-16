@@ -72,6 +72,12 @@ export interface LowerResult {
      * it reads them through. A build appends accessors for exactly these.
      */
     readonly moduleStates: readonly ModuleState[];
+    /**
+     * With `collect`: every refusal of every refused system, not just the first.
+     * A dropped statement hides what is inside it, so this is still a lower
+     * bound on what a system needs — but a far closer one.
+     */
+    readonly refusals?: readonly Diagnostic[];
 }
 
 /**
@@ -218,6 +224,17 @@ function literalKey(node: ts.Expression | undefined): string | number | null {
     return null;
 }
 
+/** What a call calls, as dotted names, for a refusal to say; `…` where it is not a name. */
+function calleeName(node: ts.Expression): string {
+    if (ts.isIdentifier(node)) return node.text;
+    if (ts.isPropertyAccessExpression(node)) return `${calleeName(node.expression)}.${node.name.text}`;
+    if (ts.isCallExpression(node)) return `${calleeName(node.expression)}(…)`;
+    return '…';
+}
+
+/** A parameter refused while collecting: a placeholder no use of which lowers. */
+const REFUSED_PARAM: EirType = { k: 'channel', name: '%refused', channel: 'commands' };
+
 /**
  * `permanent` = the contract has no place for it, not a
  * todo. `pending` = the contract admits it, nobody lowered it yet. Default is
@@ -231,7 +248,16 @@ class NotInSubset extends Error {
         readonly node: ts.Node,
         message: string,
         readonly kind: RefusalKind = 'pending',
+        /** Only because something refused earlier: not a blocker of its own. */
+        readonly consequence = false,
     ) { super(message); }
+}
+
+/** One refusal, kept by a lowerer that goes on past it (see `LowerOptions.collect`). */
+interface Collected {
+    readonly node: ts.Node;
+    readonly message: string;
+    readonly kind: RefusalKind;
 }
 
 class SystemLowerer {
@@ -244,6 +270,13 @@ class SystemLowerer {
 
     /** The resource local the module's own `let`s are read through, once one is. */
     private moduleLocal: Local | null = null;
+    /**
+     * Set to collect every refusal instead of stopping at the first: a refused
+     * statement is dropped and the next one lowered, and a refused parameter is
+     * kept as a local whose every use is a consequence, not a refusal.
+     */
+    collected: Collected[] | null = null;
+    private readonly refusedLocals = new Set<number>();
     /** The engine's random-state resource, once a `Math.random()` asks for it. */
     private randomLocal: Local | null = null;
     /**
@@ -364,6 +397,9 @@ class SystemLowerer {
     private lookup(node: ts.Node, name: string): Local {
         for (let i = this.scopes.length - 1; i >= 0; i--) {
             const l = this.scopes[i]!.get(name);
+            if (l && this.refusedLocals.has(l.id)) {
+                throw new NotInSubset(node, `'${name}' is a parameter already refused`, 'pending', true);
+            }
             if (l) return l;
         }
         // Some of these are heap values (an array, a class) and some are not —
@@ -383,6 +419,19 @@ class SystemLowerer {
             throw new NotInSubset(node, "defineSystem's parameter list must be an array literal");
         }
         return node.elements.map((el) => {
+            if (!this.collected) return this.paramType(el);
+            try {
+                return this.paramType(el);
+            } catch (e) {
+                if (!(e instanceof NotInSubset)) throw e;
+                this.collected.push({ node: e.node, message: e.message, kind: e.kind });
+                return REFUSED_PARAM;
+            }
+        });
+    }
+
+    private paramType(el: ts.Expression): EirType {
+        {
             if (!ts.isCallExpression(el) || !ts.isIdentifier(el.expression)) {
                 throw new NotInSubset(el, 'each parameter must be Query(...) or Res(...)');
             }
@@ -421,7 +470,7 @@ class SystemLowerer {
             }
             const args: QueryArg[] = el.arguments.map((a) => this.queryArg(a));
             return { k: 'query', args } as EirType;
-        });
+        }
     }
 
     /**
@@ -453,7 +502,9 @@ class SystemLowerer {
         }
         const bound: Local[] = fn.parameters.map((p, i) => {
             if (!ts.isIdentifier(p.name)) throw new NotInSubset(p, 'a system parameter must be a plain name');
-            return this.define(p.name.text, types[i]!);
+            const local = this.define(p.name.text, types[i]!);
+            if (types[i] === REFUSED_PARAM) this.refusedLocals.add(local.id);
+            return local;
         });
         const body = ts.isBlock(fn.body)
             ? fn.body.statements.flatMap((s) => this.stmt(s))
@@ -477,6 +528,10 @@ class SystemLowerer {
         try {
             const lowered = this.stmtBody(node);
             return [...this.pending, ...lowered];
+        } catch (e) {
+            if (!this.collected || !(e instanceof NotInSubset)) throw e;
+            if (!e.consequence) this.collected.push({ node: e.node, message: e.message, kind: e.kind });
+            return [];
         } finally {
             this.pending = outer;
         }
@@ -674,7 +729,7 @@ class SystemLowerer {
     private emit(node: ts.CallExpression): Stmt {
         const callee = node.expression;
         if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)) {
-            throw new NotInSubset(node, 'a call statement must be a method on a declared channel');
+            throw new NotInSubset(node, `a call statement must be a method on a declared channel (${calleeName(node.expression)})`);
         }
         const target = this.lookup(callee.expression, callee.expression.text);
         if (target.type.k !== 'channel') {
@@ -1021,7 +1076,7 @@ class SystemLowerer {
                     : `${recv.name}.${method}(…) is a resource method`
                         + ' — the contract wants it read as memory, and nothing lowers it yet');
             }
-            throw new NotInSubset(node, 'CallExpression is not an expression this subset lowers', 'permanent');
+            throw new NotInSubset(node, `CallExpression is not an expression this subset lowers (${calleeName(callee)})`, 'permanent');
         }
         const fn = (callee as ts.PropertyAccessExpression).name.text as MathFn;
         if (receiver === 'Math' && (fn as string) === 'random' && node.arguments.length === 0) return this.randomDraw(node);
@@ -1328,7 +1383,12 @@ export function lowerProgram(
     builtins: ReadonlyMap<string, CompShape>,
     /** `root` names module-state resources by their path from it: a build passes
      *  the project root, so the accessors it appends name the same resource. */
-    opts: { readonly root?: string } = {},
+    opts: {
+        readonly root?: string;
+        /** Go on past each refusal and report them all (`LowerResult.refusals`): a
+         *  measurement, so a system refused anywhere still does not compile. */
+        readonly collect?: boolean;
+    } = {},
 ): LowerResult {
     const program = ts.createProgram([...files], {
         target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext,
@@ -1357,6 +1417,7 @@ export function lowerProgram(
     const seen: string[] = [];
     const systemBindings = new Map<string, string>();
     const required: string[] = [];
+    const refusals: Diagnostic[] = [];
 
     // ts normalises fileName to forward slashes; a caller on Windows will not
     // have. Comparing them raw lowers nothing and reports no error at all.
@@ -1578,10 +1639,26 @@ export function lowerProgram(
                 if (!params || !fn || !ts.isArrowFunction(fn)) {
                     throw new NotInSubset(node, 'defineSystem takes a parameter array and an arrow function');
                 }
-                systems.push(new SystemLowerer(comps, bindings, consts, fns, fnFailures, events,
-                    eventBindings, unpayloaded, moduleStates.get(sf) ?? null).lower(name, params, fn));
+                const lowerer = new SystemLowerer(comps, bindings, consts, fns, fnFailures, events,
+                    eventBindings, unpayloaded, moduleStates.get(sf) ?? null);
+                if (opts.collect) lowerer.collected = [];
+                const sys = lowerer.lower(name, params, fn);
+                const collected = lowerer.collected ?? [];
+                if (collected.length === 0) systems.push(sys);
+                for (const [i, c] of collected.entries()) {
+                    const d: Diagnostic = {
+                        file: sf.fileName, line: lineOf(sf, c.node), message: c.message, kind: c.kind,
+                        severity: marked ? 'error' : 'note', system: name,
+                    };
+                    refusals.push(d);
+                    if (i === 0) diagnostics.push(d);
+                }
             } catch (e) {
                 if (!(e instanceof NotInSubset)) throw e;
+                if (opts.collect) refusals.push({
+                    file: sf.fileName, line: lineOf(sf, e.node), message: e.message, kind: e.kind,
+                    severity: marked ? 'error' : 'note', system: name,
+                });
                 diagnostics.push({
                     file: sf.fileName, line: lineOf(sf, e.node), message: e.message, kind: e.kind,
                     // The marker does not change WHY a system was refused, only
@@ -1596,6 +1673,7 @@ export function lowerProgram(
     return {
         module: { systems, comps, fns, events, userResources }, diagnostics, seen, systemBindings, required,
         moduleStates: [...moduleStates.values()],
+        ...(opts.collect ? { refusals } : {}),
     };
 }
 
