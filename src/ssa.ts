@@ -14,7 +14,7 @@
  *
  *          The analyses read this; the C is still emitted from the EIR.
  */
-import type { ArrayElem, BinOp, EirFn, EirType, Expr, MathFn, Place, Stmt } from './eir';
+import type { ArrayElem, BinOp, EirFn, EirType, Expr, MathFn, Place, Stmt, StrOp } from './eir';
 
 export type ValueId = number;
 
@@ -33,7 +33,9 @@ export type SsaOp =
     /** args[0], on the side of a branch where `cond` was `truth`. */
     | { readonly op: 'pi'; readonly cond: ValueId; readonly truth: boolean; readonly args: readonly ValueId[] }
     /** A read in code nothing reaches. */
-    | { readonly op: 'dead'; readonly args: readonly ValueId[] };
+    | { readonly op: 'dead'; readonly args: readonly ValueId[] }
+    | { readonly op: 'text'; readonly value: string; readonly args: readonly ValueId[] }
+    | { readonly op: 'strop'; readonly fn: StrOp; readonly args: readonly ValueId[] };
 
 export type SsaInst = SsaOp & { readonly id: ValueId; readonly type: EirType; readonly block: number };
 
@@ -269,6 +271,12 @@ class Builder {
                 return this.emit({ op: 'load', elem: this.elemOf(e.arr), args: [arr, i] }, e.type);
             }
             case 'len': return this.emit({ op: 'len', args: [this.place(e.arr)] }, e.type);
+            case 'text': return this.emit({ op: 'text', value: e.value, args: [] }, e.type);
+            case 'strop': {
+                // Every argument, in order: none of them is skipped, as JS skips none.
+                const args = e.args.map((a) => this.expr(a));
+                return this.emit({ op: 'strop', fn: e.op, args }, e.type);
+            }
             case 'object': {
                 const args = e.fields.map(([, v]) => this.expr(v));
                 return this.emit({ op: 'object', names: e.fields.map(([n]) => n), args }, e.type);

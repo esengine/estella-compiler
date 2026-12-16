@@ -56,7 +56,13 @@ export type EirType =
      */
     | { readonly k: 'struct'; readonly name: string }
     /** What a function that returns nothing returns; never a value's type. */
-    | { readonly k: 'void' };
+    | { readonly k: 'void' }
+    /**
+     * A JS string in a module function: UTF-16 code units, immutable, counted
+     * by reference in C. Not `str`, which is an engine's id for a string a
+     * system stores in a component.
+     */
+    | { readonly k: 'string' };
 
 /** A fixed object shape: its fields, each a number, a boolean or another shape. */
 export interface StructDef {
@@ -78,6 +84,37 @@ export const BOOL: EirType = { k: 'bool' };
 export const STR: EirType = { k: 'str' };
 export const ENTITY: EirType = { k: 'entity' };
 export const VOID: EirType = { k: 'void' };
+export const STRING: EirType = { k: 'string' };
+
+/**
+ * What a module function does with strings, each as ECMAScript says, and each
+ * total: none throws for any input. An optional argument is present or not by
+ * the count of `args`, because `s.slice(1)` and `s.slice(1, undefined)` agree
+ * but `s.slice(1, NaN)` does not.
+ */
+export type StrOp =
+    /** (string, string) -> string */
+    | 'concat'
+    /** (number) -> string: Number::toString */
+    | 'fromNumber'
+    /** (boolean) -> string */
+    | 'fromBool'
+    /** (...numbers) -> string: String.fromCharCode, each code unit ToUint16 */
+    | 'fromCharCode'
+    /** (string) -> number */
+    | 'length'
+    /** (string, number) -> number: NaN outside the string */
+    | 'charCodeAt'
+    /** (string, number) -> string: '' outside the string */
+    | 'charAt'
+    /** (string, number[, number]) -> string */
+    | 'slice' | 'substring'
+    /** (string, string[, number]) -> number */
+    | 'indexOf' | 'lastIndexOf'
+    /** (string, string[, number]) -> boolean */
+    | 'includes' | 'startsWith' | 'endsWith'
+    /** (string, string) -> boolean, by code unit */
+    | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge';
 
 /** One component a query asks for, and whether the system may write it. */
 export interface QueryArg {
@@ -149,7 +186,10 @@ export type Expr =
      * a `return`, a field of another literal — so a copy and the object are
      * the same thing.
      */
-    | { readonly e: 'object'; readonly fields: readonly (readonly [string, Expr])[]; readonly type: EirType };
+    | { readonly e: 'object'; readonly fields: readonly (readonly [string, Expr])[]; readonly type: EirType }
+    /** A string literal in a module function. */
+    | { readonly e: 'text'; readonly value: string; readonly type: EirType }
+    | { readonly e: 'strop'; readonly op: StrOp; readonly args: readonly Expr[]; readonly type: EirType };
 
 export type CallTarget =
     /** Only the Math operations ECMAScript specifies exactly. */
@@ -360,6 +400,7 @@ export function typeName(t: EirType): string {
         case 'channel': return `channel<${t.name}>`;
         case 'array': return `array<${t.elem}>`;
         case 'struct': return `struct<${t.name}>`;
+        case 'string': return 'string';
         case 'query': return `query<${t.args.map((a) => (a.mut ? `mut ${a.comp}` : a.comp)).join(', ')}>`;
         default: return t.k;
     }
@@ -378,6 +419,8 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'index': return `${placeName(e.arr, locals)}[${exprText(e.index, locals)}]`;
         case 'len': return `${placeName(e.arr, locals)}.length`;
         case 'object': return `{ ${e.fields.map(([k, v]) => `${k}: ${exprText(v, locals)}`).join(', ')} }`;
+        case 'text': return JSON.stringify(e.value);
+        case 'strop': return `${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
         case 'bin':
         case 'logic': return `(${exprText(e.l, locals)} ${e.op} ${exprText(e.r, locals)})`;
         case 'neg': return `-${exprText(e.v, locals)}`;

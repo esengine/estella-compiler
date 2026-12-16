@@ -15,7 +15,7 @@ import {
     type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
 } from '../src/index';
 
-export type Native = Record<string, (...xs: FnArg[]) => number | boolean | FnObject | undefined>;
+export type Native = Record<string, (...xs: FnArg[]) => number | boolean | string | FnObject | undefined>;
 
 export const isArray = (a: FnArg): a is Exclude<FnArg, number | boolean | FnObject> => ArrayBuffer.isView(a);
 
@@ -34,14 +34,14 @@ export interface DifferentialResult {
 /** How a module's calls are drawn and shown: inputs from a seed, answers as text. */
 export interface Codec {
     tuples(types: readonly EirType[]): Generator<FnArg[]>;
-    decode(result: number | boolean | FnObject | undefined, args: readonly FnArg[]): string;
+    decode(result: number | boolean | string | FnObject | undefined, args: readonly FnArg[]): string;
     encode(args: readonly FnArg[]): string;
 }
 
 export function codec(
     lowered: ModuleLowering,
     { calls = 400, seed = 0x2545f491 }: { calls?: number; seed?: number } = {},
-): Codec & { harness(fns: readonly EirFn[]): string } {
+): Codec & { harness(fns: readonly EirFn[], strings: boolean): string } {
     type TypedArray = Exclude<FnArg, number | boolean | FnObject>;
 
     /** Each number or boolean an object holds, by path, in its shape's order. */
@@ -86,8 +86,12 @@ export function codec(
                 : (next() - 0.5) * 10 ** Math.floor(next() * 12 - 4));
             const object = (t: EirType): FnObject => Object.fromEntries(lowered.structs.get((t as { name: string }).name)!
                 .fields.map(([n, ft]) => [n, ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5 : number()]));
+            // Pieces UTF-16 is hard on: nothing, non-ASCII, a pair, lone halves, digits.
+            const PIECES = ['', 'a', 'abc', 'Hello', ' ', 'ab ab', '0', '42', '-1.5', '1e21', 'é', '世界', '😀', '\uD800', '\uDC00', 'x\uD83D', 'AAAAA', 'b'];
+            const text = (): string => Array.from({ length: Math.floor(next() * 4) }, () => PIECES[Math.floor(next() * PIECES.length)]!).join('');
             yield types.map((t): FnArg => {
                 if (t.k === 'bool') return next() < 0.5;
+                if (t.k === 'string') return text();
                 if (t.k === 'struct') return object(t);
                 if (t.k === 'array') return new CTORS[t.elem]!(Array.from({ length: Math.floor(next() * 9) }, number));
                 return number();
@@ -109,6 +113,7 @@ export function codec(
     /** A call as the harness reads it: the values, an array as its length then its elements. */
     function encode(args: readonly FnArg[]): string {
         return args.map((a) => (typeof a === 'boolean' ? (a ? '1' : '0')
+            : typeof a === 'string' ? ['t', a.length, ...Array.from({ length: a.length }, (_, i) => a.charCodeAt(i).toString(16))].join(',')
             : typeof a === 'number' ? hexOf(a)
                 : isArray(a) ? [a.length, ...Array.from(a as ArrayLike<number>, hexOf)].join(',')
                     : ['o', ...flat(a).map((v) => hexOf(Number(v)))].join(','))).join(' ');
@@ -121,13 +126,15 @@ export function codec(
         return leaves({ k: 'struct', name: t.name }).map((l) => leafOf(o, l.path));
     }
 
-    function shown(v: number | boolean | FnObject | undefined): string {
+    function shown(v: number | boolean | string | FnObject | undefined): string {
         if (v === undefined) return 'void';
+        // A string by its code units: a lone surrogate is one, as it is in JS.
+        if (typeof v === 'string') return `s:${Array.from({ length: v.length }, (_, i) => v.charCodeAt(i).toString(16).padStart(4, '0')).join('')}`;
         return typeof v === 'object' ? `{${flat(v).map((x) => bits(Number(x))).join(',')}}` : bits(v);
     }
 
     /** What a call answered, and every array and object it was given, after it. */
-    function decode(result: number | boolean | FnObject | undefined, args: readonly FnArg[]): string {
+    function decode(result: number | boolean | string | FnObject | undefined, args: readonly FnArg[]): string {
         return [shown(result), ...args.filter((a) => typeof a === 'object')
             .map((a) => (isArray(a) ? `[${Array.from(a as ArrayLike<number>, bits).join(',')}]` : shown(a as FnObject)))].join(' ');
     }
@@ -136,13 +143,18 @@ export function codec(
         return Number.isNaN(v) ? '7ff8000000000000' : bits(v);
     }
 
-    function harness(fns: readonly EirFn[]): string {
+    function harness(fns: readonly EirFn[], strings: boolean): string {
         const cases = fns.map((f, k) => {
             const setup: string[] = [];
             const after: string[] = [];
             const args = f.params.map((p, i) => {
                 const tok = `tok[${i + 1}]`;
                 if (p.type.k === 'bool') return `atoi(${tok})`;
+                if (p.type.k === 'string') {
+                    setup.push(`es_str *t${i} = mkstr(${tok});`);
+                    after.push(`es_str_drop(t${i});`);
+                    return `t${i}`;
+                }
                 if (p.type.k === 'struct') {
                     const T = `es_s_${p.type.name}`;
                     const ls = leaves(p.type);
@@ -160,6 +172,9 @@ export function codec(
             });
             const call = `${f.name}(${args.join(', ')})`;
             let print = f.ret.k === 'bool' ? `printf("%d", ${call} ? 1 : 0);` : f.ret.k === 'void' ? `${call}; printf("void");` : `hex(${call});`;
+            if (f.ret.k === 'string') {
+                print = `{ es_str *r = ${call}; uint32_t j; printf("s:"); for (j = 0; j < es_str_length(r); j++) printf("%04x", (unsigned)es_str_data(r)[j]); es_str_drop(r); }`;
+            }
             if (f.ret.k === 'struct') {
                 const ls = leaves(f.ret);
                 print = `{ es_s_${f.ret.name} r = ${call}; printf("{"); ${ls.map((l, j) => `${j ? 'printf(","); ' : ''}${l.type.k === 'bool' ? `hex(r.${l.path.join('.')} ? 1.0 : 0.0)` : `hex(r.${l.path.join('.')})`};`).join(' ')} printf("}"); }`;
@@ -172,16 +187,25 @@ export function codec(
     #include <string.h>
     #include "module.h"
 
-    static double d(const char *s) { unsigned long long u = strtoull(s, NULL, 16); double v; memcpy(&v, &u, 8); return v; }
-    static void hex(double v) {
+    static inline double d(const char *s) { unsigned long long u = strtoull(s, NULL, 16); double v; memcpy(&v, &u, 8); return v; }
+    static inline void hex(double v) {
         unsigned long long u;
         if (v != v) { printf("nan"); return; }
         memcpy(&u, &v, 8);
         printf("%08x%08x", (unsigned)(u >> 32), (unsigned)(u & 0xffffffffu));
     }
     static double vals[64];
+    ${strings ? `/* "t,n,u0,u1,..." as a string the call borrows. */
+    static inline es_str *mkstr(char *s) {
+        uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
+        es_str *r = es_str_make(n);
+        char *p = strchr(s + 2, ',');
+        while (p && k < n) { es_str_data(r)[k++] = (uint16_t)strtoul(p + 1, NULL, 16); p = strchr(p + 1, ','); }
+        return r;
+    }
+    extern long es_str_live;` : ''}
     /* "n,e0,e1,..." into vals, and a buffer for n elements of the given size. */
-    static void *vec(char *s, size_t size, uint32_t *n) {
+    static inline void *vec(char *s, size_t size, uint32_t *n) {
         uint32_t k = 0;
         char *p = strchr(s, ',');
         *n = (uint32_t)strtoul(s, NULL, 10);
@@ -202,6 +226,7 @@ export function codec(
             default: return 7;
             }
         }
+        ${strings ? 'printf("live %ld\\n", es_str_live);' : ''}
         return 0;
     }
     `;
@@ -218,9 +243,11 @@ export function differential(
     lowered: ModuleLowering,
     native: Native,
     names: readonly string[],
-    options: { calls?: number; seed?: number } = {},
+    options: { calls?: number; seed?: number; inputs?: readonly (readonly FnArg[])[] } = {},
 ): DifferentialResult {
-    const { tuples, decode, encode, harness } = codec(lowered, options);
+    const { decode, encode, harness, tuples: drawn } = codec(lowered, options);
+    // Given inputs, every function takes those; else each draws its own.
+    const tuples = (types: readonly EirType[]): Iterable<FnArg[]> => (options.inputs ? options.inputs.map((a) => [...a]) : drawn(types));
     const fns = names.map((n) => lowered.fns.get(n)!);
     const c = emitModuleC(lowered.fns, names, lowered.structs);
     const dir = mkdtempSync(join(tmpdir(), 'estella-differential-'));
@@ -228,12 +255,13 @@ export function differential(
     writeFileSync(join(dir, 'estella_lang.h'), c.header);
     writeFileSync(join(dir, 'module.h'), c.decls);
     writeFileSync(join(dir, 'module.c'), c.source);
-    writeFileSync(join(dir, 'main.c'), harness(fns));
+    const strings = c.decls.includes('es_str_make');
+    writeFileSync(join(dir, 'main.c'), harness(fns, strings));
     const exe = join(dir, `module${process.platform === 'win32' ? '.exe' : ''}`);
     // Parallel loops on, from their first pass: the differential sees them run on threads.
     const parallel = openmpFlags(findHostCC()!).length > 0
         ? [...openmpFlags(findHostCC()!), '-DES_PARALLEL_MIN=0', '-DES_PARALLEL_MIN_NESTED=0'] : [];
-    const built = spawnSync(findHostCC()!, [...CFLAGS, ...compilerFlags(findHostCC()!), ...parallel, '-Wall', '-Wextra', '-o', exe,
+    const built = spawnSync(findHostCC()!, [...CFLAGS, ...compilerFlags(findHostCC()!), ...parallel, ...(strings ? ['-DES_STR_COUNT'] : []), '-Wall', '-Wextra', '-o', exe,
         join(dir, 'main.c'), join(dir, 'module.c'), '-lm'], { encoding: 'utf8' });
     // A warning in generated code is one nobody will read: the bar is none.
     const build = built.status !== 0 || built.stderr.trim() !== '' ? `${built.stderr}`.trim() || 'failed' : null;
@@ -264,6 +292,11 @@ export function differential(
         return { build, interpreted, compiled: [], run: run.error ? `the C did not finish: ${run.error.message}` : `status ${run.status}: ${run.stderr}`, calls: expected.length };
     }
     const got = run.stdout.trim().split(/\r?\n/);
+    // Every string the calls made, and every one they were handed, let go by the end.
+    if (strings) {
+        const live = got.pop();
+        if (live !== 'live 0') return { build, interpreted, compiled: [`strings still alive after every call: ${live}`], run: null, calls: expected.length };
+    }
     const compiled = expected.flatMap((e, i) => (e.endsWith(` = ${got[i]}`) ? [] : [`${e}, C gave ${got[i]}`]));
     return { build, interpreted, compiled, run: null, calls: expected.length };
 }

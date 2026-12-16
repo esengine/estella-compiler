@@ -31,7 +31,7 @@ import { moduleStateOf, type ModuleState } from './moduleState';
 import { analyzeModule, undefinedComparison } from './ranges';
 import { buildSsa } from './ssa';
 import {
-    BOOL, ENTITY, F64, HOST_ENC, STR, VOID,
+    BOOL, ENTITY, F64, HOST_ENC, STR, STRING, VOID, type StrOp,
     type CompShape, type EirModule, type EirSystem, type EirType,
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
@@ -249,6 +249,13 @@ function literalKey(node: ts.Expression | undefined): string | number | null {
 
 /** Whether any place in `tree` is rooted in local `id`. */
 const TRUE: Expr = { e: 'const', value: true, type: BOOL };
+
+/** `a + b` of two strings, one already joined to nothing skipped. */
+function concat(a: Expr, b: Expr): Expr {
+    if (a.e === 'text' && a.value === '') return b;
+    if (b.e === 'text' && b.value === '') return a;
+    return { e: 'strop', op: 'concat', args: [a, b], type: STRING };
+}
 
 function structOnly(t: EirType | null): EirType | null {
     return t && t.k === 'struct' ? t : null;
@@ -472,10 +479,11 @@ class SystemLowerer {
                 throw new NotInSubset(p, `parameter '${p.name.text}' needs a type annotation`);
             }
             const t = annotatedType(p.type)
+                ?? (this.types && p.type.kind === ts.SyntaxKind.StringKeyword ? STRING : null)
                 ?? (this.types ? structOnly(this.types.of(this.types.checker.getTypeAtLocation(p))) : null);
             if (!t) {
                 throw new NotInSubset(p.type, `a parameter must be annotated number, boolean${this.types
-                    ? ', a typed array or an object of numbers and booleans' : ' or a typed array'}`);
+                    ? ', string, a typed array or an object of numbers and booleans' : ' or a typed array'}`);
             }
             return this.define(p.name.text, t);
         });
@@ -773,7 +781,7 @@ class SystemLowerer {
             }
             // A string local holds an id, which nothing can drop while the
             // system runs; only storing it into a field is a copy.
-            if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str') {
+            if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str' && value.type.k !== 'string') {
                 // A component or query is a reference, and the contract has no
                 // reference values — only memory it was handed, and numbers.
                 throw new NotInSubset(d, `a local cannot hold a ${value.type.k}`, 'permanent');
@@ -1216,6 +1224,85 @@ class SystemLowerer {
         return { e: 'object', fields, type };
     }
 
+    /** `node` lowered when it is a string in a module function, else null; nothing is lowered twice. */
+    private textOf(node: ts.Expression): Expr | null {
+        if (!this.types) return null;
+        const t = this.types.checker.getTypeAtLocation(node);
+        if (!(t.flags & ts.TypeFlags.StringLike)) return null;
+        const e = this.expr(node);
+        return e.type.k === 'string' ? e : null;
+    }
+
+    /** A value as JS's `+` and `${}` make it a string: ToString of a number or a boolean. */
+    private toText(node: ts.Node, e: Expr): Expr {
+        if (e.type.k === 'string') return e;
+        if (e.type.k === 'f64') return { e: 'strop', op: 'fromNumber', args: [e], type: STRING };
+        if (e.type.k === 'bool') return { e: 'strop', op: 'fromBool', args: [e], type: STRING };
+        throw new NotInSubset(node, `a ${typeName(e.type)} made a string`);
+    }
+
+    /** `+` with a string on either side joins; a comparison of two strings is by code unit. */
+    private textBinary(node: ts.BinaryExpression, op: BinOp, l: Expr, r: Expr): Expr {
+        if (op === '+') return concat(this.toText(node.left, l), this.toText(node.right, r));
+        const cmp: Partial<Record<BinOp, StrOp>> = { '==': 'eq', '!=': 'ne', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge' };
+        const which = cmp[op];
+        if (!which) throw new NotInSubset(node, `operator '${op}' on a string`);
+        // A string and a number compare as numbers in JS: a conversion this layer does not make.
+        if (l.type.k !== 'string' || r.type.k !== 'string') throw new NotInSubset(node, 'a string compared with something that is not one');
+        return { e: 'strop', op: which, args: [l, r], type: BOOL };
+    }
+
+    /** `s.slice(1)`, `String(x)`, `String.fromCharCode(...)`: a string call, or null when it is none. */
+    private textCall(node: ts.CallExpression): Expr | null {
+        const callee = node.expression;
+        if (!ts.isPropertyAccessExpression(callee) && !ts.isIdentifier(callee)) return null;
+        if (ts.isIdentifier(callee)) {
+            if (callee.text !== 'String' || this.tryLookup('String') || this.fns.has('String')) return null;
+            if (node.arguments.length !== 1) throw new NotInSubset(node, 'String(x) takes one value');
+            return this.toText(node.arguments[0]!, this.expr(node.arguments[0]!));
+        }
+        if (ts.isIdentifier(callee.expression) && callee.expression.text === 'String' && !this.tryLookup('String')) {
+            if (callee.name.text !== 'fromCharCode') throw new NotInSubset(node, `String.${callee.name.text} is not in this layer`);
+            const args = node.arguments.map((a) => this.expr(a));
+            if (args.some((a) => a.type.k !== 'f64')) throw new NotInSubset(node, 'String.fromCharCode takes numbers');
+            return { e: 'strop', op: 'fromCharCode', args, type: STRING };
+        }
+        const receiver = this.textOf(callee.expression);
+        if (!receiver) return null;
+        const name = callee.name.text;
+        const nums = (from: number): Expr[] => node.arguments.slice(from).map((a) => {
+            const e = this.expr(a);
+            if (e.type.k !== 'f64') throw new NotInSubset(a, `${name} takes a number here`);
+            return e;
+        });
+        const search = (): Expr => {
+            const a = node.arguments[0];
+            const e = a ? this.expr(a) : null;
+            if (!e || e.type.k !== 'string') throw new NotInSubset(node, `${name} takes a string to look for`);
+            return e;
+        };
+        const arity = (lo: number, hi: number): void => {
+            if (node.arguments.length < lo || node.arguments.length > hi) throw new NotInSubset(node, `${name} takes ${lo} to ${hi} arguments`);
+        };
+        switch (name) {
+            case 'charCodeAt': case 'charAt': {
+                arity(0, 1);
+                const at = node.arguments.length === 0 ? [{ e: 'const', value: 0, type: F64 } as Expr] : nums(0);
+                return { e: 'strop', op: name, args: [receiver, ...at], type: name === 'charAt' ? STRING : F64 };
+            }
+            case 'slice': arity(0, 2); return { e: 'strop', op: 'slice', args: [receiver, ...(node.arguments.length === 0 ? [{ e: 'const', value: 0, type: F64 } as Expr] : nums(0))], type: STRING };
+            case 'substring': arity(1, 2); return { e: 'strop', op: 'substring', args: [receiver, ...nums(0)], type: STRING };
+            case 'indexOf': case 'lastIndexOf':
+                arity(1, 2);
+                return { e: 'strop', op: name, args: [receiver, search(), ...nums(1)], type: F64 };
+            case 'includes': case 'startsWith': case 'endsWith':
+                arity(1, 2);
+                return { e: 'strop', op: name, args: [receiver, search(), ...nums(1)], type: BOOL };
+            default:
+                throw new NotInSubset(node, `string method '${name}' is not in this layer`);
+        }
+    }
+
     /** The typed array an expression names, as a place, or null when it names none. */
     private arrayLocal(node: ts.Expression): Place | null {
         while (ts.isParenthesizedExpression(node)) node = node.expression;
@@ -1269,6 +1356,11 @@ class SystemLowerer {
             if (type.k === 'str') {
                 throw new NotInSubset(node, `'${tokenText(node.operatorToken.kind)}' on a string needs a heap; `
                     + 'compiled code only assigns a string literal', 'permanent');
+            }
+            if (type.k === 'string') {
+                if (compound !== '+') throw new NotInSubset(node, `'${tokenText(node.operatorToken.kind)}' on a string`);
+                const read: Expr = { e: 'read', place: target, type };
+                return { s: 'assign', target, value: concat(read, this.toText(node.right, this.expr(node.right))) };
             }
             const read: Expr = { e: 'read', place: target, type };
             const r = this.expr(node.right);
@@ -1463,6 +1555,8 @@ class SystemLowerer {
      */
     private mathCall(node: ts.CallExpression, fresh = false): Expr {
         const callee = node.expression;
+        const text = this.types ? this.textCall(node) : null;
+        if (text) return text;
         // A module-level pure function, called by name.
         if (ts.isIdentifier(callee)) {
             const target = this.fns.get(callee.text);
@@ -1574,7 +1668,7 @@ class SystemLowerer {
         }
         const v = this.constAt(cur.text, path);
         if (v === null || typeof v === 'object') return null;
-        if (typeof v === 'string') return stringLiteral(node, v);
+        if (typeof v === 'string') return this.types ? { e: 'text', value: v, type: STRING } : stringLiteral(node, v);
         return typeof v === 'boolean'
             ? { e: 'const', value: v, type: BOOL }
             : { e: 'const', value: v, type: F64 };
@@ -1595,7 +1689,18 @@ class SystemLowerer {
             return inner;
         }
         if (ts.isNumericLiteral(node)) return { e: 'const', value: Number(node.text), type: F64 };
-        if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return stringLiteral(node, node.text);
+        if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+            return this.types ? { e: 'text', value: node.text, type: STRING } : stringLiteral(node, node.text);
+        }
+        // `${a} and ${b}`: the text and each value as a string, joined in order.
+        if (ts.isTemplateExpression(node) && this.types) {
+            let out: Expr = { e: 'text', value: node.head.text, type: STRING };
+            for (const span of node.templateSpans) {
+                out = concat(out, this.toText(span.expression, this.expr(span.expression)));
+                if (span.literal.text !== '') out = concat(out, { e: 'text', value: span.literal.text, type: STRING });
+            }
+            return out;
+        }
         if (node.kind === ts.SyntaxKind.TrueKeyword) return { e: 'const', value: true, type: BOOL };
         if (node.kind === ts.SyntaxKind.FalseKeyword) return { e: 'const', value: false, type: BOOL };
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken) {
@@ -1624,6 +1729,7 @@ class SystemLowerer {
             if (!op) throw new NotInSubset(node, `operator '${tokenText(node.operatorToken.kind)}' is not in this subset`);
             const l = this.expr(node.left);
             const r = this.expr(node.right);
+            if (l.type.k === 'string' || r.type.k === 'string') return this.textBinary(node, op, l, r);
             if (l.type.k === 'str' || r.type.k === 'str') stringComparison(node, op, l, r);
             for (const x of [l, r]) {
                 if (x.type.k === 'struct' || x.type.k === 'array') {
@@ -1658,6 +1764,11 @@ class SystemLowerer {
         if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') {
             const arr = this.arrayLocal(node.expression);
             if (arr) return { e: 'len', arr, type: F64 };
+            const text = this.textOf(node.expression);
+            if (text) return { e: 'strop', op: 'length', args: [text], type: F64 };
+        }
+        if (ts.isElementAccessExpression(node) && this.textOf(node.expression)) {
+            throw new NotInSubset(node, 's[i] is undefined past the end, which no string is: use s.charAt(i)');
         }
         if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
             const folded = this.foldConst(node);
@@ -2216,6 +2327,7 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     const of = (t: ts.Type, depth = 0): EirType | null => {
         if (t.flags & ts.TypeFlags.NumberLike) return F64;
         if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
+        if (t.flags & ts.TypeFlags.StringLike) return depth === 0 ? STRING : null;
         if (!(t.flags & ts.TypeFlags.Object) || depth > 8) return null;
         if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return null;
         const props = checker.getPropertiesOfType(t);
@@ -2305,7 +2417,7 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
             for (const c of pending) {
                 const ret = returnOf(c.decl);
                 if (!ret) {
-                    failures.set(c.name, 'a function must return a number, a boolean, an object of them, or nothing');
+                    failures.set(c.name, 'a function must return a number, a boolean, a string, an object of numbers and booleans, or nothing');
                     continue;
                 }
                 try {

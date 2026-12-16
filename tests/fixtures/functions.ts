@@ -159,9 +159,9 @@ export function nestedLoops(a: number, b: number): number {
     return acc;
 }
 
-/** Not in the language layer: it returns a string. */
+/** Not in the language layer: it repeats a string, a length only known at run time. */
 export function label(): string {
-    return 'x';
+    return 'x'.repeat(2);
 }
 
 /** Every integer operator, on numbers that wrap, truncate and overflow. */

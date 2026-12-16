@@ -9,7 +9,7 @@
  *          is NaN. Beside each value it keeps whether that NaN came from such a
  *          read (JS's undefined), which only an observer looks at.
  */
-import type { FnArg, FnObject, SsaFn, SsaInst } from '../src/index';
+import { textOp, type FnArg, type FnObject, type SsaFn, type SsaInst } from '../src/index';
 
 type Value = number | boolean | FnObject | ArrayLike<number> | undefined;
 
@@ -105,6 +105,8 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                     (get(a[0]!).value as Record<number, number>)[num(a[1]!)] = num(a[2]!);
                     break;
                 }
+                case 'text': set(inst, { value: inst.value as unknown as number, undef: false }); break;
+                case 'strop': set(inst, { value: textOp(inst.fn, a.map((x) => get(x).value)) as number, undef: false }); break;
                 case 'object': {
                     const o: FnObject = {};
                     const undef = new Set<string>();

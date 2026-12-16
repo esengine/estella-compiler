@@ -68,8 +68,8 @@ export function findEmcc(): string | null {
 
 /** Whether the wrapper can pass a function's values across: numbers, booleans, typed arrays. */
 function crossable(f: EirFn): boolean {
-    const value = (t: EirType): boolean => t.k === 'f64' || t.k === 'bool' || t.k === 'array';
-    return f.params.every((p) => value(p.type)) && (f.ret.k === 'f64' || f.ret.k === 'bool' || f.ret.k === 'void');
+    const value = (t: EirType): boolean => t.k === 'f64' || t.k === 'bool' || t.k === 'array' || t.k === 'string';
+    return f.params.every((p) => value(p.type)) && (f.ret.k === 'f64' || f.ret.k === 'bool' || f.ret.k === 'void' || f.ret.k === 'string');
 }
 
 const CTOR: Record<string, string> = {
@@ -133,16 +133,21 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[]): string {
         const arrays = f.params.flatMap((p, i) => (p.type.k === 'array' ? [{ i, ctor: CTOR[p.type.elem]! }] : []));
         const lines = [`export function ${f.name}(${params.join(', ')}) {`];
         for (const a of arrays) lines.push(`    if (!(p${a.i} instanceof ${a.ctor})) return __estella_js.${f.name}(${params.join(', ')});`);
+        const texts = f.params.flatMap((p, i) => (p.type.k === 'string' ? [i] : []));
+        for (const i of texts) lines.push(`    if (typeof p${i} !== 'string') return __estella_js.${f.name}(${params.join(', ')});`);
         if (arrays.length > 1) lines.push(`    if (__estella_shared(${arrays.map((a) => `p${a.i}`).join(', ')})) return __estella_js.${f.name}(${params.join(', ')});`);
         for (const a of arrays) lines.push(`    const m${a.i} = __estella_enter(p${a.i});`);
-        const args = f.params.map((p, i) => (p.type.k === 'array' ? `m${i}, p${i}.length` : p.type.k === 'bool' ? `p${i} ? 1 : 0` : `p${i}`));
+        for (const i of texts) lines.push(`    const m${i} = __estella_text_in(p${i});`);
+        const args = f.params.map((p, i) => (p.type.k === 'array' ? `m${i}, p${i}.length` : p.type.k === 'bool' ? `p${i} ? 1 : 0` : p.type.k === 'string' ? `m${i}` : `p${i}`));
         const call = `__estella_wasm.${f.name}(${args.join(', ')})`;
-        const ret = f.ret.k === 'bool' ? `return ${call} !== 0;` : f.ret.k === 'void' ? `${call};` : `return ${call};`;
-        if (arrays.length === 0) {
+        const ret = f.ret.k === 'bool' ? `return ${call} !== 0;` : f.ret.k === 'void' ? `${call};`
+            : f.ret.k === 'string' ? `return __estella_text_out(${call});` : `return ${call};`;
+        if (arrays.length === 0 && texts.length === 0) {
             lines.push(`    ${ret}`);
         } else {
             lines.push('    try {', `        ${ret}`, '    } finally {');
             for (const a of arrays) lines.push(`        __estella_leave(p${a.i}, m${a.i});`);
+            for (const i of texts) lines.push(`        __estella_wasm.es_str_drop(m${i});`);
             lines.push('    }');
         }
         lines.push('}');
@@ -185,6 +190,24 @@ function __estella_enter(a) {
     const at = __estella_wasm.malloc(Math.max(1, a.byteLength));
     new Uint8Array(__estella_wasm.memory.buffer, at, a.byteLength).set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
     return at;
+}
+
+/** A JS string into wasm memory, by code unit: a lone surrogate stays one. */
+function __estella_text_in(s) {
+    const at = __estella_wasm.es_str_make(s.length);
+    const units = new Uint16Array(__estella_wasm.memory.buffer, __estella_wasm.es_str_data(at), s.length);
+    for (let i = 0; i < s.length; i++) units[i] = s.charCodeAt(i);
+    return at;
+}
+
+/** A string a function returned, read back by code unit and let go. */
+function __estella_text_out(at) {
+    const n = __estella_wasm.es_str_length(at);
+    const units = new Uint16Array(__estella_wasm.memory.buffer, __estella_wasm.es_str_data(at), n);
+    let out = '';
+    for (let i = 0; i < n; i += 4096) out += String.fromCharCode.apply(null, units.subarray(i, Math.min(n, i + 4096)));
+    __estella_wasm.es_str_drop(at);
+    return out;
 }
 
 /** Back out, so what the function wrote is in the caller's array. */
@@ -235,7 +258,9 @@ export function build(options: BuildOptions): BuildReport {
     const emcc = options.emcc ?? findEmcc();
     if (!emcc) throw new Error('build: no emcc (set EMCC, put emcc on PATH, or set EMSDK) to build wasm');
     const wasmFile = join(out, `${name}.wasm`);
-    const exported = ['_malloc', '_free', ...wasmFns.map((f) => `_${f.name}`)];
+    const strings = c.decls.includes('es_str_make');
+    const exported = ['_malloc', '_free', ...(strings ? ['_es_str_make', '_es_str_data', '_es_str_length', '_es_str_drop'] : []),
+        ...wasmFns.map((f) => `_${f.name}`)];
     const args = [
         ...CFLAGS, '--no-entry', '-sSTANDALONE_WASM', '-sALLOW_MEMORY_GROWTH=1',
         `-sEXPORTED_FUNCTIONS=${exported.join(',')}`, '-o', wasmFile, join(out, `${name}.c`),

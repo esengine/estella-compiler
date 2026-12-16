@@ -387,7 +387,14 @@ export function analyzeRanges(
             case 'math': return math(i.fn, a);
             case 'call': return i.type.k === 'f64' ? callee(i.fn) : NONE;
             case 'load': return { ...LOADS[i.elem]!, nan: true, undef: true };
-            case 'object': return NONE;
+            case 'object': case 'text': return NONE;
+            case 'strop':
+                // The numbers a string answers: a length or a place, within the
+                // uint32_t a C string's length is, or a code unit, NaN outside the string.
+                if (i.fn === 'length') return interval(0, 4294967295);
+                if (i.fn === 'indexOf' || i.fn === 'lastIndexOf') return interval(-1, 4294967295);
+                if (i.fn === 'charCodeAt') return interval(0, 65535, { nan: true });
+                return NONE;
             case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
             case 'store': case 'setField': return NONE;
             case 'pi': {

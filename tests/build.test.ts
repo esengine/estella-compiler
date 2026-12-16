@@ -79,6 +79,17 @@ describe('build', () => {
         // A plain array where a typed one was compiled for: the JS one runs.
         expect(wrapped['sum']!([1, 2, 3] as unknown as FnArg)).toBe(NATIVE['sum']!([1, 2, 3] as unknown as FnArg));
         expect(existsSync(join(out, 'functions.d.ts'))).toBe(true);
+        // Strings cross by code unit, lone surrogates and all.
+        const textOut = mkdtempSync(join(tmpdir(), 'estella-build-text-'));
+        const textFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/text.ts');
+        const textReport = build({ files: [textFile], out: textOut, target: 'wasm' });
+        expect(textReport.compiled).toContain('greet');
+        const text = (await import(pathToFileURL(join(textOut, 'text.js')).href)) as Native;
+        const textNative = (await import(pathToFileURL(textFile).href)) as Native;
+        for (const [name, args] of [['greet', ['\uD800世界😀', 3]], ['pieces', ['héllo😀\uDC00', -3, 5]], ['joinUp', [25, ', ']],
+            ['fromCodes', [0xd83d, 0xde00, 70000]], ['show', [1e21]], ['nested', ['ab', 4]]] as const) {
+            expect(text[name]!(...(args as unknown as FnArg[])), name).toBe(textNative[name]!(...(args as unknown as FnArg[])));
+        }
         expect(readFileSync(join(out, 'js', 'functions.d.ts'), 'utf8')).toMatch(/export declare function lerp\(a: number, b: number, t: number\): number;/);
     }, 300_000);
 });

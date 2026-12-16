@@ -15,7 +15,8 @@ npx estella-compile kernels.ts --out native --target c       # C and a header
 The wasm target writes `kernels.wasm` beside `kernels.js` and `kernels.d.ts`.
 Import the wrapper as you imported `kernels.ts`: it has the same exports and
 types. Each function the compiler covers runs as wasm, its typed arrays copied
-into wasm memory and back, so what it writes is in your arrays; every other
+into wasm memory and back, so what it writes is in your arrays, and its
+strings copied in and out by code unit; every other
 export is the original, compiled to JS beside it (`js/`). A call whose arrays
 are not the typed arrays it was compiled for, or whose arrays share bytes (two
 views of one buffer, which copying would split), runs the JS function, so the
@@ -66,9 +67,20 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   can hold it yet — a `const`'s value, a `return`, a field of another new
   object — and a function returns only an object it made, so the copy C makes
   is the object;
+- `string`, as JS has it: UTF-16 code units (a lone surrogate stays one),
+  immutable, `es_str *` in C and counted by reference. Literals, template
+  strings, `+` and `+=` with numbers and booleans written as `String(x)` writes
+  them (the shortest digits that read back, then JS's plain, fraction or
+  exponent form), `.length`, `charCodeAt`, `charAt`, `slice`, `substring`,
+  `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`,
+  `String.fromCharCode`, and `=== !== < <= > >=` by code unit, each with
+  ECMAScript's index rules. A parameter is borrowed, a returned string is the
+  caller's; a caller outside C makes one with `es_str_make`/`es_str_data` and
+  lets go of one with `es_str_drop`. `s[i]` and `repeat` are refused, and a
+  parallel loop takes no string;
 - `x!`, `x satisfies T`, and `x as T` where `T` is already `x`'s type.
 
-Not yet: strings, arrays of objects, closures, classes, allocation (`new`).
+Not yet: arrays of objects, closures, classes, allocation (`new`).
 
 What the range analysis proves (`src/facts.ts`) the C uses first: a local whose
 every value is a whole number within 2^53, never NaN or -0, is an `int64_t`, and
@@ -173,6 +185,7 @@ pnpm typecheck
 - `ssa.test.ts` — the SSA, run by its own interpreter, answers as the EIR interpreter does;
 - `ranges.test.ts` — every value a run makes lies in the range the analysis gave it;
 - `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), every function run the three ways; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
+- `text.test.ts` — strings, the three ways by code unit over inputs with surrogate pairs, lone halves and CJK, with no string left alive (`-DES_STR_COUNT`), and `String(x)` digit for digit where its rules turn;
 - `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does;
 - `build.test.ts` — `estella-compile`: the C builds clean, and the wasm wrapper answers as the TypeScript for every export (`$EMCC` or emcc on `PATH`);
 - `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.

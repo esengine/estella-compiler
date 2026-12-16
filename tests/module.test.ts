@@ -34,7 +34,7 @@ describe('a module of plain functions, with no engine installed', () => {
         ]);
         const why = lowered.diagnostics.map((d) => d.message);
         expect(why).toHaveLength(1);
-        expect(why[0]).toMatch(/^label: a function must return a number, a boolean, an object of them, or nothing/);
+        expect(why[0]).toMatch(/^label: string method 'repeat' is no/);
         // A helper is lowered for the exports that call it, and is not one.
         expect([...lowered.fns.keys()]).toEqual(expect.arrayContaining(['square', 'magnitude']));
         expect(printFn(lowered.fns.get('clamp')!)).toContain('if (y < lo)');

@@ -99,6 +99,13 @@ class Verifier {
                 if (!engine().strings) this.fail(`string ${JSON.stringify(e.value)}, and the engine stores no strings`);
                 if (e.type.k !== 'str') this.fail(`string ${JSON.stringify(e.value)} is declared ${typeName(e.type)}`);
                 return e.type;
+            case 'text':
+                if (e.type.k !== 'string') this.fail('a string literal typed otherwise');
+                return e.type;
+            case 'strop': {
+                for (const a of e.args) this.exprType(a);
+                return e.type;
+            }
             case 'object': {
                 for (const [, v] of e.fields) this.exprType(v);
                 if (e.type.k !== 'struct') this.fail(`an object literal typed ${typeName(e.type)}`);

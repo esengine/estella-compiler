@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -132,6 +132,8 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             return v === undefined ? NaN : v;
         }
         case 'len': return (readPlace(e.arr, frame, host, owners) as ArrayLike<number>).length;
+        case 'text': return e.value as unknown as number;
+        case 'strop': return textOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as number;
         // A new object; a function returning one returns it, which a caller
         // given a copy cannot tell apart, as nothing else holds it.
         case 'object':
@@ -165,7 +167,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             // A module function's body is one `return <expr>`; the control-flow
             // exits belong to a system and cannot reach here.
             if (def.ret.k === 'void') return undefined as unknown as number;
-            if (typeof out !== 'number' && typeof out !== 'boolean' && (typeof out !== 'object' || out === null)) {
+            if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {
                 throw new Error(`EIR: '${def.name}' returned nothing`);
             }
             return out;
@@ -418,7 +420,7 @@ const NO_WORLD: EirHost = {
  * Call one of a module's functions by name: the reference answer every backend
  * is compared against, as `runSystem` is for a system.
  */
-export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number | boolean | FnObject | undefined {
+export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number | boolean | string | FnObject | undefined {
     const def = fns.get(name);
     if (!def) throw new Error(`EIR: no function '${name}'`);
     return withAnyEngine(() => {
@@ -426,10 +428,10 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
         def.params.forEach((p, i) => frame.set(p.id, args[i]));
         const out = exec(def.body, frame, fns, NO_WORLD, new Map());
         if (def.ret.k === 'void') return undefined;
-        if (typeof out !== 'number' && typeof out !== 'boolean' && (typeof out !== 'object' || out === null)) {
+        if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {
             throw new Error(`EIR: '${name}' returned nothing`);
         }
-        return out as number | boolean | FnObject;
+        return out as number | boolean | string | FnObject;
     });
 }
 
@@ -437,5 +439,34 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
 export interface FnObject { [field: string]: number | boolean | FnObject }
 
 /** What a module function takes: a number, a boolean, an object or a typed array it may write. */
-export type FnArg = number | boolean | FnObject | Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array
+export type FnArg = number | boolean | string | FnObject | Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array
     | Uint16Array | Int8Array | Uint8Array | Uint8ClampedArray;
+
+/** A string operation as JS does it: the interpreter is the reference. */
+export function textOp(op: StrOp, a: readonly unknown[]): unknown {
+    const s = a[0] as string;
+    const n = (i: number): number => a[i] as number;
+    const has = (i: number): boolean => a.length > i;
+    switch (op) {
+        case 'concat': return s + (a[1] as string);
+        case 'fromNumber': return String(a[0] as number);
+        case 'fromBool': return String(a[0] as boolean);
+        case 'fromCharCode': return String.fromCharCode(...(a as number[]));
+        case 'length': return s.length;
+        case 'charCodeAt': return s.charCodeAt(n(1));
+        case 'charAt': return s.charAt(n(1));
+        case 'slice': return has(2) ? s.slice(n(1), n(2)) : s.slice(n(1));
+        case 'substring': return has(2) ? s.substring(n(1), n(2)) : s.substring(n(1));
+        case 'indexOf': return has(2) ? s.indexOf(a[1] as string, n(2)) : s.indexOf(a[1] as string);
+        case 'lastIndexOf': return has(2) ? s.lastIndexOf(a[1] as string, n(2)) : s.lastIndexOf(a[1] as string);
+        case 'includes': return has(2) ? s.includes(a[1] as string, n(2)) : s.includes(a[1] as string);
+        case 'startsWith': return has(2) ? s.startsWith(a[1] as string, n(2)) : s.startsWith(a[1] as string);
+        case 'endsWith': return has(2) ? s.endsWith(a[1] as string, n(2)) : s.endsWith(a[1] as string);
+        case 'eq': return s === a[1];
+        case 'ne': return s !== a[1];
+        case 'lt': return s < (a[1] as string);
+        case 'le': return s <= (a[1] as string);
+        case 'gt': return s > (a[1] as string);
+        case 'ge': return s >= (a[1] as string);
+    }
+}

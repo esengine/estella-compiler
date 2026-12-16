@@ -112,7 +112,7 @@ function uses(list: readonly Stmt[], v: number, ignore: (index: Expr) => boolean
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'call': e.args.forEach(expr); break;
+            case 'call': case 'strop': e.args.forEach(expr); break;
             case 'object': e.fields.forEach(([, f]) => expr(f)); break;
             default: break;
         }
@@ -193,7 +193,7 @@ export function shadowLoop(
                 case 'bin': case 'logic': expr(e.l); expr(e.r); break;
                 case 'neg': case 'not': expr(e.v); break;
                 case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-                case 'call': e.args.forEach(expr); break;
+                case 'call': case 'strop': e.args.forEach(expr); break;
                 case 'object': e.fields.forEach(([, f]) => expr(f)); break;
                 default: break;
             }
@@ -299,7 +299,7 @@ export function movedLocals(
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'call': e.args.forEach(expr); break;
+            case 'call': case 'strop': e.args.forEach(expr); break;
             case 'object': e.fields.forEach(([, f]) => expr(f)); break;
             default: break;
         }

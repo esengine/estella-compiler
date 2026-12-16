@@ -74,7 +74,8 @@ export function parallelLoop(
                 }
                 e.args.forEach(expr);
                 break;
-            case 'object': ok = false; break;
+            // A string's count is not atomic: no thread may share one.
+            case 'object': case 'text': case 'strop': ok = false; break;
             case 'index':
                 if (e.arr.p !== 'local') { ok = false; break; }
                 loads.push({ arr: e.arr.id, index: e.index });
@@ -180,7 +181,7 @@ export function parallelRows(s: Stmt & { s: 'rowLoop' }): ParallelRows | null {
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'index': case 'len': case 'object': ok = false; break;
+            case 'index': case 'len': case 'object': case 'text': case 'strop': ok = false; break;
             default: break;
         }
     };
