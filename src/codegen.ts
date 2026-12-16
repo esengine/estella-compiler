@@ -28,6 +28,7 @@
  *          than what JS computes, and more accurate is still different.
  */
 import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
+import { countedLoop, movedLocals, offsetOf, shadowLoop, stepOf } from './loops';
 import {
     abiHandshake, planFor,
     type AbiHandshake, type AbiLayout, type FieldOffsets, type Leaf, type SysPlan,
@@ -315,12 +316,37 @@ static inline double es_fround(double x) { return (double)(float)x; }
    --------------------------------------------------------------------------- */
 /* The whole-number test is a round trip through uint32_t, defined once the
    range test has passed: trunc() is a library call on baseline x86-64. */
-static inline int es_at(double i, uint32_t n) { return i >= 0.0 && i < (double)n && (double)(uint32_t)i == i; }
-#define ES_ARRAY(T, ELEM, STORE) \\
+static inline int es_at(double i, uint32_t n) {
+    uint32_t k;
+    if (!(i >= 0.0 && i < 4294967296.0)) return 0;
+    k = (uint32_t)i;
+    return k < n && (double)k == i;
+}
+/* A shadow: an index local as an int64, while it is a whole number within
+   2^53, where the int64 and the double are the same number; ES_FAR otherwise. */
+#define ES_FAR INT64_MIN
+static inline int64_t es_shadow(double x) {
+    return (x >= -9007199254740992.0 && x <= 9007199254740992.0 && (double)(int64_t)x == x) ? (int64_t)x : ES_FAR;
+}
+/* A counted loop's entry test: the counter is a whole number an index can be. */
+static inline int es_isidx(double i) { return i >= 0.0 && i < 4294967296.0 && (double)(uint32_t)i == i; }
+/* es_ld/es_st test each access; es_lx/es_sx are the accesses a counted loop
+   proved inside the array before it began (loops.ts). */
+#define ES_ARRAY(T, ELEM, STORE, ZERO) \\
     static inline double es_ld_##ELEM(const T *p, uint32_t n, double i) { \\
         return es_at(i, n) ? (double)p[(uint32_t)i] : (double)NAN; } \\
     static inline void es_st_##ELEM(T *p, uint32_t n, double i, double v) { \\
-        if (es_at(i, n)) p[(uint32_t)i] = STORE; }
+        if (es_at(i, n)) p[(uint32_t)i] = STORE; } \\
+    static inline double es_lx_##ELEM(const T *p, uint32_t k) { return (double)p[k]; } \\
+    static inline void es_sx_##ELEM(T *p, uint32_t k, double v) { p[k] = STORE; } \\
+    static inline double es_ldk_##ELEM(const T *p, uint32_t n, int64_t k) { \\
+        return (uint64_t)k < n ? (double)p[k] : (double)NAN; } \\
+    static inline void es_stk_##ELEM(T *p, uint32_t n, int64_t k, double v) { \\
+        if ((uint64_t)k < n) p[k] = STORE; } \\
+    static inline T es_raw_##ELEM(const T *p, uint32_t n, double i) { return es_at(i, n) ? p[(uint32_t)i] : ZERO; } \\
+    static inline T es_rawk_##ELEM(const T *p, uint32_t n, int64_t k) { return (uint64_t)k < n ? p[k] : ZERO; } \\
+    static inline void es_wraw_##ELEM(T *p, uint32_t n, double i, T v) { if (es_at(i, n)) p[(uint32_t)i] = v; } \\
+    static inline void es_wrawk_##ELEM(T *p, uint32_t n, int64_t k, T v) { if ((uint64_t)k < n) p[k] = v; }
 static inline uint8_t es_clamp8(double v) {
     double f;
     if (!(v > 0.0)) return 0u;
@@ -333,17 +359,23 @@ static inline uint8_t es_clamp8(double v) {
 /* The signed stores write the same bits the unsigned conversion makes; C's
    own conversion to a narrower signed type is implementation-defined. */
 static inline int32_t es_i32_bits(uint32_t u) { int32_t r; memcpy(&r, &u, 4); return r; }
+/* ToInt32 for the store to an Int32Array: one test for the values it holds. */
+static inline int32_t es_to_i32(double v) {
+    if (v >= -2147483648.0 && v < 2147483648.0) return (int32_t)v;
+    return es_i32_bits(es_u32(v));
+}
 static inline int16_t es_i16_bits(uint32_t u) { uint16_t h = (uint16_t)u; int16_t r; memcpy(&r, &h, 2); return r; }
 static inline int8_t es_i8_bits(uint32_t u) { uint8_t h = (uint8_t)u; int8_t r; memcpy(&r, &h, 1); return r; }
-ES_ARRAY(double, f64, v)
-ES_ARRAY(float, f32, (float)v)
-ES_ARRAY(int32_t, i32, es_i32_bits(es_u32(v)))
-ES_ARRAY(uint32_t, u32, es_u32(v))
-ES_ARRAY(int16_t, i16, es_i16_bits(es_u32(v)))
-ES_ARRAY(uint16_t, u16, (uint16_t)es_u32(v))
-ES_ARRAY(int8_t, i8, es_i8_bits(es_u32(v)))
-ES_ARRAY(uint8_t, u8, (uint8_t)es_u32(v))
-ES_ARRAY(uint8_t, u8c, es_clamp8(v))
+/* ZERO is what the store would make of the NaN an outside read gives. */
+ES_ARRAY(double, f64, v, (double)NAN)
+ES_ARRAY(float, f32, (float)v, (float)NAN)
+ES_ARRAY(int32_t, i32, es_to_i32(v), 0)
+ES_ARRAY(uint32_t, u32, es_u32(v), 0u)
+ES_ARRAY(int16_t, i16, es_i16_bits(es_u32(v)), 0)
+ES_ARRAY(uint16_t, u16, (uint16_t)es_u32(v), 0u)
+ES_ARRAY(int8_t, i8, es_i8_bits(es_u32(v)), 0)
+ES_ARRAY(uint8_t, u8, (uint8_t)es_u32(v), 0u)
+ES_ARRAY(uint8_t, u8c, es_clamp8(v), 0u)
 `;
 }
 
@@ -726,6 +758,16 @@ class Emitter {
     private readonly byId = new Map<number, Local>();
     private readonly owners = new Map<number, string>();
     private depth = 0;
+    /** The counted loops whose fast copy is being emitted, innermost last. */
+    private readonly fast: { readonly v: number; readonly k: string; readonly arrays: ReadonlySet<number> }[] = [];
+    /** Numbers the per-loop index names, so two loops never declare one twice. */
+    private counters = 0;
+    /** The shadow loops whose fast copy is being emitted: local -> its int64 shadow. */
+    private readonly shadows: Map<number, string>[] = [];
+    /** Per shadow loop, the shadows that hold their local's value outright while its fast copy runs. */
+    private readonly shadowWriters: Set<string>[] = [];
+    /** Locals held as an array element's own type (loops.ts movedLocals). */
+    private moved = new Map<number, string>();
 
     constructor(
         private readonly layout: AbiLayout,
@@ -776,7 +818,10 @@ class Emitter {
 
     /** Read a place; the result's C type is `cType(type)`. */
     private read(p: Place, type: EirType): string {
-        if (p.p === 'local') return cName(this.local(p.id));
+        if (p.p === 'local') {
+            const held = this.heldShadow(p.id);
+            return held ? `((double)${held})` : cName(this.local(p.id));
+        }
         const member = this.member(p);
         // A field holding an object is read as the object: its address.
         if (member) return type.k === 'struct' ? `(&${member})` : member;
@@ -785,6 +830,171 @@ class Emitter {
         // follows the EIR type: a bool byte reads as an int and never as 0.0f.
         const read = `${LOAD[leaf.enc]}(${addr})`;
         return coerce(read, leaf.enc === 'bool8' ? BOOL : F64, type);
+    }
+
+    /**
+     * A loop, and for a counted one (loops.ts) a second copy behind a test made
+     * once at its entry, whose array accesses skip their own test and index by
+     * a uint32_t kept beside the counter.
+     */
+    private whileLoop(s: Stmt & { s: 'while' }, indent: number): void {
+        const cond = `while (${coerce(this.expr(s.cond), s.cond.type, BOOL)}) {`;
+        const room = this.fast.length + this.shadows.length < 3;
+        const loop = room ? countedLoop(s) : null;
+        const shadow = room && !loop ? shadowLoop(s) : null;
+        if (shadow) {
+            this.shadowedLoop(s, shadow, cond, indent);
+            return;
+        }
+        if (!loop) {
+            this.line(indent, cond);
+            this.stmts(s.body, indent + 1);
+            this.line(indent, '}');
+            return;
+        }
+        const i = cName(this.local(loop.v));
+        const bound = coerce(this.expr(loop.bound), loop.bound.type, F64);
+        const least = Math.min(...[...loop.uses.values()].map((u) => u.min));
+        const tests = [`es_isidx(${i})`];
+        if (least < 0) tests.push(`${i} - ${num(-least)} >= 0.0`);
+        for (const [id, u] of loop.uses) {
+            const a = cName(this.local(id));
+            const end = u.max === 0 ? `(${bound})` : `(${bound}) + ${num(u.max)}`;
+            tests.push(`${end} ${loop.op === '<' ? '<=' : '<'} (double)${a}_len`);
+        }
+        const k = `${i}_k${this.counters++}`;
+        this.line(indent, `if (${tests.join(' && ')}) {`);
+        this.line(indent + 1, `uint32_t ${k} = (uint32_t)${i};`);
+        this.line(indent + 1, cond);
+        this.fast.push({ v: loop.v, k, arrays: new Set(loop.uses.keys()) });
+        this.stmts(s.body, indent + 2);
+        this.fast.pop();
+        this.line(indent + 1, '}');
+        this.line(indent, '} else {');
+        this.line(indent + 1, cond);
+        this.stmts(s.body, indent + 2);
+        this.line(indent + 1, '}');
+        this.line(indent, '}');
+    }
+
+    /**
+     * A loop whose index locals move by whole steps (loops.ts): each gets an
+     * int64 shadow, and a copy of the loop tests accesses on the shadows. Each
+     * pass first checks no shadow can leave the range where it equals the
+     * double; if one could, the loop goes on as written from that pass.
+     */
+    private shadowedLoop(s: Stmt & { s: 'while' }, loop: ReturnType<typeof shadowLoop> & object, cond: string, indent: number): void {
+        const n = this.counters++;
+        const names = new Map<number, string>();
+        const guard: string[] = [];
+        // Held in by its own test, a pass moves no shadow past the most all the
+        // steps together could, so the entry test is made with that slack once.
+        const total = [...loop.vars.values()].reduce((a, b) => a + b, 0);
+        this.line(indent, '{');
+        const stepped: [string, string][] = [];
+        const entry: string[] = [];
+        for (const [v, slack] of loop.vars) {
+            const x = cName(this.local(v));
+            const k = `${x}_s${n}`;
+            names.set(v, k);
+            // Read through an enclosing loop's shadow, if it has one.
+            const now = this.read({ p: 'local', id: v }, F64);
+            this.line(indent + 1, `int64_t ${k} = es_shadow(${now});`);
+            if (slack > 0) {
+                // A stepped local lives in its shadow until the loop is left; the
+                // one value an int64 cannot give back is -0, so -0 takes the loop as written.
+                stepped.push([x, k]);
+                entry.push(`!(${x} == 0.0 && signbit(${x}))`);
+            }
+            // One unsigned compare for -limit <= k <= limit; ES_FAR is far outside.
+            const limit = 9007199254740992 - (loop.bounded ? total : slack);
+            guard.push(`(uint64_t)(${k} + ${limit}LL) <= ${2 * limit}ULL`);
+        }
+        const test = guard.join(' && ');
+        const back = stepped.map(([x, k]) => `${x} = (double)${k};`).join(' ');
+        const limit = 9007199254740992 - total;
+        const fixed = (loop.bounded ?? []).map((b) => {
+            const x = coerce(this.expr(b), b.type, F64);
+            return `(${x}) >= -${limit}.0 && (${x}) <= ${limit}.0`;
+        });
+        this.line(indent + 1, `if (${[...entry, test, ...fixed].join(' && ')}) {`);
+        // The test as well as the body reads the shadows.
+        // Both before the test is written: it reads the locals the shadows hold.
+        this.shadows.push(names);
+        this.shadowWriters.push(new Set(stepped.map(([, k]) => k)));
+        this.line(indent + 2, `while (${coerce(this.expr(s.cond), s.cond.type, BOOL)}) {`);
+        if (!loop.bounded) this.line(indent + 3, `if (!(${test})) { ${back}${back ? ' ' : ''}goto es_slow${n}; }`);
+        this.stmts(s.body, indent + 3);
+        this.shadowWriters.pop();
+        this.shadows.pop();
+        this.line(indent + 2, '}');
+        if (back) this.line(indent + 2, back);
+        this.line(indent + 1, '} else {');
+        if (!loop.bounded) this.line(indent + 1, `es_slow${n}:`);
+        this.line(indent + 2, cond);
+        this.stmts(s.body, indent + 3);
+        this.line(indent + 2, '}');
+        this.line(indent + 1, '}');
+        this.line(indent, '}');
+    }
+
+    /** The shadow that holds a local's value outright in the fast copy being emitted, or null. */
+    private heldShadow(id: number): string | null {
+        for (let f = this.shadows.length - 1; f >= 0; f--) {
+            const k = this.shadows[f]!.get(id);
+            if (k && this.shadowWriters[f]?.has(k)) return k;
+        }
+        return null;
+    }
+
+    /** `x + c` for a shadowed x, or a whole-number constant, as an int64 expression; null otherwise. */
+    private shadowOf(e: Expr): string | null {
+        if (e.e === 'const' && typeof e.value === 'number' && Number.isInteger(e.value) && Math.abs(e.value) <= 2 ** 52
+            && !Object.is(e.value, -0)) {
+            return `${e.value}LL`;
+        }
+        for (let f = this.shadows.length - 1; f >= 0; f--) {
+            for (const [v, k] of this.shadows[f]!) {
+                const c = offsetOf(e, v);
+                if (c !== null) return c === 0 ? k : `(${k} + ${c}LL)`;
+            }
+        }
+        return null;
+    }
+
+    /** An element as its own C type: what a store of a NaN would make of an outside read. */
+    private rawRead(e: Expr & { e: 'index' }): string {
+        const src = this.arrayOf(e.arr);
+        const y = this.access(e.arr, e.index);
+        return y.mode === 'direct' ? `${src.name}[${y.at}]`
+            : y.mode === 'shadow' ? `es_rawk_${src.elem}(${src.name}, ${src.name}_len, ${y.at})`
+                : `es_raw_${src.elem}(${src.name}, ${src.name}_len, ${y.at})`;
+    }
+
+    /** How an access is indexed: proved inside by a counted loop, by a shadow, or tested as written. */
+    private access(arr: Place, index: Expr): { mode: 'direct' | 'shadow' | 'checked'; at: string } {
+        const direct = this.direct(arr, index);
+        if (direct) return { mode: 'direct', at: direct };
+        for (let f = this.shadows.length - 1; f >= 0; f--) {
+            for (const [v, k] of this.shadows[f]!) {
+                const c = offsetOf(index, v);
+                if (c !== null) return { mode: 'shadow', at: c === 0 ? k : `(${k} + ${c}LL)` };
+            }
+        }
+        return { mode: 'checked', at: coerce(this.expr(index), index.type, F64) };
+    }
+
+    /** The C index of an access a counted loop's entry test proved inside its array, or null. */
+    private direct(arr: Place, index: Expr): string | null {
+        if (arr.p !== 'local') return null;
+        for (let f = this.fast.length - 1; f >= 0; f--) {
+            const frame = this.fast[f]!;
+            if (!frame.arrays.has(arr.id)) continue;
+            const c = offsetOf(index, frame.v);
+            if (c === null) continue;
+            return c === 0 ? frame.k : c > 0 ? `(${frame.k} + ${c}u)` : `(${frame.k} - ${-c}u)`;
+        }
+        return null;
     }
 
     /** `{ .x = 1.0, .pos = { ... } }` — the fields in the shape's order, nested literals as braces. */
@@ -825,6 +1035,9 @@ class Emitter {
                 return this.read(e.place, e.type);
             case 'index': {
                 const a = this.arrayOf(e.arr);
+                const x = this.access(e.arr, e.index);
+                if (x.mode === 'direct') return `es_lx_${a.elem}(${a.name}, ${x.at})`;
+                if (x.mode === 'shadow') return `es_ldk_${a.elem}(${a.name}, ${a.name}_len, ${x.at})`;
                 return `es_ld_${a.elem}(${a.name}, ${a.name}_len, ${coerce(this.expr(e.index), e.index.type, F64)})`;
             }
             case 'len':
@@ -850,6 +1063,11 @@ class Emitter {
                     + `${coerce(this.expr(e.then), e.then.type, e.type)} : `
                     + `${coerce(this.expr(e.otherwise), e.otherwise.type, e.type)})`;
             case 'bin': {
+                // Two shadowed locals compared, each as its int64: the same
+                // numbers, so the same answer, without the doubles.
+                const sl = ['<', '<=', '>', '>=', '==', '!='].includes(e.op) ? this.shadowOf(e.l) : null;
+                const sr = sl ? this.shadowOf(e.r) : null;
+                if (sl && sr) return `(${sl} ${e.op} ${sr})`;
                 const l = coerce(this.expr(e.l), e.l.type, F64);
                 const r = coerce(this.expr(e.r), e.r.type, F64);
                 // `%` is a call because C's % is integer-only; JS's is fmod.
@@ -879,6 +1097,10 @@ class Emitter {
         switch (s.s) {
             case 'let': {
                 const l = this.local(s.id);
+                if (this.moved.has(l.id) && s.value.e === 'index') {
+                    this.line(indent, `${cName(l)} = ${this.rawRead(s.value)};`);
+                    break;
+                }
                 if (l.type.k === 'struct' && (s.value.e === 'object' || s.value.e === 'call')) {
                     // A new object lives in this function's own storage for it.
                     const store = `${cName(l)}_st`;
@@ -915,8 +1137,29 @@ class Emitter {
             case 'continue': this.line(indent, 'continue;'); break;
             case 'break': this.line(indent, 'break;'); break;
             case 'assign': {
+                const counted = s.target.p === 'local' ? this.fast.find((f) => f.v === (s.target as { id: number }).id) : undefined;
+                if (counted) {
+                    // The loop's step: the uint32_t index moves with the counter.
+                    this.line(indent, `${cName(this.local(counted.v))} = ${this.expr(s.value)};`);
+                    this.line(indent, `${counted.k}++;`);
+                    break;
+                }
+                if (s.target.p === 'local') {
+                    const id = s.target.id;
+                    const k = this.shadows.map((m) => m.get(id)).filter((x): x is string => x !== undefined).pop();
+                    const c = k ? stepOf(s, id) : null;
+                    if (k && c !== null) {
+                        if (this.heldShadow(id) !== k) this.line(indent, `${cName(this.local(id))} = ${this.expr(s.value)};`);
+                        this.line(indent, `${k} += ${c}LL;`);
+                        break;
+                    }
+                }
                 if (s.target.p === 'local') {
                     const l = this.local(s.target.id);
+                    if (this.moved.has(l.id) && s.value.e === 'index') {
+                        this.line(indent, `${cName(l)} = ${this.rawRead(s.value)};`);
+                        break;
+                    }
                     this.line(indent, `${cName(l)} = ${coerce(this.expr(s.value), s.value.type, l.type)};`);
                     break;
                 }
@@ -936,6 +1179,28 @@ class Emitter {
                 break;
             case 'store': {
                 const a = this.arrayOf(s.arr);
+                const x = this.access(s.arr, s.index);
+                const v = s.value;
+                // An element copied between arrays of one type goes over as it is
+                // stored: converting it to a double and back gives the same bits.
+                const movedFrom = v.e === 'read' && v.place.p === 'local' ? this.moved.get(v.place.id) : undefined;
+                if ((v.e === 'index' && this.arrayOf(v.arr).elem === a.elem) || movedFrom === a.elem) {
+                    {
+                        const raw = v.e === 'index' ? this.rawRead(v) : cName(this.local((v as { place: { id: number } }).place.id));
+                        this.line(indent, x.mode === 'direct' ? `${a.name}[${x.at}] = ${raw};`
+                            : x.mode === 'shadow' ? `es_wrawk_${a.elem}(${a.name}, ${a.name}_len, ${x.at}, ${raw});`
+                                : `es_wraw_${a.elem}(${a.name}, ${a.name}_len, ${x.at}, ${raw});`);
+                        break;
+                    }
+                }
+                if (x.mode === 'direct') {
+                    this.line(indent, `es_sx_${a.elem}(${a.name}, ${x.at}, ${coerce(this.expr(v), v.type, F64)});`);
+                    break;
+                }
+                if (x.mode === 'shadow') {
+                    this.line(indent, `es_stk_${a.elem}(${a.name}, ${a.name}_len, ${x.at}, ${coerce(this.expr(v), v.type, F64)});`);
+                    break;
+                }
                 this.line(indent, `es_st_${a.elem}(${a.name}, ${a.name}_len, `
                     + `${coerce(this.expr(s.index), s.index.type, F64)}, ${coerce(this.expr(s.value), s.value.type, F64)});`);
                 break;
@@ -957,9 +1222,7 @@ class Emitter {
                 this.rowLoop(s, indent);
                 break;
             case 'while':
-                this.line(indent, `while (${coerce(this.expr(s.cond), s.cond.type, BOOL)}) {`);
-                this.stmts(s.body, indent + 1);
-                this.line(indent, '}');
+                this.whileLoop(s, indent);
                 break;
         }
     }
@@ -1054,6 +1317,10 @@ class Emitter {
         const reads = new Set<number>();
         readsOf(f.body, reads);
         for (const p of f.params) if (!reads.has(p.id)) this.line(1, `(void)${cName(p)};`);
+        this.moved = movedLocals(f.body, (id) => {
+            const t = this.byId.get(id)?.type;
+            return t?.k === 'array' ? t.elem : null;
+        });
         this.declare(f.locals, reads, 1);
         for (const id of storedObjects(f.body)) {
             const l = this.local(id);
@@ -1122,6 +1389,11 @@ class Emitter {
      */
     private declare(locals: readonly Local[], reads: ReadonlySet<number> | null, indent: number): void {
         for (const l of locals) {
+            const moved = this.moved.get(l.id);
+            if (moved) {
+                this.line(indent, `${ARRAY_C[moved as ArrayElem]} ${cName(l)} = 0;`);
+                continue;
+            }
             this.line(indent, `${decl(cType(l.type), cName(l))} = ${zeroOf(l.type)};`);
             if (reads && !reads.has(l.id)) this.line(indent, `(void)${cName(l)};`);
         }

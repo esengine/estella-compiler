@@ -365,3 +365,42 @@ export function fillTwice(a: Float64Array, v: number): number {
     sum(a);
     return a.length;
 }
+
+/**
+ * Counted and stepped loops from any start: -0, a fraction, NaN, outside the
+ * array. Each start is clamped where JS itself would never end (a step that
+ * does not change a huge number), and -0 survives the clamp.
+ */
+export function walkers(a: Float64Array, start: number, stop: number): number {
+    let s = 0;
+    const from = Math.max(start, -20);
+    const end = Math.min(stop, 30);
+    for (let i = from; i < end; i++) s += a[i]! + a[i - 1]! * 0.5;
+    let j = start;
+    while (j < end + 3 && j > -5) {
+        s += a[j]!;
+        a[j + 1] = s;
+        j += 2;
+    }
+    let k = end;
+    while (k > start && k > -30) {
+        s -= a[k]! * 0.25;
+        k -= 1;
+    }
+    // A -0 that no step touched is still -0.
+    return s + (j === 0 ? 1 / j : j) - (k === 0 ? 1 / k : k);
+}
+
+/** Two locals closing on each other, held in by the test alone, carrying elements between them. */
+export function reverse(a: Int32Array, lo: number, hi: number): number {
+    let i = Math.max(lo, -20);
+    let j = Math.min(hi, 40);
+    while (i < j) {
+        const t = a[i]!;
+        a[i] = a[j]!;
+        a[j] = t;
+        i++;
+        j--;
+    }
+    return (i === 0 ? 1 / i : i) * 3 - j;
+}

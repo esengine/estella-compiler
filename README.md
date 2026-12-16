@@ -38,6 +38,23 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
 
 Not yet: strings, arrays of objects, closures, classes, allocation (`new`).
 
+Loops over typed arrays are made fast without changing a result (`src/loops.ts`):
+
+- a counted loop (`for (i = a; i < X; i++)`, `X` unchanged in it) tests once at
+  entry that every `arr[i + c]` is inside its array, and runs a copy whose
+  accesses skip their own test, indexed by a `uint32_t`;
+- a loop whose index locals move only by whole steps keeps each in an int64
+  shadow while it is a whole number within 2^53, testing an access with one
+  unsigned compare; a pass that could take a shadow out of that range goes on in
+  the loop as written, and a loop whose own test holds every such local in needs
+  no per-pass check at all;
+- a local that only carries an element between arrays of one type is held as
+  that element's C type.
+
+Each takes the loop as written whenever its entry test fails, so the answer is
+the same bit for bit; `module.test.ts` covers the edges (a -0 or fractional
+start, NaN bounds, reads outside the array).
+
 **The ECS dialect** (the package root) compiles `defineSystem` bodies against an
 engine's components, queries and resources, built on the same EIR, verifier,
 interpreter and C emitter.

@@ -199,6 +199,7 @@ describe('a module of plain functions, with no engine installed', () => {
             'nestedLoops', 'bits', 'shifts', 'hash', 'xorshift', 'popcount', 'narrow',
             'sum', 'scale', 'raise', 'bytes', 'narrowInts', 'tail', 'insertionSort',
             'length', 'add', 'advance', 'spawn', 'midpoint', 'orbit', 'forward', 'fill', 'fillTwice',
+            'walkers', 'reverse',
         ]);
         const why = lowered.diagnostics.map((d) => d.message);
         expect(why).toHaveLength(1);
@@ -304,8 +305,8 @@ describe('a module of plain functions, with no engine installed', () => {
                 expected.push(`${shown} = ${want}`);
             }
         });
-        const run = spawnSync(exe, [], { input: `${lines.join('\n')}\n`, encoding: 'utf8', maxBuffer: 1 << 24 });
-        expect(run.status).toBe(0);
+        const run = spawnSync(exe, [], { input: `${lines.join('\n')}\n`, encoding: 'utf8', maxBuffer: 1 << 24, timeout: 60_000 });
+        expect(run.status, run.error ? `the C did not finish: ${run.error.message}` : run.stderr).toBe(0);
         const got = run.stdout.trim().split(/\r?\n/);
         expect(got).toHaveLength(expected.length);
         const wrong = expected.filter((e, i) => !e.endsWith(` = ${got[i]}`)).map((e) => `${e}, C gave ${got[expected.indexOf(e)]}`);

@@ -94,19 +94,27 @@ int main(int argc, char **argv) {
 
             const sizes = FULL ? [bench.small, bench.full] : [bench.small];
             for (const [pass, [n, arg]] of sizes.entries()) {
-                const js = elems.map((e, i) => new CTOR[e]!(bench.module.ARRAYS[i]! < 0 ? n : bench.module.ARRAYS[i]!));
-                const fns = bench.module as unknown as Record<string, (...xs: FnArg[]) => number>;
-                fns.init!(...js);
-                const t0 = performance.now();
-                const want = fns.run!(...js, arg);
-                const jsSeconds = (performance.now() - t0) / 1000;
-                const out = spawnSync(exe, [String(n), String(arg)], { encoding: 'utf8' });
-                expect(out.status).toBe(0);
-                const [got, cSeconds] = out.stdout.trim().split(' ');
-                expect(got, `${bench.name}(${n}, ${arg})`).toBe(bits(want));
+                // The least of several runs on each side: a busy machine only ever adds time.
+                const runs = pass === 1 ? Number(process.env.ESTELLA_BENCH_RUNS ?? 5) : 1;
+                let want = 0;
+                let jsSeconds = Infinity;
+                let cSeconds = Infinity;
+                for (let r = 0; r < runs; r++) {
+                    const js = elems.map((e, i) => new CTOR[e]!(bench.module.ARRAYS[i]! < 0 ? n : bench.module.ARRAYS[i]!));
+                    const fns = bench.module as unknown as Record<string, (...xs: FnArg[]) => number>;
+                    fns.init!(...js);
+                    const t0 = performance.now();
+                    want = fns.run!(...js, arg);
+                    jsSeconds = Math.min(jsSeconds, (performance.now() - t0) / 1000);
+                    const out = spawnSync(exe, [String(n), String(arg)], { encoding: 'utf8' });
+                    expect(out.status).toBe(0);
+                    const [got, took] = out.stdout.trim().split(' ');
+                    expect(got, `${bench.name}(${n}, ${arg})`).toBe(bits(want));
+                    cSeconds = Math.min(cSeconds, Number(took));
+                }
                 if (FULL && pass === 1) {
-                    console.log(`BENCH ${bench.name.padEnd(9)} node ${jsSeconds.toFixed(3)}s  C ${Number(cSeconds).toFixed(3)}s  `
-                        + `= ${(jsSeconds / Number(cSeconds)).toFixed(2)}x  (${want})`);
+                    console.log(`BENCH ${bench.name.padEnd(9)} node ${jsSeconds.toFixed(3)}s  C ${cSeconds.toFixed(3)}s  `
+                        + `= ${(jsSeconds / cSeconds).toFixed(2)}x  (${want})`);
                 }
             }
         }, 600_000);
