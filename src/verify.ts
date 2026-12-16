@@ -106,6 +106,22 @@ class Verifier {
                 for (const a of e.args) this.exprType(a);
                 return e.type;
             }
+            case 'lop': {
+                const ts = e.args.map((a) => this.exprType(a));
+                // Each op: the array first (but for make), then numbers; and what it gives.
+                const SIG: Record<string, [number, number, string]> = {
+                    make: [0, Infinity, 'list'], get: [2, 2, 'f64'], length: [1, 1, 'f64'], set: [3, 3, 'void'],
+                    setLength: [2, 2, 'void'], push: [1, Infinity, 'f64'], pop: [1, 1, 'f64'], slice: [1, 3, 'list'],
+                    indexOf: [2, 3, 'f64'], includes: [2, 3, 'bool'], fill: [2, 4, 'list'], same: [2, 2, 'bool'],
+                };
+                const [lo, hi, gives] = SIG[e.op]!;
+                if (e.args.length < lo || e.args.length > hi) this.fail(`list.${e.op} with ${e.args.length} arguments`);
+                const from = e.op === 'make' ? 0 : 1;
+                if (from === 1 && ts[0] && ts[0].k !== 'list') this.fail(`list.${e.op} on a ${typeName(ts[0])}`);
+                ts.slice(from).forEach((t) => { if (t && t.k !== (e.op === 'same' ? 'list' : 'f64')) this.fail(`list.${e.op} given a ${typeName(t)}`); });
+                if (e.type.k !== gives) this.fail(`list.${e.op} declared ${typeName(e.type)}`);
+                return e.type;
+            }
             case 'object': {
                 for (const [, v] of e.fields) this.exprType(v);
                 if (e.type.k !== 'struct') this.fail(`an object literal typed ${typeName(e.type)}`);
@@ -256,7 +272,7 @@ class Verifier {
                 break;
             }
             case 'do': {
-                if (s.value.e !== 'call') this.fail('only a call is made for what it does');
+                if (s.value.e !== 'call' && s.value.e !== 'lop') this.fail('only a call or an array operation is made for what it does');
                 this.exprType(s.value);
                 break;
             }
@@ -422,7 +438,7 @@ export function verifyFn(
 ): VerifyError[] {
     const v = new Verifier({ name: fn.name, params: fn.params, locals: fn.locals, body: fn.body }, new Map(), fns, fn.ret, structs);
     for (const p of fn.params) {
-        if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct' && p.type.k !== 'string') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
+        if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct' && p.type.k !== 'string' && p.type.k !== 'list') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
     }
     for (const s of fn.body) v.stmt(s);
     return v.errors;

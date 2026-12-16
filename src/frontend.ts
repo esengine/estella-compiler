@@ -28,10 +28,10 @@ import { dirname, sep } from 'node:path';
 import ts from 'typescript';
 import { engine, withAnyEngine } from './engine';
 import { moduleStateOf, type ModuleState } from './moduleState';
-import { analyzeModule, undefinedComparison, undefinedText } from './ranges';
+import { analyzeModule, undefinedComparison, undefinedList, undefinedText } from './ranges';
 import { buildSsa, type SsaFn } from './ssa';
 import {
-    BOOL, ENTITY, F64, HOST_ENC, STR, STRING, VOID, type StrOp,
+    BOOL, ENTITY, F64, HOST_ENC, NUMBERS, STR, STRING, VOID, type ListOp, type StrOp,
     type CompShape, type EirModule, type EirSystem, type EirType,
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
@@ -261,6 +261,11 @@ function structOnly(t: EirType | null): EirType | null {
     return t && t.k === 'struct' ? t : null;
 }
 
+/** An object shape or an array of numbers: what a parameter's checker type may lower to beyond the annotations. */
+function structOrList(t: EirType | null): EirType | null {
+    return t && (t.k === 'struct' || t.k === 'list') ? t : null;
+}
+
 /**
  * Whether every path through `stmts` ends at a `return`. A loop whose test is
  * `true` and that nothing breaks out of ends only by returning, or never.
@@ -480,10 +485,10 @@ class SystemLowerer {
             }
             const t = annotatedType(p.type)
                 ?? (this.types && p.type.kind === ts.SyntaxKind.StringKeyword ? STRING : null)
-                ?? (this.types ? structOnly(this.types.of(this.types.checker.getTypeAtLocation(p))) : null);
+                ?? (this.types ? structOrList(this.types.of(this.types.checker.getTypeAtLocation(p))) : null);
             if (!t) {
                 throw new NotInSubset(p.type, `a parameter must be annotated number, boolean${this.types
-                    ? ', string, a typed array or an object of numbers and booleans' : ' or a typed array'}`);
+                    ? ', string, number[], a typed array or an object of numbers and booleans' : ' or a typed array'}`);
             }
             return this.define(p.name.text, t);
         });
@@ -781,7 +786,7 @@ class SystemLowerer {
             }
             // A string local holds an id, which nothing can drop while the
             // system runs; only storing it into a field is a copy.
-            if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str' && value.type.k !== 'string') {
+            if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str' && value.type.k !== 'string' && value.type.k !== 'list') {
                 // A component or query is a reference, and the contract has no
                 // reference values — only memory it was handed, and numbers.
                 throw new NotInSubset(d, `a local cannot hold a ${value.type.k}`, 'permanent');
@@ -914,6 +919,9 @@ class SystemLowerer {
             if (value.type.k === 'struct') return [{ s: 'let', id: this.define(`%dropped${this.locals.length}`, value.type).id, value }];
             return [{ s: 'do', value }];
         }
+        // `xs.push(v)`, `xs.fill(0)`: an array changed, its answer dropped.
+        const list = this.types ? this.listCall(node) : null;
+        if (list) return [{ s: 'do', value: list }];
         if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
             && callee.name.text === 'modify') {
             const target = this.tryLookup(callee.expression.text);
@@ -1138,7 +1146,7 @@ class SystemLowerer {
 
     private assignment(node: ts.Expression): Stmt[] {
         const store = this.elementWrite(node);
-        if (store) return [store];
+        if (store) return store;
         // `x++` as a statement: its value is unused, so prefix and postfix are
         // the same write, `x = x + 1`.
         if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
@@ -1232,6 +1240,55 @@ class SystemLowerer {
         return e.type.k === 'string' ? e : null;
     }
 
+    /** `node` lowered when it is an array of numbers in a module function, else null; nothing is lowered twice. */
+    private listOf(node: ts.Expression): Expr | null {
+        if (!this.types) return null;
+        if (!this.types.checker.isArrayType(this.types.checker.getTypeAtLocation(node))) return null;
+        const e = this.expr(node);
+        return e.type.k === 'list' ? e : null;
+    }
+
+    /** A number for an array: its key, a value stored, an argument. */
+    private listNumber(node: ts.Expression, what: string): Expr {
+        const e = this.expr(node);
+        if (e.type.k !== 'f64') throw new NotInSubset(node, `${what} is a number`);
+        return e;
+    }
+
+    /** `xs.push(1)`, `xs.slice(2)` …: an array call, or null when the receiver is no array of numbers. */
+    private listCall(node: ts.CallExpression): Expr | null {
+        const callee = node.expression;
+        if (!ts.isPropertyAccessExpression(callee)) return null;
+        const receiver = this.listOf(callee.expression);
+        if (!receiver) return null;
+        const name = callee.name.text;
+        const nums = node.arguments.map((a) => this.listNumber(a, `${name}'s argument`));
+        const arity = (lo: number, hi: number): void => {
+            if (nums.length < lo || nums.length > hi) throw new NotInSubset(node, `${name} takes ${lo} to ${hi} arguments`);
+        };
+        const op = (o: ListOp, type: EirType): Expr => ({ e: 'lop', op: o, args: [receiver, ...nums], type });
+        switch (name) {
+            case 'push': return op('push', F64);
+            case 'pop': arity(0, 0); return op('pop', F64);
+            case 'slice': arity(0, 2); return op('slice', NUMBERS);
+            case 'indexOf': arity(1, 2); return op('indexOf', F64);
+            case 'includes': arity(1, 2); return op('includes', BOOL);
+            case 'fill': arity(1, 3); return op('fill', NUMBERS);
+            default: throw new NotInSubset(node, `array method '${name}' is not in this layer`);
+        }
+    }
+
+    /** `e` if nothing it reads can change by the time it is read again, else a local holding it, set by `pre`. */
+    private once(e: Expr, pre: Stmt[]): Expr {
+        const plain = (x: Expr): boolean => x.e === 'const' || (x.e === 'read' && x.place.p === 'local')
+            || ((x.e === 'bin') && plain(x.l) && plain(x.r)) || (x.e === 'neg' && plain(x.v));
+        if (plain(e)) return e;
+        const local: Local = { id: this.next++, name: `%once${this.next}`, type: e.type };
+        this.locals.push(local);
+        pre.push({ s: 'let', id: local.id, value: e });
+        return { e: 'read', place: { p: 'local', id: local.id }, type: e.type };
+    }
+
     /** A value as JS's `+` and `${}` make it a string: ToString of a number or a boolean. */
     private toText(node: ts.Node, e: Expr): Expr {
         if (e.type.k === 'string') return e;
@@ -1317,34 +1374,63 @@ class SystemLowerer {
     }
 
     /** `a[i] = v`, `a[i] += v`, `a[i]++` — a store, or null when the target is no array element. */
-    private elementWrite(node: ts.Expression): Stmt | null {
+    private elementWrite(node: ts.Expression): Stmt[] | null {
         const unary = (ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
             && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken);
         let target: ts.Expression | null = unary ? (node as ts.PrefixUnaryExpression).operand
             : ts.isBinaryExpression(node) ? node.left : null;
         // `a[i]! += v`: under noUncheckedIndexedAccess the target is written with a `!`.
         while (target && (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))) target = target.expression;
+        if (target && ts.isPropertyAccessExpression(target) && target.name.text === 'length') return this.lengthWrite(node, target, unary);
         if (!target || !ts.isElementAccessExpression(target)) return null;
+        const pre: Stmt[] = [];
+        const reads = unary || (ts.isBinaryExpression(node) && node.operatorToken.kind !== ts.SyntaxKind.EqualsToken);
         const arr = this.arrayLocal(target.expression);
-        if (!arr) return null;
-        const index = this.arrayIndex(target);
+        if (!arr) {
+            const list = this.listOf(target.expression);
+            if (!list) return null;
+            // The array and the key, each taken once, as JS takes them, though read and written.
+            const xs = reads ? this.once(list, pre) : list;
+            const key = this.listNumber(target.argumentExpression, 'an array key');
+            const k = reads ? this.once(key, pre) : key;
+            const current: Expr = { e: 'lop', op: 'get', args: [xs, k], type: F64 };
+            const value = this.writtenValue(node, unary, current, 'an array element');
+            return [...pre, { s: 'do', value: { e: 'lop', op: 'set', args: [xs, k, value], type: VOID } }];
+        }
+        const index = reads ? this.once(this.arrayIndex(target), pre) : this.arrayIndex(target);
         // Read back from the array, not from the value written: a store converts,
         // so `a[i] += 1` on a Uint8Array at 255 reads 255 and stores 0.
         const current: Expr = { e: 'index', arr, index, type: F64 };
-        let value: Expr;
+        return [...pre, { s: 'store', arr, index, value: this.writtenValue(node, unary, current, 'an array element') }];
+    }
+
+    /** What `x = v`, `x += v` or `x++` writes, given what `x` reads now. */
+    private writtenValue(node: ts.Expression, unary: boolean, current: Expr, what: string): Expr {
         if (unary) {
             const op = (node as ts.PrefixUnaryExpression).operator === ts.SyntaxKind.PlusPlusToken ? '+' : '-';
-            value = { e: 'bin', op, l: current, r: { e: 'const', value: 1, type: F64 }, type: F64 };
-        } else {
-            const bin = node as ts.BinaryExpression;
-            const compound = COMPOUND.get(bin.operatorToken.kind);
-            const right = this.expr(bin.right);
-            if (right.type.k !== 'f64') throw new NotInSubset(bin.right, 'an array element is assigned a number');
-            if (compound) value = { e: 'bin', op: compound, l: current, r: right, type: F64 };
-            else if (bin.operatorToken.kind === ts.SyntaxKind.EqualsToken) value = right;
-            else throw new NotInSubset(node, `'${tokenText(bin.operatorToken.kind)}' is not an assignment this subset lowers`);
+            return { e: 'bin', op, l: current, r: { e: 'const', value: 1, type: F64 }, type: F64 };
         }
-        return { s: 'store', arr, index, value };
+        const bin = node as ts.BinaryExpression;
+        const compound = COMPOUND.get(bin.operatorToken.kind);
+        const right = this.expr(bin.right);
+        if (right.type.k !== 'f64') throw new NotInSubset(bin.right, `${what} is assigned a number`);
+        if (compound) return { e: 'bin', op: compound, l: current, r: right, type: F64 };
+        if (bin.operatorToken.kind === ts.SyntaxKind.EqualsToken) return right;
+        throw new NotInSubset(node, `'${tokenText(bin.operatorToken.kind)}' is not an assignment this subset lowers`);
+    }
+
+    /** `xs.length = n`, `xs.length -= 1`: an array's length set, or null when it is no array of numbers. */
+    private lengthWrite(node: ts.Expression, target: ts.PropertyAccessExpression, unary: boolean): Stmt[] | null {
+        const list = this.listOf(target.expression);
+        if (!list) {
+            if (this.arrayLocal(target.expression)) throw new NotInSubset(node, 'a typed array\'s length is fixed');
+            return null;
+        }
+        const pre: Stmt[] = [];
+        const reads = unary || (ts.isBinaryExpression(node) && node.operatorToken.kind !== ts.SyntaxKind.EqualsToken);
+        const xs = reads ? this.once(list, pre) : list;
+        const value = this.writtenValue(node, unary, { e: 'lop', op: 'length', args: [xs], type: F64 }, 'a length');
+        return [...pre, { s: 'do', value: { e: 'lop', op: 'setLength', args: [xs, value], type: VOID } }];
     }
 
     private plainAssignment(node: ts.BinaryExpression): Stmt {
@@ -1557,6 +1643,8 @@ class SystemLowerer {
         const callee = node.expression;
         const text = this.types ? this.textCall(node) : null;
         if (text) return text;
+        const list = this.types ? this.listCall(node) : null;
+        if (list) return list;
         // A module-level pure function, called by name.
         if (ts.isIdentifier(callee)) {
             const target = this.fns.get(callee.text);
@@ -1730,6 +1818,14 @@ class SystemLowerer {
             const l = this.expr(node.left);
             const r = this.expr(node.right);
             if (l.type.k === 'string' || r.type.k === 'string') return this.textBinary(node, op, l, r);
+            if (l.type.k === 'list' || r.type.k === 'list') {
+                // One array is one object here as in JS: === asks whether two names hold the same one.
+                if ((op === '==' || op === '!=') && l.type.k === 'list' && r.type.k === 'list') {
+                    const same: Expr = { e: 'lop', op: 'same', args: [l, r], type: BOOL };
+                    return op === '==' ? same : { e: 'not', v: same, type: BOOL };
+                }
+                throw new NotInSubset(node, `operator '${tokenText(node.operatorToken.kind)}' on an array (JS would make it a string or a number first)`);
+            }
             if (l.type.k === 'str' || r.type.k === 'str') stringComparison(node, op, l, r);
             for (const x of [l, r]) {
                 if (x.type.k === 'struct' || x.type.k === 'array') {
@@ -1760,15 +1856,32 @@ class SystemLowerer {
         if (ts.isElementAccessExpression(node)) {
             const arr = this.arrayLocal(node.expression);
             if (arr) return { e: 'index', arr, index: this.arrayIndex(node), type: F64 };
+            const list = this.listOf(node.expression);
+            if (list) return { e: 'lop', op: 'get', args: [list, this.listNumber(node.argumentExpression, 'an array key')], type: F64 };
+        }
+        if (this.types && ts.isArrayLiteralExpression(node)) {
+            const elems = node.elements.map((x) => {
+                if (ts.isOmittedExpression(x)) throw new NotInSubset(x, 'a hole written in an array literal');
+                if (ts.isSpreadElement(x)) throw new NotInSubset(x, 'a spread in an array literal');
+                return this.listNumber(x, 'an array element');
+            });
+            return { e: 'lop', op: 'make', args: elems, type: NUMBERS };
         }
         if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') {
             const arr = this.arrayLocal(node.expression);
             if (arr) return { e: 'len', arr, type: F64 };
+            const list = this.listOf(node.expression);
+            if (list) return { e: 'lop', op: 'length', args: [list], type: F64 };
             const text = this.textOf(node.expression);
             if (text) return { e: 'strop', op: 'length', args: [text], type: F64 };
         }
         if (ts.isElementAccessExpression(node) && this.textOf(node.expression)) {
             throw new NotInSubset(node, 's[i] is undefined past the end, which no string is: use s.charAt(i)');
+        }
+        // The global NaN and Infinity, unless a name of the program's own hides them.
+        if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && !this.tryLookup(node.text)
+            && !this.consts.has(node.text) && !this.moduleField(node.text)) {
+            return { e: 'const', value: node.text === 'NaN' ? NaN : Infinity, type: F64 };
         }
         if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
             const folded = this.foldConst(node);
@@ -2303,7 +2416,8 @@ function refuseUndefinedComparisons(fns: Map<string, EirFn>, failures: Map<strin
                 return 'gives a string operation a value that may be a read from outside an array: '
                     + 'JS writes undefined as "undefined" and takes it as no end, where the compiled NaN is "NaN" and 0';
             }
-            return null;
+            const list = undefinedList(f, ranges.get(n)!);
+            return list ? `${list}: undefined and NaN are one value here` : null;
         };
         const refused = [...ssa].flatMap(([n, f]) => { const w = why(n, f); return w ? [[n, w] as const] : []; });
         if (refused.length === 0) return;
@@ -2344,6 +2458,11 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         if (t.flags & ts.TypeFlags.NumberLike) return F64;
         if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
         if (stringLike(t)) return depth === 0 ? STRING : null;
+        if (checker.isArrayType(t)) {
+            // number[] (or readonly number[]): an array this layer holds, never inside an object yet.
+            const elem = checker.getTypeArguments(t as ts.TypeReference)[0];
+            return depth === 0 && elem && (elem.flags & ts.TypeFlags.NumberLike) !== 0 ? NUMBERS : null;
+        }
         if (!(t.flags & ts.TypeFlags.Object) || depth > 8) return null;
         if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return null;
         const props = checker.getPropertiesOfType(t);

@@ -90,6 +90,30 @@ describe('build', () => {
             ['fromCodes', [0xd83d, 0xde00, 70000]], ['show', [1e21]], ['nested', ['ab', 4]]] as const) {
             expect(text[name]!(...(args as unknown as FnArg[])), name).toBe(textNative[name]!(...(args as unknown as FnArg[])));
         }
+        // Arrays cross with their holes and keys, back into the caller's own array; the same one handed back is that array.
+        const listFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/lists.ts');
+        const listOut = mkdtempSync(join(tmpdir(), 'estella-build-lists-'));
+        const listReport = build({ files: [listFile], out: listOut, target: 'wasm' });
+        expect(listReport.compiled).toEqual(expect.arrayContaining(['holes', 'keys', 'shared', 'squares']));
+        const lists = (await import(pathToFileURL(join(listOut, 'lists.js')).href)) as Record<string, (...a: unknown[]) => unknown>;
+        const listNative = (await import(pathToFileURL(listFile).href)) as Record<string, (...a: unknown[]) => unknown>;
+        const view = (v: unknown): string => (Array.isArray(v)
+            ? JSON.stringify([Array.from({ length: v.length }, (_, i) => (i in v ? v[i] : 'hole')), Object.keys(v).filter((k) => !/^\d+$/.test(k)).map((k) => [k, (v as unknown as Record<string, number>)[k]])])
+            : JSON.stringify(v));
+        const holey = (): number[] => { const a = [1, 2, 3, 4]; delete a[1]; return a; };
+        for (const [name, make] of [['holes', () => [holey(), 13]], ['keys', () => [holey(), -3]], ['shared', () => [[5, 6]]],
+            ['squares', () => [6]], ['bump', () => [[1, 2, 3, 4], 7]], ['search', () => [[1, NaN, 2], NaN, 1]], ['filled', () => [9, 2, 1, -2]]] as const) {
+            const a = make() as unknown[], b = make() as unknown[];
+            const got = lists[name]!(...a), want = listNative[name]!(...b);
+            expect(view(got), name).toBe(view(want));
+            expect(a.map(view).join(' '), `${name}: its arguments after`).toBe(b.map(view).join(' '));
+            // An array handed back is the caller's array, not a copy of it.
+            if (Array.isArray(want) && want === b[0]) expect(got, name).toBe(a[0]);
+        }
+        // An array with a key that is no index, or an element that is no number, runs as JS.
+        const odd = Object.assign([1, 2], { tag: 3 });
+        expect(lists.sum!(odd)).toBe(3);
+        expect(lists.sum!([1, 'x' as unknown as number])).toBe(listNative.sum!([1, 'x' as unknown as number]));
         expect(readFileSync(join(out, 'js', 'functions.d.ts'), 'utf8')).toMatch(/export declare function lerp\(a: number, b: number, t: number\): number;/);
     }, 300_000);
 });

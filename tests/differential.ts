@@ -15,7 +15,7 @@ import {
     type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
 } from '../src/index';
 
-export type Native = Record<string, (...xs: FnArg[]) => number | boolean | string | FnObject | undefined>;
+export type Native = Record<string, (...xs: FnArg[]) => number | boolean | string | number[] | FnObject | undefined>;
 
 export const isArray = (a: FnArg): a is Exclude<FnArg, number | boolean | FnObject> => ArrayBuffer.isView(a);
 
@@ -34,14 +34,14 @@ export interface DifferentialResult {
 /** How a module's calls are drawn and shown: inputs from a seed, answers as text. */
 export interface Codec {
     tuples(types: readonly EirType[]): Generator<FnArg[]>;
-    decode(result: number | boolean | string | FnObject | undefined, args: readonly FnArg[]): string;
+    decode(result: number | boolean | string | number[] | FnObject | undefined, args: readonly FnArg[]): string;
     encode(args: readonly FnArg[]): string;
 }
 
 export function codec(
     lowered: ModuleLowering,
     { calls = 400, seed = 0x2545f491 }: { calls?: number; seed?: number } = {},
-): Codec & { harness(fns: readonly EirFn[], strings: boolean): string } {
+): Codec & { harness(fns: readonly EirFn[], refs: { strings: boolean; lists: boolean }): string } {
     type TypedArray = Exclude<FnArg, number | boolean | FnObject>;
 
     /** Each number or boolean an object holds, by path, in its shape's order. */
@@ -92,6 +92,12 @@ export function codec(
             yield types.map((t): FnArg => {
                 if (t.k === 'bool') return next() < 0.5;
                 if (t.k === 'string') return text();
+                if (t.k === 'list') {
+                    // Up to 8 numbers, now and then a hole among them.
+                    const xs = Array.from({ length: Math.floor(next() * 9) }, number);
+                    for (let i = 0; i < xs.length; i++) if (next() < 0.12) delete xs[i];
+                    return xs;
+                }
                 if (t.k === 'struct') return object(t);
                 if (t.k === 'array') return new CTORS[t.elem]!(Array.from({ length: Math.floor(next() * 9) }, number));
                 return number();
@@ -114,6 +120,7 @@ export function codec(
     function encode(args: readonly FnArg[]): string {
         return args.map((a) => (typeof a === 'boolean' ? (a ? '1' : '0')
             : typeof a === 'string' ? ['t', a.length, ...Array.from({ length: a.length }, (_, i) => a.charCodeAt(i).toString(16))].join(',')
+            : Array.isArray(a) ? ['l', a.length, ...Array.from({ length: a.length }, (_, i) => (i in a ? hexOf(a[i]!) : 'h'))].join(',')
             : typeof a === 'number' ? hexOf(a)
                 : isArray(a) ? [a.length, ...Array.from(a as ArrayLike<number>, hexOf)].join(',')
                     : ['o', ...flat(a).map((v) => hexOf(Number(v)))].join(','))).join(' ');
@@ -126,24 +133,32 @@ export function codec(
         return leaves({ k: 'struct', name: t.name }).map((l) => leafOf(o, l.path));
     }
 
-    function shown(v: number | boolean | string | FnObject | undefined): string {
+    function shown(v: number | boolean | string | number[] | FnObject | undefined): string {
         if (v === undefined) return 'void';
+        // An array: its elements (h for a hole), then its keys that are not indices, first written first.
+        if (Array.isArray(v)) {
+            const elems = Array.from({ length: v.length }, (_, i) => (i in v ? bits(v[i]!) : 'h'));
+            const props = Object.keys(v).filter((k) => !(String(Number(k) >>> 0) === k && Number(k) < 4294967295))
+                .map((k) => `${bits(Number(k))}:${bits((v as unknown as Record<string, number>)[k]!)}`);
+            return `[${elems.join(',')}${props.length > 0 ? `|${props.join(',')}` : ''}]`;
+        }
         // A string by its code units: a lone surrogate is one, as it is in JS.
         if (typeof v === 'string') return `s:${Array.from({ length: v.length }, (_, i) => v.charCodeAt(i).toString(16).padStart(4, '0')).join('')}`;
         return typeof v === 'object' ? `{${flat(v).map((x) => bits(Number(x))).join(',')}}` : bits(v);
     }
 
     /** What a call answered, and every array and object it was given, after it. */
-    function decode(result: number | boolean | string | FnObject | undefined, args: readonly FnArg[]): string {
+    function decode(result: number | boolean | string | number[] | FnObject | undefined, args: readonly FnArg[]): string {
         return [shown(result), ...args.filter((a) => typeof a === 'object')
-            .map((a) => (isArray(a) ? `[${Array.from(a as ArrayLike<number>, bits).join(',')}]` : shown(a as FnObject)))].join(' ');
+            .map((a) => (isArray(a) ? `[${Array.from(a as ArrayLike<number>, bits).join(',')}]` : shown(a as FnObject | number[])))].join(' ');
     }
 
     function hexOf(v: number): string {
         return Number.isNaN(v) ? '7ff8000000000000' : bits(v);
     }
 
-    function harness(fns: readonly EirFn[], strings: boolean): string {
+    function harness(fns: readonly EirFn[], refs: { strings: boolean; lists: boolean }): string {
+        const strings = refs.strings;
         const cases = fns.map((f, k) => {
             const setup: string[] = [];
             const after: string[] = [];
@@ -154,6 +169,11 @@ export function codec(
                     setup.push(`es_str *t${i} = mkstr(${tok});`);
                     after.push(`es_str_drop(t${i});`);
                     return `t${i}`;
+                }
+                if (p.type.k === 'list') {
+                    setup.push(`es_list *l${i} = mklist(${tok});`);
+                    after.push(`printf(" "); showlist(l${i}); es_list_drop(l${i});`);
+                    return `l${i}`;
                 }
                 if (p.type.k === 'struct') {
                     const T = `es_s_${p.type.name}`;
@@ -172,6 +192,7 @@ export function codec(
             });
             const call = `${f.name}(${args.join(', ')})`;
             let print = f.ret.k === 'bool' ? `printf("%d", ${call} ? 1 : 0);` : f.ret.k === 'void' ? `${call}; printf("void");` : `hex(${call});`;
+            if (f.ret.k === 'list') print = `{ es_list *r = ${call}; showlist(r); es_list_drop(r); }`;
             if (f.ret.k === 'string') {
                 print = `{ es_str *r = ${call}; uint32_t j; printf("s:"); for (j = 0; j < es_str_length(r); j++) printf("%04x", (unsigned)es_str_data(r)[j]); es_str_drop(r); }`;
             }
@@ -203,7 +224,23 @@ export function codec(
         while (p && k < n) { es_str_data(r)[k++] = (uint16_t)strtoul(p + 1, NULL, 16); p = strchr(p + 1, ','); }
         return r;
     }
-    extern long es_str_live;` : ''}
+` : ''}
+    ${refs.lists ? `/* "l,n,e0,h,..." as an array the call borrows: h a hole. */
+    static inline es_list *mklist(char *s) {
+        uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
+        es_list *r = es_list_alloc(n);
+        char *p = strchr(s + 2, ',');
+        while (p && k < n) { es_list_data(r)[k++] = p[1] == 'h' ? es_hole() : d(p + 1); p = strchr(p + 1, ','); }
+        return r;
+    }
+    static inline void showlist(es_list *l) {
+        uint32_t j;
+        printf("[");
+        for (j = 0; j < es_list_size(l); j++) { if (j) printf(","); if (es_is_hole(es_list_data(l)[j])) printf("h"); else hex(es_list_data(l)[j]); }
+        for (j = 0; j < es_list_props(l); j++) { printf(j ? "," : "|"); hex(es_list_prop_key(l, j)); printf(":"); hex(es_list_prop_value(l, j)); }
+        printf("]");
+    }` : ''}
+    ${strings || refs.lists ? 'extern long es_ref_live;' : ''}
     /* "n,e0,e1,..." into vals, and a buffer for n elements of the given size. */
     static inline void *vec(char *s, size_t size, uint32_t *n) {
         uint32_t k = 0;
@@ -226,7 +263,7 @@ export function codec(
             default: return 7;
             }
         }
-        ${strings ? 'printf("live %ld\\n", es_str_live);' : ''}
+        ${strings || refs.lists ? 'printf("live %ld\\n", es_ref_live);' : ''}
         return 0;
     }
     `;
@@ -255,13 +292,14 @@ export function differential(
     writeFileSync(join(dir, 'estella_lang.h'), c.header);
     writeFileSync(join(dir, 'module.h'), c.decls);
     writeFileSync(join(dir, 'module.c'), c.source);
-    const strings = c.decls.includes('es_str_make');
-    writeFileSync(join(dir, 'main.c'), harness(fns, strings));
+    const refs = { strings: c.decls.includes('es_str_make'), lists: c.decls.includes('es_list_alloc') };
+    const counted = refs.strings || refs.lists;
+    writeFileSync(join(dir, 'main.c'), harness(fns, refs));
     const exe = join(dir, `module${process.platform === 'win32' ? '.exe' : ''}`);
     // Parallel loops on, from their first pass: the differential sees them run on threads.
     const parallel = openmpFlags(findHostCC()!).length > 0
         ? [...openmpFlags(findHostCC()!), '-DES_PARALLEL_MIN=0', '-DES_PARALLEL_MIN_NESTED=0'] : [];
-    const built = spawnSync(findHostCC()!, [...CFLAGS, ...compilerFlags(findHostCC()!), ...parallel, ...(strings ? ['-DES_STR_COUNT'] : []), '-Wall', '-Wextra', '-o', exe,
+    const built = spawnSync(findHostCC()!, [...CFLAGS, ...compilerFlags(findHostCC()!), ...parallel, ...(counted ? ['-DES_REF_COUNT'] : []), '-Wall', '-Wextra', '-o', exe,
         join(dir, 'main.c'), join(dir, 'module.c'), '-lm'], { encoding: 'utf8' });
     // A warning in generated code is one nobody will read: the bar is none.
     const build = built.status !== 0 || built.stderr.trim() !== '' ? `${built.stderr}`.trim() || 'failed' : null;
@@ -269,7 +307,8 @@ export function differential(
     const lines: string[] = [];
     const expected: string[] = [];
     const interpreted: string[] = [];
-    const copy = (args: readonly FnArg[]): FnArg[] => args.map((a) => (isArray(a) ? a.slice()
+    // A JS array copied as it is, holes kept (structuredClone keeps them; slice does too).
+    const copy = (args: readonly FnArg[]): FnArg[] => args.map((a) => (isArray(a) || Array.isArray(a) ? a.slice()
         : typeof a === 'object' ? structuredClone(a) : a));
     fns.forEach((f, k) => {
         for (const args of tuples(f.params.map((p) => p.type))) {
@@ -292,10 +331,10 @@ export function differential(
         return { build, interpreted, compiled: [], run: run.error ? `the C did not finish: ${run.error.message}` : `status ${run.status}: ${run.stderr}`, calls: expected.length };
     }
     const got = run.stdout.trim().split(/\r?\n/);
-    // Every string the calls made, and every one they were handed, let go by the end.
-    if (strings) {
+    // Every string and array the calls made, and every one they were handed, let go by the end.
+    if (counted) {
         const live = got.pop();
-        if (live !== 'live 0') return { build, interpreted, compiled: [`strings still alive after every call: ${live}`], run: null, calls: expected.length };
+        if (live !== 'live 0') return { build, interpreted, compiled: [`strings or arrays still alive after every call: ${live}`], run: null, calls: expected.length };
     }
     const compiled = expected.flatMap((e, i) => (e.endsWith(` = ${got[i]}`) ? [] : [`${e}, C gave ${got[i]}`]));
     return { build, interpreted, compiled, run: null, calls: expected.length };

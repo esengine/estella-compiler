@@ -62,7 +62,15 @@ export type EirType =
      * by reference in C. Not `str`, which is an engine's id for a string a
      * system stores in a component.
      */
-    | { readonly k: 'string' };
+    | { readonly k: 'string' }
+    /**
+     * A JS array (`number[]`) in a module function: grows and shrinks, held by
+     * reference as JS holds it (two names for one array see each other's
+     * writes), counted by reference in C. Holes and keys that are not indices
+     * (`a[-1]`, `a[1.5]`) are kept as JS keeps them. Not `array`, a typed
+     * array of fixed length.
+     */
+    | { readonly k: 'list'; readonly elem: EirType };
 
 /** A fixed object shape: its fields, each a number, a boolean or another shape. */
 export interface StructDef {
@@ -85,6 +93,40 @@ export const STR: EirType = { k: 'str' };
 export const ENTITY: EirType = { k: 'entity' };
 export const VOID: EirType = { k: 'void' };
 export const STRING: EirType = { k: 'string' };
+export const NUMBERS: EirType = { k: 'list', elem: { k: 'f64' } };
+
+/**
+ * What a module function does with arrays, each as ECMAScript says. A read of
+ * a hole or of a key the array lacks is undefined, which this layer reads as
+ * NaN (as it reads a typed array outside its length); the range analysis
+ * refuses the uses where the two part ways. An optional argument is present
+ * or not by the count of `args`.
+ */
+export type ListOp =
+    /** (...numbers) -> list: `[a, b, c]` */
+    | 'make'
+    /** (list, number) -> number: `a[k]`, undefined (NaN) for a hole or a key it lacks */
+    | 'get'
+    /** (list) -> number */
+    | 'length'
+    /** (list, number, number) -> void: `a[k] = v`, past the end leaving holes, a key not an index kept beside */
+    | 'set'
+    /** (list, number) -> void: `a.length = n`, holes when it grows */
+    | 'setLength'
+    /** (list, ...numbers) -> number: the new length */
+    | 'push'
+    /** (list) -> number: undefined (NaN) when empty */
+    | 'pop'
+    /** (list[, number[, number]]) -> list, holes kept */
+    | 'slice'
+    /** (list, number[, number]) -> number: strict equality, holes skipped */
+    | 'indexOf'
+    /** (list, number[, number]) -> boolean: SameValueZero, a hole as undefined */
+    | 'includes'
+    /** (list, number[, number[, number]]) -> list: the same array */
+    | 'fill'
+    /** (list, list) -> boolean: `a === b`, the same array */
+    | 'same';
 
 /**
  * What a module function does with strings, each as ECMAScript says, and each
@@ -189,7 +231,8 @@ export type Expr =
     | { readonly e: 'object'; readonly fields: readonly (readonly [string, Expr])[]; readonly type: EirType }
     /** A string literal in a module function. */
     | { readonly e: 'text'; readonly value: string; readonly type: EirType }
-    | { readonly e: 'strop'; readonly op: StrOp; readonly args: readonly Expr[]; readonly type: EirType };
+    | { readonly e: 'strop'; readonly op: StrOp; readonly args: readonly Expr[]; readonly type: EirType }
+    | { readonly e: 'lop'; readonly op: ListOp; readonly args: readonly Expr[]; readonly type: EirType };
 
 export type CallTarget =
     /** Only the Math operations ECMAScript specifies exactly. */
@@ -401,6 +444,7 @@ export function typeName(t: EirType): string {
         case 'array': return `array<${t.elem}>`;
         case 'struct': return `struct<${t.name}>`;
         case 'string': return 'string';
+        case 'list': return `${typeName(t.elem)}[]`;
         case 'query': return `query<${t.args.map((a) => (a.mut ? `mut ${a.comp}` : a.comp)).join(', ')}>`;
         default: return t.k;
     }
@@ -421,6 +465,7 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'object': return `{ ${e.fields.map(([k, v]) => `${k}: ${exprText(v, locals)}`).join(', ')} }`;
         case 'text': return JSON.stringify(e.value);
         case 'strop': return `${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
+        case 'lop': return `list.${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
         case 'bin':
         case 'logic': return `(${exprText(e.l, locals)} ${e.op} ${exprText(e.r, locals)})`;
         case 'neg': return `-${exprText(e.v, locals)}`;

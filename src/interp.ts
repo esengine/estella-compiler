@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -134,6 +134,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         case 'len': return (readPlace(e.arr, frame, host, owners) as ArrayLike<number>).length;
         case 'text': return e.value as unknown as number;
         case 'strop': return textOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as number;
+        case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as number;
         // A new object; a function returning one returns it, which a caller
         // given a copy cannot tell apart, as nothing else holds it.
         case 'object':
@@ -420,7 +421,7 @@ const NO_WORLD: EirHost = {
  * Call one of a module's functions by name: the reference answer every backend
  * is compared against, as `runSystem` is for a system.
  */
-export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number | boolean | string | FnObject | undefined {
+export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number | boolean | string | number[] | FnObject | undefined {
     const def = fns.get(name);
     if (!def) throw new Error(`EIR: no function '${name}'`);
     return withAnyEngine(() => {
@@ -431,7 +432,7 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
         if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {
             throw new Error(`EIR: '${name}' returned nothing`);
         }
-        return out as number | boolean | string | FnObject;
+        return out as number | boolean | string | number[] | FnObject;
     });
 }
 
@@ -439,8 +440,40 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
 export interface FnObject { [field: string]: number | boolean | FnObject }
 
 /** What a module function takes: a number, a boolean, an object or a typed array it may write. */
-export type FnArg = number | boolean | string | FnObject | Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array
+export type FnArg = number | boolean | string | number[] | FnObject | Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array
     | Uint16Array | Int8Array | Uint8Array | Uint8ClampedArray;
+
+/**
+ * An array operation as JS does it, on a JS array: JS's own `a[k]`, `push`,
+ * `slice` and the rest are the reference, holes and keys that are not indices
+ * included. What JS answers undefined (a hole, a missing key, `pop` of an
+ * empty array) this layer answers NaN.
+ */
+export function listOp(op: ListOp, a: readonly unknown[]): unknown {
+    const v = listOpRaw(op, a);
+    return v === undefined && (op === 'get' || op === 'pop') ? NaN : v;
+}
+
+/** listOp, with JS's undefined left as it is: what a test of the range analysis needs to see. */
+export function listOpRaw(op: ListOp, a: readonly unknown[]): unknown {
+    const xs = a[0] as number[];
+    const n = (i: number): number => a[i] as number;
+    const has = (i: number): boolean => a.length > i;
+    switch (op) {
+        case 'make': return [...(a as number[])];
+        case 'get': return (xs as unknown as Record<string, number | undefined>)[n(1)];
+        case 'length': return xs.length;
+        case 'set': (xs as unknown as Record<string, number>)[n(1)] = n(2); return undefined;
+        case 'setLength': xs.length = n(1); return undefined;
+        case 'push': return xs.push(...(a.slice(1) as number[]));
+        case 'pop': return xs.pop();
+        case 'slice': return has(2) ? xs.slice(n(1), n(2)) : has(1) ? xs.slice(n(1)) : xs.slice();
+        case 'indexOf': return has(2) ? xs.indexOf(n(1), n(2)) : xs.indexOf(n(1));
+        case 'includes': return has(2) ? xs.includes(n(1), n(2)) : xs.includes(n(1));
+        case 'fill': return has(3) ? xs.fill(n(1), n(2), n(3)) : has(2) ? xs.fill(n(1), n(2)) : xs.fill(n(1));
+        case 'same': return xs === a[1];
+    }
+}
 
 /** A string operation as JS does it: the interpreter is the reference. */
 export function textOp(op: StrOp, a: readonly unknown[]): unknown {

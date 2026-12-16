@@ -66,8 +66,8 @@ export function parallelLoop(
     let ok = true;
     const expr = (e: Expr): void => {
         if (!ok) return;
-        // A string's count is not atomic: no thread may share one, read, written or made.
-        if (e.type.k === 'string') { ok = false; return; }
+        // A string's or an array's count is not atomic: no thread may share one, read, written or made.
+        if (e.type.k === 'string' || e.type.k === 'list') { ok = false; return; }
         switch (e.e) {
             case 'call':
                 if (e.target.k === 'fn') {
@@ -76,7 +76,7 @@ export function parallelLoop(
                 }
                 e.args.forEach(expr);
                 break;
-            case 'object': case 'text': case 'strop': ok = false; break;
+            case 'object': case 'text': case 'strop': case 'lop': ok = false; break;
             case 'index':
                 if (e.arr.p !== 'local') { ok = false; break; }
                 loads.push({ arr: e.arr.id, index: e.index });
@@ -149,7 +149,17 @@ export function pureFunctions(fns: ReadonlyMap<string, { readonly body: readonly
         });
         return out;
     };
-    const pure = new Set([...fns].filter(([, f]) => !writes(f.body)).map(([n]) => n));
+    // An array changed in place is a write too: `xs.push(v)`, as a statement or inside a value.
+    const changesArray = (f: { readonly body: readonly Stmt[] }): boolean => {
+        let found = false;
+        JSON.stringify(f.body, (_k, v: unknown) => {
+            const c = v as { e?: string; op?: string } | null;
+            if (c && c.e === 'lop' && ['set', 'setLength', 'push', 'pop', 'fill'].includes(c.op!)) found = true;
+            return v;
+        });
+        return found;
+    };
+    const pure = new Set([...fns].filter(([, f]) => !writes(f.body) && !changesArray(f)).map(([n]) => n));
     for (let changed = true; changed;) {
         changed = false;
         for (const n of [...pure]) {
@@ -177,14 +187,14 @@ export function parallelRows(s: Stmt & { s: 'rowLoop' }): ParallelRows | null {
     let ok = true;
     const expr = (e: Expr): void => {
         if (!ok) return;
-        // A string's count is not atomic: no thread may share one, read, written or made.
-        if (e.type.k === 'string') { ok = false; return; }
+        // A string's or an array's count is not atomic: no thread may share one, read, written or made.
+        if (e.type.k === 'string' || e.type.k === 'list') { ok = false; return; }
         switch (e.e) {
             case 'call': if (e.target.k === 'fn') ok = false; else e.args.forEach(expr); break;
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'index': case 'len': case 'object': case 'text': case 'strop': ok = false; break;
+            case 'index': case 'len': case 'object': case 'text': case 'strop': case 'lop': ok = false; break;
             default: break;
         }
     };

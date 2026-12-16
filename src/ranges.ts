@@ -395,6 +395,13 @@ export function analyzeRanges(
                 if (i.fn === 'indexOf' || i.fn === 'lastIndexOf') return interval(-1, 4294967295);
                 if (i.fn === 'charCodeAt') return interval(0, 65535, { nan: true });
                 return NONE;
+            case 'lop':
+                // An element may be any number, or a hole or a missing key: undefined.
+                if (i.fn === 'get' || i.fn === 'pop') return { ...TOP, undef: true };
+                if (i.fn === 'length') return interval(0, 4294967295);
+                if (i.fn === 'push') return interval(0, 4294967295);
+                if (i.fn === 'indexOf') return interval(-1, 4294967294);
+                return NONE;
             case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
             case 'store': case 'setField': return NONE;
             case 'pi': {
@@ -513,6 +520,44 @@ export function undefinedComparison(f: SsaFn, r: Ranges): ValueId | null {
         const inst = f.values[id]!;
         if (!r.reachable.has(inst.block)) continue;
         if (inst.args.every((a) => r.of(a).undef)) return id;
+    }
+    return null;
+}
+
+/**
+ * The first array operation where undefined and NaN, which this layer reads
+ * alike, would part ways, or null, with why. An array this layer holds never
+ * holds undefined, only holes (which read as undefined everywhere they are
+ * read here) and numbers, and has no key "NaN" or "undefined"; so these are
+ * refused: storing a value that may be undefined, a key that may be NaN or
+ * undefined, includes() looking for one that may be undefined, an end that
+ * may be undefined (no end in JS, 0 here), and a length JS would throw at.
+ */
+export function undefinedList(f: SsaFn, r: Ranges): string | null {
+    for (let id = 0; id < f.values.length; id++) {
+        const inst = f.values[id]!;
+        if (inst.op !== 'lop' || !r.reachable.has(inst.block)) continue;
+        const at = (k: number) => (inst.args[k] === undefined ? null : r.of(inst.args[k]!));
+        const undef = (k: number): boolean => at(k)?.undef ?? false;
+        switch (inst.fn) {
+            case 'make': if (inst.args.some((_, k) => undef(k))) return 'stores a value that may be undefined in an array'; break;
+            case 'push': if (inst.args.some((_, k) => k > 0 && undef(k))) return 'stores a value that may be undefined in an array'; break;
+            case 'set': {
+                const key = at(1)!;
+                if (key.nan || key.undef) return 'writes an array at a key that may be NaN or undefined (JS keys them "NaN" and "undefined")';
+                if (undef(2)) return 'stores a value that may be undefined in an array';
+                break;
+            }
+            case 'fill': if (undef(1)) return 'stores a value that may be undefined in an array'; if (undef(3)) return 'gives fill an end that may be undefined (JS: no end)'; break;
+            case 'slice': if (undef(2)) return 'gives slice an end that may be undefined (JS: no end)'; break;
+            case 'includes': if (undef(1)) return 'looks for a value that may be undefined (JS finds it in a hole)'; break;
+            case 'setLength': {
+                const n = at(1)!;
+                if (n.frac || n.nan || n.undef || n.lo < 0 || n.hi > 4294967295) return 'sets a length that may not be one (JS throws)';
+                break;
+            }
+            default: break;
+        }
     }
     return null;
 }

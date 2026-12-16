@@ -12,16 +12,60 @@
  *          and none fails for any input but running out of memory.
  */
 
+/** What strings and arrays share: their count of live objects, and ECMAScript's index rules. */
+export function refRuntime(): string {
+    return `
+/* ---------------------------------------------------------------------------
+   Values counted by reference: strings and arrays. A function's own are
+   released by the time it returns, a parameter is borrowed, one returned is
+   the caller's.
+   --------------------------------------------------------------------------- */
+#include <stdio.h>
+#include <stdlib.h>
+
+/* ES_REF_COUNT keeps the objects alive in es_ref_live: a test that ends at 0 leaks none. */
+#ifdef ES_REF_COUNT
+extern long es_ref_live;
+#define ES_REF_MADE() (++es_ref_live)
+#define ES_REF_FREED() (--es_ref_live)
+#else
+#define ES_REF_MADE() ((void)0)
+#define ES_REF_FREED() ((void)0)
+#endif
+
+/* Out of line: a compiler that follows a fresh block into every caller
+   cannot always see each part written before it is read, and warns. */
+#if defined(__GNUC__) || defined(__clang__)
+#define ES_ALLOC_FN __attribute__((noinline, unused)) static
+#elif defined(_MSC_VER)
+#define ES_ALLOC_FN __declspec(noinline) static
+#else
+#define ES_ALLOC_FN static
+#endif
+
+/* ToIntegerOrInfinity: NaN is 0, a fraction truncates, -0 is 0. */
+static inline double es_to_int(double x) {
+    if (x != x) return 0.0;
+    x = trunc(x);
+    return x == 0.0 ? 0.0 : x;
+}
+static inline uint32_t es_clamp_len(double x, uint32_t len) {
+    return x <= 0.0 ? 0u : x >= (double)len ? len : (uint32_t)x;
+}
+/* slice's and fill's start or end: from the end when negative, then within [0, len]. */
+static inline uint32_t es_rel_index(double x, uint32_t len) {
+    double r = es_to_int(x);
+    return es_clamp_len(r < 0.0 ? (double)len + r : r, len);
+}
+`;
+}
+
 /** The string runtime, written into the header of a module that uses strings. */
 export function stringRuntime(): string {
     return `
 /* ---------------------------------------------------------------------------
-   Strings. A JS string is UTF-16 code units; so is this. Immutable, and
-   counted by reference: a function's own strings are released by the time it
-   returns, a parameter is borrowed, a returned string is the caller's.
+   Strings. A JS string is UTF-16 code units; so is this. Immutable.
    --------------------------------------------------------------------------- */
-#include <stdio.h>
-#include <stdlib.h>
 
 typedef struct es_str {
     uint32_t rc;
@@ -32,15 +76,6 @@ typedef struct es_str {
 /* A literal's count: never raised, never lowered, never freed. */
 #define ES_STR_IMMORTAL 0xFFFFFFFFu
 
-/* ES_STR_COUNT keeps the strings alive in es_str_live: a test that ends at 0 leaks none. */
-#ifdef ES_STR_COUNT
-extern long es_str_live;
-#define ES_STR_MADE() (++es_str_live)
-#define ES_STR_FREED() (--es_str_live)
-#else
-#define ES_STR_MADE() ((void)0)
-#define ES_STR_FREED() ((void)0)
-#endif
 
 /* Static strings are const: never written, and a compiler that sees their
    count is immortal drops the free a release of one would otherwise hold. */
@@ -54,27 +89,20 @@ static const es_str es_str_false = { ES_STR_IMMORTAL, 5, es_false_units };
 
 static inline es_str *es_retain(es_str *s) { if (s->rc != ES_STR_IMMORTAL) s->rc++; return s; }
 static inline void es_release(es_str *s) {
-    if (s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_STR_FREED(); free(s); }
+    if (s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_REF_FREED(); free(s); }
 }
 
 /* A statement's own string, released if the statement made it. */
 static inline void es_release_made(es_str *s) { if (s) es_release(s); }
 
-/* A new string of len units, its count 1, its units to be written once.
-   Kept out of line: a compiler that follows the fresh block into every
-   caller cannot always see each unit written before it is read, and warns. */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline, unused))
-#elif defined(_MSC_VER)
-__declspec(noinline)
-#endif
-static es_str *es_str_alloc(uint32_t len) {
+/* A new string of len units, its count 1, its units to be written once. */
+ES_ALLOC_FN es_str *es_str_alloc(uint32_t len) {
     es_str *s = (es_str *)malloc(sizeof(es_str) + (size_t)len * 2u + 2u);
     if (!s) abort();
     s->rc = 1;
     s->len = len;
     s->u = (const uint16_t *)(s + 1);
-    ES_STR_MADE();
+    ES_REF_MADE();
     return s;
 }
 static inline uint16_t *es_units(es_str *s) { return (uint16_t *)(uintptr_t)s->u; }
@@ -198,15 +226,6 @@ static inline es_str *es_from_codes(const double *v, uint32_t n) {
     return s;
 }
 
-/* ToIntegerOrInfinity: NaN is 0, a fraction truncates, -0 is 0. */
-static inline double es_to_int(double x) {
-    if (x != x) return 0.0;
-    x = trunc(x);
-    return x == 0.0 ? 0.0 : x;
-}
-static inline uint32_t es_clamp_len(double x, uint32_t len) {
-    return x <= 0.0 ? 0u : x >= (double)len ? len : (uint32_t)x;
-}
 
 static inline double es_str_len(es_str *s) { return (double)s->len; }
 

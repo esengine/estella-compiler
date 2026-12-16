@@ -8,7 +8,9 @@
  *          only where it still takes a loop's step, and a call inside a loop
  *          reaches only a function without loops. A string a loop writes is
  *          cut to a bound or grows by a short piece, so none doubles its way
- *          past memory. The same seed gives the same source, so a failure
+ *          past memory. An array is written at keys below 16 and given lengths
+ *          below 16 (JS keeps a far key sparse, this layer does not), and no
+ *          loop runs to an array's length, which its body may grow. The same seed gives the same source, so a failure
  *          names a seed that reproduces it.
  */
 
@@ -42,9 +44,9 @@ const ARRAYS = ['Float64Array', 'Float32Array', 'Int32Array', 'Uint32Array', 'In
 
 interface Fn {
     readonly name: string;
-    /** 'number', 'string', or a typed array's constructor. */
+    /** 'number', 'string', 'number[]', or a typed array's constructor. */
     readonly params: readonly string[];
-    readonly ret: 'number' | 'string';
+    readonly ret: 'number' | 'string' | 'number[]';
     readonly loops: boolean;
 }
 
@@ -59,6 +61,9 @@ interface Scope {
     /** Strings an expression may read, and the string locals a statement may write. */
     readonly texts: string[];
     readonly textWrites: string[];
+    /** Arrays of numbers an expression may read, and the array locals a statement may point elsewhere. */
+    readonly lists: string[];
+    readonly listWrites: string[];
     /** 'for' where a `continue` takes the step; 'while' where it would skip it; null outside loops. */
     readonly loop: 'for' | 'while' | null;
     readonly depth: number;
@@ -70,8 +75,48 @@ class Generator {
     private hasLoop = false;
     /** Whether this program writes string code at all: half do, so the number fuzz keeps its share. */
     private readonly strings: boolean;
+    /** Whether it writes arrays of numbers: a share of programs, apart from strings. */
+    private readonly arrays: boolean;
     /** What the function being written returns. */
-    private ret: 'number' | 'string' = 'number';
+    private ret: 'number' | 'string' | 'number[]' = 'number';
+
+    /** A key an array is written at: below 16, now and then below 0 (kept beside the elements). */
+    private key(sc: Scope): string {
+        return this.chance(0.7) ? `((${this.index(sc)}) | 0) % 16` : this.pick(['0', '1', '3', '-1', '1.5', '15']);
+    }
+
+    /** An array-of-numbers expression. */
+    list(sc: Scope, depth: number): string {
+        const roll = this.r();
+        if (sc.lists.length > 0 && (depth >= 2 || roll < 0.45)) return this.pick(sc.lists);
+        if (depth >= 2 || roll < 0.65) {
+            const n = Math.floor(this.r() * 4);
+            return `[${Array.from({ length: n }, () => this.expr(sc, depth + 1)).join(', ')}]`;
+        }
+        if (roll < 0.8 && sc.lists.length > 0) {
+            const l = this.pick(sc.lists);
+            const k = Math.floor(this.r() * 3);
+            return `${l}.slice(${Array.from({ length: k }, () => this.index(sc)).join(', ')})`;
+        }
+        if (roll < 0.88 && sc.lists.length > 0) return `${this.pick(sc.lists)}.fill(${this.expr(sc, depth + 1)}, ${this.index(sc)})`;
+        const callable = this.fns.filter((f) => f.ret === 'number[]' && !(sc.loop && f.loops));
+        if (callable.length > 0) return this.call(sc, this.pick(callable), depth);
+        return `[${this.expr(sc, depth + 1)}]`;
+    }
+
+    /** A number an array answers. */
+    private listNumber(sc: Scope, depth: number): string {
+        const l = sc.lists.length > 0 ? this.pick(sc.lists) : this.list(sc, depth + 1);
+        switch (this.pick(['length', 'get', 'get', 'getInt', 'indexOf', 'push', 'pop'])) {
+            case 'length': return `${l}.length`;
+            case 'get': return `${l}[${this.index(sc)}]!`;
+            case 'getInt': return `(${l}[${this.index(sc)}]! | 0)`;
+            case 'indexOf': return this.chance(0.5) ? `${l}.indexOf(${this.expr(sc, depth + 1)})` : `${l}.indexOf(${this.expr(sc, depth + 1)}, ${this.index(sc)})`;
+            case 'push': return sc.lists.length > 0 ? `${l}.push(${this.expr(sc, depth + 1)})` : `${l}.length`;
+            default: return `(${l}.pop()! | 0)`;
+        }
+    }
+
 
     private lit(): string {
         return JSON.stringify(this.pick(TEXTS));
@@ -138,6 +183,7 @@ class Generator {
 
     constructor(private readonly r: () => number) {
         this.strings = r() < 0.5;
+        this.arrays = r() < 0.4;
     }
 
     private pick<T>(xs: readonly T[]): T {
@@ -182,6 +228,7 @@ class Generator {
         if (roll < 0.72) return `(${this.cond(sc, depth + 1)} ? ${this.expr(sc, depth + 1)} : ${this.expr(sc, depth + 1)})`;
         if (roll < 0.75) return `(${this.pick(['-', '~'])}(${this.expr(sc, depth + 1)}))`;
         if (this.strings && roll < 0.8) return this.textNumber(sc, depth);
+        if (this.arrays && roll < 0.86 && this.chance(0.5)) return this.listNumber(sc, depth);
         if (roll < 0.88 && sc.arrays.length > 0) {
             const a = this.pick(sc.arrays);
             return this.chance(0.2) ? `${a}.length` : `${a}[${this.index(sc)}]`;
@@ -195,10 +242,11 @@ class Generator {
         const args = f.params.map((t) => {
             if (t === 'number') return this.expr(sc, depth + 1);
             if (t === 'string') return this.text(sc, depth + 1);
+            if (t === 'number[]') return this.list(sc, depth + 1);
             const same = sc.arrays.filter((a) => this.arrayTypes.get(a) === t);
             return same.length > 0 ? this.pick(same) : null;
         });
-        if (args.some((a) => a === null)) return f.ret === 'string' ? this.lit() : this.pick(LITERALS);
+        if (args.some((a) => a === null)) return f.ret === 'string' ? this.lit() : f.ret === 'number[]' ? '[1]' : this.pick(LITERALS);
         return `${f.name}(${args.join(', ')})`;
     }
 
@@ -209,6 +257,10 @@ class Generator {
         if (depth < 3 && roll < 0.15) return `(${this.cond(sc, depth + 1)} ${this.pick(['&&', '||'])} ${this.cond(sc, depth + 1)})`;
         if (depth < 3 && roll < 0.2) return `!(${this.cond(sc, depth + 1)})`;
         if (this.strings && roll < 0.32) return this.textCond(sc, depth);
+        if (this.arrays && roll < 0.38 && sc.lists.length > 0) {
+            const l = this.pick(sc.lists);
+            return this.chance(0.6) ? `${l}.includes(${this.expr(sc, depth + 1)})` : `${l}.includes(${this.expr(sc, depth + 1)}, ${this.index(sc)})`;
+        }
         // `a < (b > c) ...` can read to TypeScript as a call with type arguments;
         // `<` is written as the mirrored `>`, which compares the same way, NaN included.
         const op = this.pick(COMPARE);
@@ -221,13 +273,15 @@ class Generator {
 
     block(sc: Scope, n: number): string[] {
         const out: string[] = [];
-        const inner: Scope = { ...sc, reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites] };
+        const inner: Scope = { ...sc, reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites],
+            lists: [...sc.lists], listWrites: [...sc.listWrites] };
         for (let k = 0; k < n; k++) out.push(...this.stmt(inner));
         return out;
     }
 
     private stmt(sc: Scope): string[] {
         if (this.strings && this.chance(0.25)) return this.textStmt(sc);
+        if (this.arrays && this.chance(0.3)) return this.listStmt(sc);
         const roll = this.r();
         if (roll < 0.2 || sc.writes.length === 0) {
             const v = this.fresh('v');
@@ -262,7 +316,32 @@ class Generator {
     }
 
     private answer(sc: Scope): string {
-        return this.ret === 'string' ? this.text(sc, 0) : this.expr(sc, 0);
+        return this.ret === 'string' ? this.text(sc, 0) : this.ret === 'number[]' ? this.list(sc, 0) : this.expr(sc, 0);
+    }
+
+    private listStmt(sc: Scope): string[] {
+        if (sc.lists.length === 0 || this.chance(0.2)) {
+            const l = this.fresh('L');
+            const line = `let ${l}: number[] = ${this.list(sc, 0)};`;
+            sc.lists.push(l);
+            sc.listWrites.push(l);
+            return [line];
+        }
+        const l = this.pick(sc.lists);
+        switch (this.pick(['set', 'set', 'compound', 'push', 'pop', 'length', 'repoint', 'fill'])) {
+            case 'set': return [`${l}[${this.key(sc)}] = ${this.expr(sc, 0)};`];
+            case 'compound': return [`${l}[${this.key(sc)}]! ${this.pick(['+=', '-=', '*='])} ${this.expr(sc, 0)};`];
+            case 'push': return [`${l}.push(${Array.from({ length: 1 + Math.floor(this.r() * 2) }, () => this.expr(sc, 1)).join(', ')});`];
+            case 'pop': return [`${l}.pop();`];
+            case 'length': return [`${l}.length = ((${this.expr(sc, 1)}) | 0) & 15;`];
+            case 'fill': return [`${l}.fill(${this.expr(sc, 1)}${this.chance(0.5) ? `, ${this.index(sc)}` : ''});`];
+            default: {
+                // In a loop an array is pointed only at something no longer than 16.
+                if (sc.listWrites.length === 0) return [`${l}.push(${this.expr(sc, 1)});`];
+                const w = this.pick(sc.listWrites);
+                return [`${w} = ${sc.loop ? `${this.list(sc, 1)}.slice(0, 16)` : this.list(sc, 0)};`];
+            }
+        }
     }
 
     private textStmt(sc: Scope): string[] {
@@ -325,17 +404,19 @@ class Generator {
         const nums = Array.from({ length: 1 + Math.floor(this.r() * 3) }, () => this.fresh('p'));
         const arrays = this.chance(0.7) ? Array.from({ length: this.chance(0.3) ? 2 : 1 }, () => this.fresh('a')) : [];
         const texts = this.strings && this.chance(0.6) ? Array.from({ length: this.chance(0.3) ? 2 : 1 }, () => this.fresh('s')) : [];
-        this.ret = this.strings && this.chance(0.4) ? 'string' : 'number';
+        this.ret = this.strings && this.chance(0.4) ? 'string' : this.arrays && this.chance(0.3) ? 'number[]' : 'number';
+        const lists = this.arrays && this.chance(0.6) ? Array.from({ length: this.chance(0.3) ? 2 : 1 }, () => this.fresh('x')) : [];
         const types = arrays.map(() => this.pick(ARRAYS));
         arrays.forEach((a, k) => this.arrayTypes.set(a, types[k]!));
         this.hasLoop = false;
-        const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays, texts: [...texts], textWrites: [], loop: null, depth: 0 };
+        const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays, texts: [...texts], textWrites: [], lists: [...lists], listWrites: [], loop: null, depth: 0 };
         // The body's own statements in this scope, so its locals reach the return.
         const body: string[] = [];
         for (let k = 2 + Math.floor(this.r() * 5); k > 0; k--) body.push(...this.stmt(sc));
         const ret = this.answer(sc);
-        const params = [...nums.map((p) => `${p}: number`), ...arrays.map((a, k) => `${a}: ${types[k]}`), ...texts.map((t) => `${t}: string`)];
-        this.fns.push({ name, params: [...nums.map(() => 'number'), ...types, ...texts.map(() => 'string')], ret: this.ret, loops: this.hasLoop });
+        const params = [...nums.map((p) => `${p}: number`), ...arrays.map((a, k) => `${a}: ${types[k]}`), ...texts.map((t) => `${t}: string`),
+            ...lists.map((l) => `${l}: number[]`)];
+        this.fns.push({ name, params: [...nums.map(() => 'number'), ...types, ...texts.map(() => 'string'), ...lists.map(() => 'number[]')], ret: this.ret, loops: this.hasLoop });
         const lines = [`export function ${name}(${params.join(', ')}): ${this.ret} {`, ...body.map((l) => `    ${l}`),
             `    return ${ret};`, '}'];
         return { source: lines.join('\n'), name };

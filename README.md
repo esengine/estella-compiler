@@ -16,11 +16,15 @@ The wasm target writes `kernels.wasm` beside `kernels.js` and `kernels.d.ts`.
 Import the wrapper as you imported `kernels.ts`: it has the same exports and
 types. Each function the compiler covers runs as wasm, its typed arrays copied
 into wasm memory and back, so what it writes is in your arrays, and its
-strings copied in and out by code unit; every other
+strings copied in and out by code unit, and its `number[]` arrays copied in
+and back out into your own arrays (length, holes and keys that are not
+indices included; an array passed twice is one copy, and one handed back is
+your array, not a new one); every other
 export is the original, compiled to JS beside it (`js/`). A call whose arrays
-are not the typed arrays it was compiled for, or whose arrays share bytes (two
-views of one buffer, which copying would split), runs the JS function, so the
-answer is the same either way. The wrapper loads in Node and in browsers.
+are not the typed arrays it was compiled for, whose arrays share bytes (two
+views of one buffer, which copying would split), or whose `number[]` holds
+something other than numbers and holes, runs the JS function, so the answer
+is the same either way. The wrapper loads in Node and in browsers.
 
 ```ts
 import { blend } from './dist/kernels/kernels.js';
@@ -80,6 +84,19 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   caller's; a caller outside C makes one with `es_str_make`/`es_str_data` and
   lets go of one with `es_str_drop`. `s[i]` and `repeat` are refused, and a
   parallel loop takes no string;
+- `number[]`, as JS has it: `es_list *` in C, counted by reference and held
+  by reference (two names for one array see each other's writes). Literals,
+  `a[k]` read and written, `.length` read and written, `push`, `pop`,
+  `slice`, `indexOf`, `includes`, `fill`. A write past the end leaves holes,
+  a key that is not an index (`a[-1]`, `a[1.5]`) is kept beside the elements
+  as JS keeps it, and a compound write (`a[f()] += 1`) takes its array and
+  key once. Undefined (a hole, a missing key, `pop` of an empty array) reads
+  as NaN; storing a value that may be one, writing at a key that may be NaN,
+  `includes` of a value that may be one, an end that may be one, and a length
+  JS would throw at are refused. One difference: a write far past the end
+  allocates every element in between, where JS keeps the array sparse. A
+  caller outside C makes one with `es_list_alloc`/`es_list_data` and lets go
+  of one with `es_list_drop`; a parallel loop takes no array;
 - `x!`, `x satisfies T`, and `x as T` where `T` is already `x`'s type.
 
 Operands are taken in JS's order, left to right. C leaves most of that order
@@ -87,7 +104,8 @@ open, so where an operand calls a function that may write an array, an object
 or the module's state, the operands before it are held in temps first; a
 string is made only where JS makes it, never in a branch not taken.
 
-Not yet: arrays of objects, closures, classes, allocation (`new`).
+Not yet: arrays of anything but numbers, objects holding arrays or strings,
+closures, classes, allocation (`new`).
 
 What the range analysis proves (`src/facts.ts`) the C uses first: a local whose
 every value is a whole number within 2^53, never NaN or -0, is an `int64_t`, and
@@ -191,8 +209,9 @@ pnpm typecheck
 - `module.test.ts` — the language layer with no engine: each export run as TypeScript, through the interpreter and as C, bit for bit.
 - `ssa.test.ts` — the SSA, run by its own interpreter, answers as the EIR interpreter does;
 - `ranges.test.ts` — every value a run makes lies in the range the analysis gave it;
-- `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), half of them with strings, every function run the three ways, no string left alive; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
-- `text.test.ts` — strings, the three ways by code unit over inputs with surrogate pairs, lone halves and CJK, with no string left alive (`-DES_STR_COUNT`), and `String(x)` digit for digit over every power of two, random doubles and the ties where printf's rounding does not read back;
+- `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), half of them with strings and some with arrays, every function run the three ways, no string or array left alive; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
+- `text.test.ts` — strings, the three ways by code unit over inputs with surrogate pairs, lone halves and CJK, with no string left alive (`-DES_REF_COUNT`), and `String(x)` digit for digit over every power of two, random doubles and the ties where printf's rounding does not read back;
+- `lists.test.ts` — `number[]`, the three ways element by element with holes and keys that are not indices, no array left alive, and the refusals;
 - `order.test.ts` — operands, arguments, object fields and a store's index and value taken in JS's order when a call writes what the others read;
 - `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does, and one starting below 0 writes nothing before its array;
 - `build.test.ts` — `estella-compile`: the C builds clean, and the wasm wrapper answers as the TypeScript for every export (`$EMCC` or emcc on `PATH`);
