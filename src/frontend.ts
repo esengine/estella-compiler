@@ -24,9 +24,10 @@
  *          system is simply not compiled. Falling back rather than failing is
  *          what lets this ship before it is finished.
  */
-import { sep } from 'node:path';
+import { dirname, sep } from 'node:path';
 import ts from 'typescript';
 import { engine } from './engine';
+import { moduleStateOf, type ModuleState } from './moduleState';
 import {
     BOOL, ENTITY, F64, HOST_ENC, STR,
     type CompShape, type EirModule, type EirSystem, type EirType,
@@ -66,6 +67,11 @@ export interface LowerResult {
      * `brokenPromises` is what a build asks whether it was kept.
      */
     readonly required: readonly string[];
+    /**
+     * Each file's top-level `let`s that compiled code may share, as the resource
+     * it reads them through. A build appends accessors for exactly these.
+     */
+    readonly moduleStates: readonly ModuleState[];
 }
 
 /**
@@ -236,6 +242,9 @@ class SystemLowerer {
     /** Depth inside a `res.modify` body, where writing the resource is the point. */
     private inModify = 0;
 
+    /** The resource local the module's own `let`s are read through, once one is. */
+    private moduleLocal: Local | null = null;
+
     constructor(
         private readonly comps: Map<string, CompShape>,
         /** `const Speed = defineComponent('FixtureSpeed', …)` — a query names the
@@ -254,7 +263,24 @@ class SystemLowerer {
          *  payload by position, and only the value tells the runtime which
          *  position is which. */
         private readonly unpayloaded: ReadonlySet<string> = new Set(),
+        /** The bindings of this system's own module that compiled code may share. */
+        private readonly moduleState: ModuleState | null = null,
     ) {}
+
+    /**
+     * A field of the module-state resource: how a read or write of one of this
+     * module's own `let`s lowers. The resource joins the system's parameters,
+     * as a `ResMut` the host fills before the call and copies back after it.
+     */
+    private moduleField(name: string): Place | null {
+        if (!this.moduleState?.fields.some(([field]) => field === name)) return null;
+        if (!this.moduleLocal) {
+            const local: Local = { id: this.next++, name: '%module', type: { k: 'res', name: this.moduleState.resource, mut: true } };
+            this.locals.push(local);
+            this.moduleLocal = local;
+        }
+        return { p: 'field', base: { p: 'local', id: this.moduleLocal.id }, path: [name] };
+    }
 
     /** The event a binding names, or null when the program declares no such one. */
     private eventName(binding: string): string | null {
@@ -424,6 +450,9 @@ class SystemLowerer {
         const body = ts.isBlock(fn.body)
             ? fn.body.statements.flatMap((s) => this.stmt(s))
             : (() => { throw new NotInSubset(fn, 'the callback must have a block body'); })();
+        // The module's state, if the body touched it, is one more parameter: the
+        // host fills its block like any resource's, from the plan's order.
+        if (this.moduleLocal) bound.push(this.moduleLocal);
         const paramIds = new Set(bound.map((b) => b.id));
         return {
             name,
@@ -690,6 +719,19 @@ class SystemLowerer {
     }
 
     private assignment(node: ts.Expression): Stmt[] {
+        // `x++` as a statement: its value is unused, so prefix and postfix are
+        // the same write, `x = x + 1`.
+        if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
+            && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+            const target = this.place(node.operand);
+            this.refuseBareResourceWrite(node.operand, target);
+            const type = this.placeType(node.operand);
+            if (type.k !== 'f64') throw new NotInSubset(node, `'${tokenText(node.operator)}' applied to a ${type.k}`);
+            const op = node.operator === ts.SyntaxKind.PlusPlusToken ? '+' : '-';
+            return [{ s: 'assign', target, value: {
+                e: 'bin', op, l: { e: 'read', place: target, type }, r: { e: 'const', value: 1, type: F64 }, type,
+            } }];
+        }
         if (!ts.isBinaryExpression(node)) {
             throw new NotInSubset(node, 'only assignments are statements in this subset');
         }
@@ -805,7 +847,7 @@ class SystemLowerer {
         let base = target;
         while (base.p === 'field') base = base.base;
         const local = this.locals.find((l) => l.id === base.id);
-        if (local?.type.k !== 'res') return;
+        if (local?.type.k !== 'res' || local === this.moduleLocal) return;
         throw new NotInSubset(node, `'${local.name}' is a resource, and a bare write to one is a `
             + 'no-op in the interpreter — write it as '
             + `${local.name}.modify((v) => { ... }), which both roads lower the same`);
@@ -816,6 +858,10 @@ class SystemLowerer {
         if (ts.isIdentifier(node)) {
             if (this.consts.has(node.text) && !this.scopes.some((sc) => sc.has(node.text))) {
                 throw new NotInSubset(node, `'${node.text}' is a constant and cannot be assigned`);
+            }
+            if (!this.tryLookup(node.text)) {
+                const shared = this.moduleField(node.text);
+                if (shared) return shared;
             }
             return { p: 'local', id: this.lookup(node, node.text).id };
         }
@@ -1233,7 +1279,13 @@ function lineOf(sf: ts.SourceFile, node: ts.Node): number {
  * component's identity is its declared name WITHIN that program; declaring one
  * name twice with different fields is a diagnostic, never an overwrite.
  */
-export function lowerProgram(files: readonly string[], builtins: ReadonlyMap<string, CompShape>): LowerResult {
+export function lowerProgram(
+    files: readonly string[],
+    builtins: ReadonlyMap<string, CompShape>,
+    /** `root` names module-state resources by their path from it: a build passes
+     *  the project root, so the accessors it appends name the same resource. */
+    opts: { readonly root?: string } = {},
+): LowerResult {
     const program = ts.createProgram([...files], {
         target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext,
         strict: true, noEmit: true, skipLibCheck: true, allowJs: false,
@@ -1267,6 +1319,22 @@ export function lowerProgram(files: readonly string[], builtins: ReadonlyMap<str
     const wanted = new Set(files.map(normalizePath));
     const sources = program.getSourceFiles()
         .filter((sf) => wanted.has(normalizePath(sf.fileName)) && !sf.isDeclarationFile);
+
+    const root = opts.root ?? commonDirectory(files);
+    const moduleStates = new Map<ts.SourceFile, ModuleState>();
+    for (const sf of sources) {
+        const state = moduleStateOf(sf, normalizePath(sf.fileName), root);
+        if (!state) continue;
+        moduleStates.set(sf, state);
+        // A project resource like any `defineResource`: f64 per binding, laid
+        // out by the ABI, its field order carried in the manifest.
+        comps.set(state.resource, {
+            name: state.resource, storage: 'host',
+            fields: new Map(state.fields.map(([field, kind]) =>
+                [field, { type: kind === 'boolean' ? BOOL : F64, enc: HOST_ENC, offset: null }])),
+        });
+        userResources.add(state.resource);
+    }
 
     // Both scans carry the enclosing `const` name down instead of reading
     // node.parent: parent pointers exist only once the program has bound, which
@@ -1458,7 +1526,7 @@ export function lowerProgram(files: readonly string[], builtins: ReadonlyMap<str
                     throw new NotInSubset(node, 'defineSystem takes a parameter array and an arrow function');
                 }
                 systems.push(new SystemLowerer(comps, bindings, consts, fns, fnFailures, events,
-                    eventBindings, unpayloaded).lower(name, params, fn));
+                    eventBindings, unpayloaded, moduleStates.get(sf) ?? null).lower(name, params, fn));
             } catch (e) {
                 if (!(e instanceof NotInSubset)) throw e;
                 diagnostics.push({
@@ -1472,7 +1540,23 @@ export function lowerProgram(files: readonly string[], builtins: ReadonlyMap<str
         });
     }
 
-    return { module: { systems, comps, fns, events, userResources }, diagnostics, seen, systemBindings, required };
+    return {
+        module: { systems, comps, fns, events, userResources }, diagnostics, seen, systemBindings, required,
+        moduleStates: [...moduleStates.values()],
+    };
+}
+
+/** The deepest directory every file is in. */
+function commonDirectory(files: readonly string[]): string {
+    const split = files.map((f) => dirname(normalizePath(f)).split('/'));
+    const first = split[0] ?? [];
+    let n = first.length;
+    for (const parts of split) {
+        let i = 0;
+        while (i < n && parts[i] === first[i]) i++;
+        n = i;
+    }
+    return first.slice(0, n).join('/') || '/';
 }
 
 /** `{ name: 'MoveSystem' }` if given, else the const it is assigned to. */

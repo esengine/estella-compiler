@@ -137,7 +137,9 @@ export class AbiMemory {
     private readonly payloads = new Map<string, number[]>();
 
     addResource(name: string, fields: Record<string, number | boolean | string>): number {
-        const shape = this.layout.resources.get(name);
+        // A project's own resource (a `defineResource`, a module's state) is laid
+        // out with the components, as `abiHost` reads it.
+        const shape = this.layout.resources.get(name) ?? this.layout.comps.get(name);
         if (!shape) throw new Error(`ABI: no layout for resource '${name}'`);
         const base = this.alloc(shape.stride);
         this.resBase.set(name, base);

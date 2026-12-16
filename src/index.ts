@@ -16,4 +16,5 @@ export * from './inline';
 export * from './abi';
 export * from './codegen';
 export * from './builtins';
+export * from './moduleState';
 export * from './hostCC';
