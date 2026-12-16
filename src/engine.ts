@@ -142,6 +142,12 @@ export interface EngineFacts {
      * project's own components come from the project's source; these do not.
      */
     readonly scriptComponents?: Readonly<Record<string, readonly (readonly [string, ScriptFieldKind])[]>>;
+    /**
+     * Resources the engine defines in script: each one's fields, in the order its
+     * runtime reads them off the value. Mirrored like a project's own resource,
+     * so the manifest carries the order.
+     */
+    readonly scriptResources?: Readonly<Record<string, readonly (readonly [string, 'number' | 'boolean'])[]>>;
     readonly resources: EngineResources;
     readonly abi: EngineAbi;
     readonly exact: EngineExact;

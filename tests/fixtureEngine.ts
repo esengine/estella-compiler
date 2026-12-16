@@ -151,6 +151,10 @@ export const fixtureEngine: EngineFacts = {
     scriptComponents: {
         FixtureVitals: [['current', 'number'], ['label', 'string'], ['dead', 'boolean']],
     },
+    // A resource the engine defines in script, as Estella's debug-draw switches are.
+    scriptResources: {
+        FixtureOverlay: [['enabled', 'boolean'], ['scale', 'number']],
+    },
     resources: {
         names: Object.keys(RESOURCES),
         declared: (name) => RESOURCES[name]?.fields ?? null,

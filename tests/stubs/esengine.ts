@@ -43,6 +43,8 @@ export function ResMut(resource: unknown): unknown {
 export const Input = { _name: 'Input' };
 /** An engine component kept in script storage; its shape comes from the engine, not from here. */
 export const FixtureVitals = { _name: 'FixtureVitals' };
+/** An engine resource kept in script; its fields come from the engine. */
+export const FixtureOverlay = { _name: 'FixtureOverlay' };
 import { engine } from '../../src/engine';
 /** The installed engine's trig, so a fixture's oracle is the engine's own answer. */
 export const exact = {

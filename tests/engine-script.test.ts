@@ -9,7 +9,7 @@ import { describe, it, expect } from 'vitest';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-    builtinShapes, inlineSystem, lowerProgram, runSystem, verifySystem, STR, BOOL, F64,
+    builtinShapes, inlineSystem, lowerProgram, moduleDeclarations, runSystem, verifySystem, STR, BOOL, F64,
     type EirWorld, type Row,
 } from '../src/index';
 import { vitalsSystem } from './fixtures/engine-script';
@@ -28,6 +28,17 @@ function world(): EirWorld {
         resources: new Map<string, Row>([['Time', { delta: 0.25, elapsed: 0, frameCount: 0 }]]),
     };
 }
+
+describe('a resource the engine defines in script', () => {
+    it('lowers like a project resource, and the manifest carries its field order', () => {
+        const lowered = lowerProgram([FIXTURE], builtinShapes());
+        const sys = lowered.module.systems.find((s) => s.name === 'FixtureOverlayToggle');
+        expect(sys, JSON.stringify(lowered.diagnostics)).toBeDefined();
+        expect(verifySystem(sys!, lowered.module.comps, lowered.module.fns)).toEqual([]);
+        const decl = moduleDeclarations(lowered.module, [inlineSystem(sys!, lowered.module.fns)])[0]!;
+        expect(decl.resources).toEqual([{ name: 'FixtureOverlay', mut: true, fields: ['enabled', 'scale'] }]);
+    });
+});
 
 describe('a component the engine defines in script', () => {
     it('has the shape the engine gives it, in slot order', () => {

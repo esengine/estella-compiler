@@ -69,6 +69,9 @@ export function builtinShapes(): Map<string, CompShape> {
         const shape = scriptShape(name, fields);
         if (shape) out.set(name, shape);
     }
+    for (const [name, fields] of Object.entries(engine().scriptResources ?? {})) {
+        out.set(name, scriptShape(name, fields)!);
+    }
     return out;
 }
 

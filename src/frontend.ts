@@ -277,6 +277,9 @@ class SystemLowerer {
      */
     collected: Collected[] | null = null;
     private readonly refusedLocals = new Set<number>();
+    /** Components with no shape, kept open while collecting so the body behind
+     *  them is still read: every field of one lowers, as a number. */
+    private readonly openComps = new Set<string>();
     /** The engine's random-state resource, once a `Math.random()` asks for it. */
     private randomLocal: Local | null = null;
     /**
@@ -431,6 +434,15 @@ class SystemLowerer {
     }
 
     private paramType(el: ts.Expression): EirType {
+        // `Query(...).without(X)`: a filter the contract does not carry yet.
+        if (ts.isCallExpression(el) && ts.isPropertyAccessExpression(el.expression)
+            && ts.isCallExpression(el.expression.expression) && ts.isIdentifier(el.expression.expression.expression)
+            && el.expression.expression.expression.text === 'Query') {
+            const refusal = new NotInSubset(el, `query filter .${el.expression.name.text}() is not lowered yet`);
+            if (!this.collected) throw refusal;
+            this.collected.push({ node: el, message: refusal.message, kind: refusal.kind });
+            return this.paramType(el.expression.expression);
+        }
         {
             if (!ts.isCallExpression(el) || !ts.isIdentifier(el.expression)) {
                 throw new NotInSubset(el, 'each parameter must be Query(...) or Res(...)');
@@ -491,7 +503,12 @@ class SystemLowerer {
             if (!ts.isIdentifier(node)) throw new NotInSubset(node, 'a query argument must be a named component');
             arg = { comp: this.compName(node.text), mut: false };
         }
-        if (!this.comps.has(arg.comp)) throw new NotInSubset(node, `no declared shape for component '${arg.comp}'`);
+        if (!this.comps.has(arg.comp) && !this.openComps.has(arg.comp)) {
+            const refusal = new NotInSubset(node, `no declared shape for component '${arg.comp}'`);
+            if (!this.collected) throw refusal;
+            this.collected.push({ node, message: refusal.message, kind: refusal.kind });
+            this.openComps.add(arg.comp);
+        }
         return arg;
     }
 
@@ -935,6 +952,7 @@ class SystemLowerer {
 
     /** A leaf's type by its path on a component or resource local, with placeType's refusals. */
     private placeTypeOf(node: ts.Node, base: Local, key: string): EirType {
+        if (this.openComps.has((base.type as { name: string }).name)) return F64;
         const shape = this.comps.get((base.type as { name: string }).name);
         const f = shape?.fields.get(key);
         if (!f) throw new NotInSubset(node, `'${(base.type as { name: string }).name}' has no field '${key}'`);
@@ -998,6 +1016,7 @@ class SystemLowerer {
         const base = this.locals.find((l) => l.id === (place.base as { p: 'local'; id: number }).id)!;
         const key = place.path.join('.');
         if (base.type.k === 'comp') {
+            if (this.openComps.has(base.type.name)) return F64;
             const shape = this.comps.get(base.type.name);
             if (!shape) throw new NotInSubset(node, `no declared shape for component '${base.type.name}'`);
             const f = shape.fields.get(key);
@@ -1432,6 +1451,9 @@ export function lowerProgram(
     const sources = program.getSourceFiles()
         .filter((sf) => wanted.has(normalizePath(sf.fileName)) && !sf.isDeclarationFile);
 
+    // The engine's script-defined resources are mirrored as a project's are:
+    // the manifest carries their field order for the runtime to lay them out.
+    for (const name of Object.keys(engine().scriptResources ?? {})) if (comps.has(name)) userResources.add(name);
     const random = engine().random;
     if (random) {
         // The engine's, but a host record the manifest lays out: one field.

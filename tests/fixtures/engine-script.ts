@@ -5,7 +5,7 @@
  * @brief   A system over a component the ENGINE defines in script: nothing in
  *          this program declares its shape, so only the engine's facts can.
  */
-import { defineSystem, Query, Mut, Res, Time, FixtureVitals } from 'esengine';
+import { defineSystem, Query, Mut, Res, ResMut, Time, FixtureVitals, FixtureOverlay } from 'esengine';
 
 export const vitalsSystem = defineSystem(
     [Query(Mut(FixtureVitals)), Res(Time)],
@@ -20,4 +20,13 @@ export const vitalsSystem = defineSystem(
         }
     },
     { name: 'FixtureVitalsDrain' },
+);
+
+/** Toggles a resource the engine defines in script. */
+export const overlaySystem = defineSystem(
+    [ResMut(FixtureOverlay)],
+    (overlay) => {
+        overlay.modify((o) => { o.enabled = !o.enabled; o.scale = o.scale * 2; });
+    },
+    { name: 'FixtureOverlayToggle' },
 );

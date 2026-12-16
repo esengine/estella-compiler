@@ -12,7 +12,22 @@ import { builtinShapes, lowerProgram } from '../src/index';
 
 const FIXTURE = resolve(fileURLToPath(new URL('./fixtures/many-refusals.ts', import.meta.url)));
 
+const OPEN = resolve(fileURLToPath(new URL('./fixtures/collect-open.ts', import.meta.url)));
+
 describe('collecting every refusal', () => {
+    it('reads the body behind a component with no shape and behind a query filter', () => {
+        const result = lowerProgram([OPEN], builtinShapes(), { collect: true });
+        const messages = (result.refusals ?? []).filter((d) => d.system === 'FixtureOpen').map((d) => d.message);
+        expect(messages).toEqual([
+            expect.stringMatching(/query filter \.without\(\) is not lowered yet/),
+            expect.stringMatching(/no declared shape for component 'Unshaped'/),
+            // What the body needs as well — hidden while the parameter was refused whole.
+            expect.stringMatching(/TemplateExpression/),
+        ]);
+        // Without collecting, the first refusal is the whole answer, as before.
+        expect(lowerProgram([OPEN], builtinShapes()).diagnostics[0]?.message).toMatch(/query filter/);
+    });
+
     it('reports each independent one, and not what only follows from an earlier one', () => {
         const result = lowerProgram([FIXTURE], builtinShapes(), { collect: true });
         const messages = (result.refusals ?? []).filter((d) => d.system === 'FixtureMany').map((d) => d.message);
