@@ -29,6 +29,7 @@
  */
 import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
 import { countedLoop, movedLocals, offsetOf, shadowLoop, stepOf } from './loops';
+import { moduleFacts, wholeRange, type FnFacts } from './facts';
 import {
     abiHandshake, planFor,
     type AbiHandshake, type AbiLayout, type FieldOffsets, type Leaf, type SysPlan,
@@ -768,6 +769,49 @@ class Emitter {
     private readonly shadowWriters: Set<string>[] = [];
     /** Locals held as an array element's own type (loops.ts movedLocals). */
     private moved = new Map<number, string>();
+    /** What the range analysis proved about the module function being emitted (facts.ts). */
+    private facts: FnFacts | null = null;
+
+    /** A local held as an int64: every value it holds is a whole number within 2^53. */
+    private intLocal(id: number): boolean {
+        return !!this.facts?.intLocals.has(id) && !this.moved.has(id);
+    }
+
+    /**
+     * `e` as an int64 expression, or null. Whole-number constants, int64 locals,
+     * and + - * of those whose result the analysis keeps a whole number within
+     * 2^53, never -0: there the int64 and the double are the same number.
+     */
+    private intExpr(e: Expr): string | null {
+        if (e.e === 'const') {
+            const v = e.value;
+            return typeof v === 'number' && Number.isInteger(v) && Math.abs(v) <= 2 ** 53 && !Object.is(v, -0) ? `${v}LL` : null;
+        }
+        if (e.e === 'read') return e.place.p === 'local' && this.intLocal(e.place.id) ? cName(this.local(e.place.id)) : null;
+        const r = this.facts?.range(e);
+        if (!r || !wholeRange(r)) return null;
+        if (e.e === 'neg') {
+            const v = this.intExpr(e.v);
+            return v ? `(-${v})` : null;
+        }
+        if (e.e === 'bin' && (e.op === '+' || e.op === '-' || e.op === '*')) {
+            const l = this.intExpr(e.l);
+            const rr = l ? this.intExpr(e.r) : null;
+            return l && rr ? `(${l} ${e.op} ${rr})` : null;
+        }
+        return null;
+    }
+
+    /** What a write gives local `l`: an int64 local takes the int64 expression, or the double's exact value. */
+    private localValue(l: Local, value: Expr): string {
+        if (this.intLocal(l.id)) return this.intExpr(value) ?? `((int64_t)${coerce(this.expr(value), value.type, F64)})`;
+        return coerce(this.expr(value), value.type, l.type);
+    }
+
+    /** An access proved inside its array, or indexed by an int64, need not test the index as a double. */
+    private proven(index: Expr): boolean {
+        return !!this.facts?.insideIndex.has(index) || this.intExpr(index) !== null;
+    }
 
     constructor(
         private readonly layout: AbiLayout,
@@ -820,7 +864,8 @@ class Emitter {
     private read(p: Place, type: EirType): string {
         if (p.p === 'local') {
             const held = this.heldShadow(p.id);
-            return held ? `((double)${held})` : cName(this.local(p.id));
+            if (held) return `((double)${held})`;
+            return this.intLocal(p.id) ? `((double)${cName(this.local(p.id))})` : cName(this.local(p.id));
         }
         const member = this.member(p);
         // A field holding an object is read as the object: its address.
@@ -840,8 +885,12 @@ class Emitter {
     private whileLoop(s: Stmt & { s: 'while' }, indent: number): void {
         const cond = `while (${coerce(this.expr(s.cond), s.cond.type, BOOL)}) {`;
         const room = this.fast.length + this.shadows.length < 3;
-        const loop = room ? countedLoop(s) : null;
-        const shadow = room && !loop ? shadowLoop(s) : null;
+        // A counted loop still frees an int64-indexed access of its one test;
+        // only what is proved inside already needs nothing from it.
+        const inside = (index: Expr): boolean => !!this.facts?.insideIndex.has(index);
+        const ints = new Set(this.facts ? [...this.facts.intLocals].filter((id) => this.intLocal(id)) : []);
+        const loop = room ? countedLoop(s, inside) : null;
+        const shadow = room && !loop ? shadowLoop(s, (index) => this.proven(index), ints) : null;
         if (shadow) {
             this.shadowedLoop(s, shadow, cond, indent);
             return;
@@ -973,6 +1022,11 @@ class Emitter {
 
     /** How an access is indexed: proved inside by a counted loop, by a shadow, or tested as written. */
     private access(arr: Place, index: Expr): { mode: 'direct' | 'shadow' | 'checked'; at: string } {
+        const ie = this.intExpr(index);
+        // Proved inside wherever it runs: no test at all.
+        if (this.facts?.insideIndex.has(index)) {
+            return { mode: 'direct', at: `((uint32_t)${ie ?? coerce(this.expr(index), index.type, F64)})` };
+        }
         const direct = this.direct(arr, index);
         if (direct) return { mode: 'direct', at: direct };
         for (let f = this.shadows.length - 1; f >= 0; f--) {
@@ -981,6 +1035,8 @@ class Emitter {
                 if (c !== null) return { mode: 'shadow', at: c === 0 ? k : `(${k} + ${c}LL)` };
             }
         }
+        // A whole-number index within 2^53: one unsigned compare tests it, as for a shadow.
+        if (ie) return { mode: 'shadow', at: ie };
         return { mode: 'checked', at: coerce(this.expr(index), index.type, F64) };
     }
 
@@ -1063,12 +1119,20 @@ class Emitter {
                     + `${coerce(this.expr(e.then), e.then.type, e.type)} : `
                     + `${coerce(this.expr(e.otherwise), e.otherwise.type, e.type)})`;
             case 'bin': {
+                if (['<', '<=', '>', '>=', '==', '!='].includes(e.op)) {
+                    const il = this.intExpr(e.l);
+                    const ir = il ? this.intExpr(e.r) : null;
+                    // A whole number compared with itself is a constant; C warns of it as written.
+                    // Still read, or a local only it reads is set and never used.
+                    if (il && ir && il === ir) return `((void)${il}, ${['==', '<=', '>='].includes(e.op) ? '1' : '0'})`;
+                    if (il && ir) return `(${il} ${e.op} ${ir})`;
+                }
                 // Two shadowed locals compared, each as its int64: the same
                 // numbers, so the same answer, without the doubles.
                 const sl = ['<', '<=', '>', '>=', '==', '!='].includes(e.op) ? this.shadowOf(e.l) : null;
                 const sr = sl ? this.shadowOf(e.r) : null;
                 // A shadow is a whole number, never NaN: one compared with itself is a constant.
-                if (sl && sr && sl === sr) return ['==', '<=', '>='].includes(e.op) ? '1' : '0';
+                if (sl && sr && sl === sr) return `((void)${sl}, ${['==', '<=', '>='].includes(e.op) ? '1' : '0'})`;
                 if (sl && sr) return `(${sl} ${e.op} ${sr})`;
                 const l = coerce(this.expr(e.l), e.l.type, F64);
                 const r = coerce(this.expr(e.r), e.r.type, F64);
@@ -1111,7 +1175,7 @@ class Emitter {
                     this.line(indent, `${cName(l)} = &${store};`);
                     break;
                 }
-                this.line(indent, `${cName(l)} = ${coerce(this.expr(s.value), s.value.type, l.type)};`);
+                this.line(indent, `${cName(l)} = ${this.localValue(l, s.value)};`);
                 break;
             }
             case 'random': {
@@ -1142,7 +1206,7 @@ class Emitter {
                 const counted = s.target.p === 'local' ? this.fast.find((f) => f.v === (s.target as { id: number }).id) : undefined;
                 if (counted) {
                     // The loop's step: the uint32_t index moves with the counter.
-                    this.line(indent, `${cName(this.local(counted.v))} = ${this.expr(s.value)};`);
+                    this.line(indent, `${cName(this.local(counted.v))} = ${this.localValue(this.local(counted.v), s.value)};`);
                     this.line(indent, `${counted.k}++;`);
                     break;
                 }
@@ -1162,7 +1226,7 @@ class Emitter {
                         this.line(indent, `${cName(l)} = ${this.rawRead(s.value)};`);
                         break;
                     }
-                    this.line(indent, `${cName(l)} = ${coerce(this.expr(s.value), s.value.type, l.type)};`);
+                    this.line(indent, `${cName(l)} = ${this.localValue(l, s.value)};`);
                     break;
                 }
                 const member = this.member(s.target);
@@ -1312,7 +1376,8 @@ class Emitter {
     }
 
     /** A module-level pure function: numbers in, one number out, no world. */
-    fn(f: EirFn): void {
+    fn(f: EirFn, facts: FnFacts | null = null): void {
+        this.facts = facts;
         this.bind([...f.params, ...f.locals]);
         this.line(0, `${fnSignature(f)} {`);
         // An unread parameter or local is a warning, and generated code has none.
@@ -1400,7 +1465,7 @@ class Emitter {
                 this.line(indent, `${ARRAY_C[moved as ArrayElem]} ${cName(l)} = 0;`);
                 continue;
             }
-            this.line(indent, `${decl(cType(l.type), cName(l))} = ${zeroOf(l.type)};`);
+            this.line(indent, this.intLocal(l.id) ? `int64_t ${cName(l)} = 0;` : `${decl(cType(l.type), cName(l))} = ${zeroOf(l.type)};`);
             if (reads && !reads.has(l.id)) this.line(indent, `(void)${cName(l)};`);
         }
     }
@@ -1838,9 +1903,11 @@ export function emitModuleC(
         const exact = trig ? engine().exact.coefficients : null;
         const layout: AbiLayout = { comps: new Map(), resources: new Map() };
         const offsets = new Map<string, number>();
+        // What the range analysis proves decides int64 locals and untested accesses.
+        const facts = moduleFacts(fns);
         const bodies = reached.map((f) => {
             const e = new Emitter(layout, offsets, null);
-            e.fn(f);
+            e.fn(f, facts.get(f.name) ?? null);
             return e.text;
         });
         const exported = exports.map((name) => {

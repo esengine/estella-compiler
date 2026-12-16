@@ -97,9 +97,10 @@ function invariant(e: Expr, changed: ReadonlySet<number>): boolean {
 }
 
 /** Every array access in `list` indexed by `v + c`, as array local -> the range of c. */
-function uses(list: readonly Stmt[], v: number): Map<number, { min: number; max: number }> {
+function uses(list: readonly Stmt[], v: number, ignore: (index: Expr) => boolean): Map<number, { min: number; max: number }> {
     const out = new Map<number, { min: number; max: number }>();
     const note = (arr: Place, index: Expr): void => {
+        if (ignore(index)) return;
         const c = offsetOf(index, v);
         if (c === null || arr.p !== 'local') return;
         const r = out.get(arr.id);
@@ -135,7 +136,7 @@ function uses(list: readonly Stmt[], v: number): Map<number, { min: number; max:
 }
 
 /** The loop as a counted one, or null when it is not one or frees no access. */
-export function countedLoop(s: Stmt & { s: 'while' }): CountedLoop | null {
+export function countedLoop(s: Stmt & { s: 'while' }, ignore: (index: Expr) => boolean = () => false): CountedLoop | null {
     const c = s.cond;
     if (c.e !== 'bin' || (c.op !== '<' && c.op !== '<=')) return null;
     if (c.l.e !== 'read' || c.l.place.p !== 'local' || c.l.type.k !== 'f64') return null;
@@ -143,7 +144,7 @@ export function countedLoop(s: Stmt & { s: 'while' }): CountedLoop | null {
     const last = s.body[s.body.length - 1];
     if (!last || !isStep(last, v) || !onlySteps(s.body, v, true, false)) return null;
     if (!invariant(c.r, written(s.body))) return null;
-    const found = uses(s.body, v);
+    const found = uses(s.body, v, ignore);
     return found.size > 0 ? { v, op: c.op, bound: c.r, uses: found } : null;
 }
 
@@ -169,11 +170,18 @@ export function stepOf(s: Stmt, v: number): number | null {
     return offsetOf(s.value, v) || null;
 }
 
-export function shadowLoop(s: Stmt & { s: 'while' }): ShadowLoop | null {
+export function shadowLoop(
+    s: Stmt & { s: 'while' },
+    /** Accesses already settled some other way. */
+    ignore: (index: Expr) => boolean = () => false,
+    /** Locals already held as whole numbers. */
+    exclude: ReadonlySet<number> = new Set(),
+): ShadowLoop | null {
     const candidates = new Set<number>();
     const note = (index: Expr): void => {
+        if (ignore(index)) return;
         const read = (e: Expr): void => {
-            if (e.e === 'read' && e.place.p === 'local' && e.type.k === 'f64') candidates.add(e.place.id);
+            if (e.e === 'read' && e.place.p === 'local' && e.type.k === 'f64' && !exclude.has(e.place.id)) candidates.add(e.place.id);
         };
         if (index.e === 'read') read(index);
         else if (index.e === 'bin') { read(index.l); read(index.r); }

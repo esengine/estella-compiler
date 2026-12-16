@@ -41,7 +41,15 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
 
 Not yet: strings, arrays of objects, closures, classes, allocation (`new`).
 
-Loops over typed arrays are made fast without changing a result (`src/loops.ts`):
+What the range analysis proves (`src/facts.ts`) the C uses first: a local whose
+every value is a whole number within 2^53, never NaN or -0, is an `int64_t`, and
++ - * and comparisons of such values are integer operations; an access whose
+index is proved a whole number from 0 to the array's length - 1 (`i < a.length`,
+`Math.min(a.length, b.length)`, `i + 1` below `a.length - 1`) has no test, and an
+int64 index has one unsigned compare.
+
+Where the analysis cannot prove it, loops over typed arrays are still made fast
+without changing a result (`src/loops.ts`):
 
 - a counted loop (`for (i = a; i < X; i++)`, `X` unchanged in it) tests once at
   entry that every `arr[i + c]` is inside its array, and runs a copy whose
@@ -67,7 +75,8 @@ interpreter and C emitter.
 | `eir.ts`, `verify.ts`, `interp.ts`, `inline.ts` | the IR and its checks; systems use the same statements and expressions |
 | `frontend.ts` | `lowerModule` (language) and `lowerProgram` (ECS) share one lowerer |
 | `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare |
-| `ranges.ts` | range analysis over the SSA: each value's interval, and whether it may be a fraction, NaN, -0 or a read from outside an array |
+| `ranges.ts` | range analysis over the SSA: each value's interval, whether it may be a fraction, NaN, -0 or a read from outside an array, and bounds against array lengths |
+| `facts.ts` | what the analysis proves, as the emitter asks it: locals held as int64, accesses that need no test |
 | `codegen.ts` | `emitModuleC` (language) and `emitC` (ECS) share one emitter and one math runtime |
 | `engine.ts`, `abi.ts`, `builtins.ts`, `moduleState.ts` | ECS dialect only |
 

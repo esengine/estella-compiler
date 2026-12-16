@@ -29,6 +29,37 @@ export interface Range {
     readonly negz: boolean;
     /** Some value may be a read from outside an array: NaN here, undefined in JS. */
     readonly undef: boolean;
+    /** Upper bounds against arrays: every non-NaN value v has v <= length(arr) + off. */
+    readonly bounds?: readonly Bound[];
+}
+
+/** `v <= length(arr) + off`, `arr` the SSA value of a typed array. */
+export interface Bound {
+    readonly arr: ValueId;
+    readonly off: number;
+}
+
+/** Each array in either list, at its least offset: what holds if either list does. */
+function meetBounds(a: readonly Bound[] = [], b: readonly Bound[] = []): Bound[] {
+    const out = new Map<ValueId, number>();
+    for (const x of [...a, ...b]) out.set(x.arr, Math.min(out.get(x.arr) ?? Infinity, x.off));
+    return [...out].map(([arr, off]) => ({ arr, off }));
+}
+
+/** The arrays in both lists, at the greater offset: what holds if both do. */
+function joinBounds(a: readonly Bound[] = [], b: readonly Bound[] = []): Bound[] {
+    return a.flatMap((x) => {
+        const y = b.find((z) => z.arr === x.arr);
+        return y ? [{ arr: x.arr, off: Math.max(x.off, y.off) }] : [];
+    });
+}
+
+const shift = (bs: readonly Bound[] | undefined, c: number): Bound[] => (bs ?? []).map((x) => ({ arr: x.arr, off: x.off + c }));
+
+/** Whether every value of `index` names an element of `arr`: whole, never NaN, from 0 to length - 1. */
+export function insideArray(index: Range, arr: ValueId): boolean {
+    return !index.frac && !index.nan && !index.undef && index.lo >= 0
+        && (index.bounds ?? []).some((b) => b.arr === arr && b.off <= -1);
 }
 
 export const TOP: Range = { lo: -Infinity, hi: Infinity, frac: true, nan: true, negz: true, undef: false };
@@ -46,16 +77,23 @@ function interval(lo: number, hi: number, rest: Partial<Range> = {}): Range {
 
 const empty = (r: Range): boolean => r.lo > r.hi;
 
+/** No value at all: what a join starts from. */
+const bottom = (r: Range): boolean => r.lo > r.hi && !r.nan && !r.undef && !r.negz && !r.frac;
+
 export function join(a: Range, b: Range): Range {
+    if (bottom(a)) return b;
+    if (bottom(b)) return a;
     return {
         lo: Math.min(a.lo, b.lo), hi: Math.max(a.hi, b.hi),
         frac: a.frac || b.frac, nan: a.nan || b.nan, negz: a.negz || b.negz, undef: a.undef || b.undef,
+        bounds: joinBounds(a.bounds, b.bounds),
     };
 }
 
 function same(a: Range, b: Range): boolean {
     return Object.is(a.lo, b.lo) && Object.is(a.hi, b.hi) && a.frac === b.frac && a.nan === b.nan
-        && a.negz === b.negz && a.undef === b.undef;
+        && a.negz === b.negz && a.undef === b.undef
+        && JSON.stringify(a.bounds ?? []) === JSON.stringify(b.bounds ?? []);
 }
 
 // --- one double outward --------------------------------------------------------
@@ -104,7 +142,15 @@ function add(a: Range, b: Range): Range {
         nan: a.nan || b.nan || (a.hi === Infinity && b.lo === -Infinity) || (a.lo === -Infinity && b.hi === Infinity),
         // -0 + -0 is the only sum that is -0.
         negz: a.negz && b.negz, undef: false,
+        // A bound moves with a whole constant added.
+        bounds: [...(constant(b) !== null ? shift(a.bounds, constant(b)!) : []),
+            ...(constant(a) !== null ? shift(b.bounds, constant(a)!) : [])],
     };
+}
+
+/** The one whole number a range is, or null. */
+function constant(r: Range): number | null {
+    return r.lo === r.hi && Number.isInteger(r.lo) && !r.nan && !r.undef ? r.lo : null;
 }
 
 function mul(a: Range, b: Range): Range {
@@ -199,7 +245,11 @@ function math(fn: MathFn, args: readonly Range[]): Range {
             const b = args[1]!;
             const pick = fn === 'min' ? Math.min : Math.max;
             if (empty(a) || empty(b)) return { ...NONE, nan: true };
-            return { lo: pick(a.lo, b.lo), hi: pick(a.hi, b.hi), frac: a.frac || b.frac, nan: a.nan || b.nan, negz: a.negz || b.negz, undef: false };
+            return {
+                lo: pick(a.lo, b.lo), hi: pick(a.hi, b.hi), frac: a.frac || b.frac, nan: a.nan || b.nan, negz: a.negz || b.negz, undef: false,
+                // The least is below each one's bound; the greatest below both.
+                bounds: fn === 'min' ? meetBounds(a.bounds, b.bounds) : joinBounds(a.bounds, b.bounds),
+            };
         }
         case 'imul': return INT32;
         case 'clz32': return interval(0, 32);
@@ -237,16 +287,24 @@ function narrowTo(v: Range, o: BinOp, w: Range, nan: boolean, undef: boolean): R
     // A whole-number v below 2.5 is at most 2.
     const whole = !v.frac;
     let { lo, hi } = v;
+    let bounds: readonly Bound[] = v.bounds ?? [];
     switch (o) {
-        case '<': hi = Math.min(hi, whole ? Math.ceil(w.hi) - 1 : nextDown(w.hi)); break;
-        case '<=': hi = Math.min(hi, whole ? Math.floor(w.hi) : w.hi); break;
+        case '<':
+            hi = Math.min(hi, whole ? Math.ceil(w.hi) - 1 : nextDown(w.hi));
+            // Below a whole bound, a whole number is at most one less.
+            if (whole) bounds = meetBounds(bounds, shift(w.bounds, -1));
+            break;
+        case '<=': hi = Math.min(hi, whole ? Math.floor(w.hi) : w.hi); bounds = meetBounds(bounds, w.bounds); break;
         case '>': lo = Math.max(lo, whole ? Math.floor(w.lo) + 1 : nextUp(w.lo)); break;
         case '>=': lo = Math.max(lo, whole ? Math.ceil(w.lo) : w.lo); break;
         case '==':
-            return { lo: Math.max(lo, w.lo), hi: Math.min(hi, w.hi), frac: v.frac && w.frac, nan, negz: v.negz && mayZero(w), undef };
+            return {
+                lo: Math.max(lo, w.lo), hi: Math.min(hi, w.hi), frac: v.frac && w.frac, nan, negz: v.negz && mayZero(w), undef,
+                bounds: meetBounds(v.bounds, w.bounds),
+            };
         default: return v;
     }
-    return { ...v, lo, hi, nan, undef };
+    return { ...v, lo, hi, nan, undef, bounds };
 }
 
 // --- the analysis ---------------------------------------------------------------
@@ -264,7 +322,9 @@ const WIDEN = [-(2 ** 53), -4294967296, -2147483648, -1, 0, 1, 2147483647, 42949
 function widen(old: Range, now: Range): Range {
     const lo = now.lo < old.lo ? ([...WIDEN].reverse().find((t) => t <= now.lo) ?? -Infinity) : now.lo;
     const hi = now.hi > old.hi ? (WIDEN.find((t) => t >= now.hi) ?? Infinity) : now.hi;
-    return { ...now, lo, hi };
+    // A bound whose offset grew is dropped, so the offsets cannot climb for ever.
+    const bounds = (now.bounds ?? []).filter((b) => (old.bounds ?? []).some((o) => o.arr === b.arr && o.off >= b.off));
+    return { ...now, lo, hi, bounds };
 }
 
 /**
@@ -307,7 +367,7 @@ export function analyzeRanges(
             case 'dead': return NONE;
             case 'neg': return neg(a[0]!);
             case 'not': return NONE;
-            case 'len': return interval(0, 4294967295);
+            case 'len': return interval(0, 4294967295, { bounds: [{ arr: i.args[0]!, off: 0 }] });
             case 'bin':
                 switch (i.bin) {
                     case '+': return add(a[0]!, a[1]!);

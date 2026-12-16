@@ -59,6 +59,17 @@ export interface SsaFn {
     readonly values: readonly SsaInst[];
     /** The `===`/`!==` comparisons, by the value each defines. */
     readonly equalities: readonly ValueId[];
+    /** The values each EIR expression made: one per place it was lowered, a step copied before a `continue` twice. */
+    readonly exprs: ReadonlyMap<Expr, readonly ValueId[]>;
+    /** Every value each EIR local held. */
+    readonly locals: ReadonlyMap<number, readonly ValueId[]>;
+    /** The `store` each EIR store statement made, one per place it was lowered. */
+    readonly stores: ReadonlyMap<Stmt, readonly ValueId[]>;
+}
+
+function note<K>(m: Map<K, ValueId[]>, k: K, v: ValueId): void {
+    const list = m.get(k);
+    if (!list) m.set(k, [v]); else if (!list.includes(v)) list.push(v);
 }
 
 const BOOL: EirType = { k: 'bool' };
@@ -122,12 +133,17 @@ class Builder {
     // --- Braun et al.: variables, phis, sealing ---------------------------------
 
     private write(v: number, b: number, value: ValueId): void {
+        note(this.localValues, v, value);
         let m = this.defs.get(v);
         if (!m) this.defs.set(v, (m = new Map()));
         m.set(b, value);
     }
 
     private read(v: number, b: number): ValueId {
+        // An array is a parameter nothing reassigns: one value everywhere, so a
+        // length and an index name the same array wherever they are read.
+        const array = this.arrays.get(v);
+        if (array !== undefined) return array;
         const local = this.defs.get(v)?.get(b);
         if (local !== undefined) return local;
         return this.readRecursive(v, b);
@@ -174,6 +190,12 @@ class Builder {
     }
 
     expr(e: Expr): ValueId {
+        const v = this.lower(e);
+        note(this.exprValues, e, v);
+        return v;
+    }
+
+    private lower(e: Expr): ValueId {
         switch (e.e) {
             case 'const': return this.emit({ op: 'const', value: e.value, args: [] }, e.type);
             case 'str': throw new Error('ssa: strings are not in the language layer');
@@ -302,7 +324,7 @@ class Builder {
                 const arr = this.place(s.arr);
                 const i = this.expr(s.index);
                 const v = this.expr(s.value);
-                this.emit({ op: 'store', elem: this.elemOf(s.arr), args: [arr, i, v] }, { k: 'void' });
+                note(this.storeValues, s, this.emit({ op: 'store', elem: this.elemOf(s.arr), args: [arr, i, v] }, { k: 'void' }));
                 break;
             }
             case 'do': this.expr(s.value); break;
@@ -379,15 +401,23 @@ class Builder {
             blocks: this.blocks,
             values: this.values,
             equalities: this.equalities,
+            exprs: this.exprValues,
+            locals: this.localValues,
+            stores: this.storeValues,
         };
     }
 
     paramIds: ValueId[] = [];
+    private readonly arrays = new Map<number, ValueId>();
+    private readonly exprValues = new Map<Expr, ValueId[]>();
+    private readonly localValues = new Map<number, ValueId[]>();
+    private readonly storeValues = new Map<Stmt, ValueId[]>();
 
     params(): void {
         this.paramIds = this.fn.params.map((p, i) => {
             const id = this.emit({ op: 'param', index: i, args: [] }, p.type);
             this.write(p.id, this.cur, id);
+            if (p.type.k === 'array') this.arrays.set(p.id, id);
             return id;
         });
     }

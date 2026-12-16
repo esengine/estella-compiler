@@ -44,10 +44,17 @@ function unsound(lowered: ModuleLowering, calls: number, seed: number): string[]
         for (const args of tuples(f.params.map((p) => p.type))) {
             const shown = encode(args);
             const copy = args.map((a): FnArg => (isArray(a) ? a.slice() : typeof a === 'object' ? structuredClone(a) : a));
+            // An array's length as each function sees its array values: they are parameters.
+            const lengths = new Map<string, number>();
             runSsa(ssa, name, copy, (fn, inst, value, undef) => {
+                if (inst.type.k === 'array') lengths.set(`${fn.name}:${inst.id}`, (value as ArrayLike<number>).length);
                 if (inst.type.k !== 'f64' || typeof value !== 'number' || wrong.length >= 5) return;
                 const r = ranges.get(fn.name)!.of(inst.id);
-                const why = outside(value, undef, r);
+                let why = outside(value, undef, r);
+                for (const bd of r.bounds ?? []) {
+                    const len = lengths.get(`${fn.name}:${bd.arr}`);
+                    if (!why && len !== undefined && !Number.isNaN(value) && value > len + bd.off) why = `above length + ${bd.off} (${len})`;
+                }
                 if (why) wrong.push(`${fn.name} %${inst.id} (${inst.op}${'bin' in inst ? ` ${inst.bin}` : ''}${'fn' in inst ? ` ${inst.fn}` : ''}) = ${value}: ${why}; in ${name}(${shown})`);
             });
         }
@@ -80,6 +87,8 @@ describe('range analysis', () => {
         const r = analyzeModule(new Map([['count', f]])).get('count')!;
         // The pi of i in the body: from 0, whole, never NaN or -0, below 2^32 - 1.
         const pis = f.values.filter((v) => v.op === 'pi' && (v as { truth: boolean }).truth).map((v) => r.of(v.id));
-        expect(pis).toContainEqual({ lo: 0, hi: 4294967294, frac: false, nan: false, negz: false, undef: false });
+        // ...and at most a.length - 1: every a[i] in the body is inside the array.
+        const arr = f.params[0]!;
+        expect(pis).toContainEqual({ lo: 0, hi: 4294967294, frac: false, nan: false, negz: false, undef: false, bounds: [{ arr, off: -1 }] });
     });
 });
