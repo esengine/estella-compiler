@@ -45,12 +45,39 @@ export type EirType =
     /** Something a system APPENDS to: the command queue, or one event's writer. */
     | { readonly k: 'channel'; readonly name: string; readonly channel: 'commands' | 'event' }
     /** `EventReader(E)`: this frame's payloads of one event, walked like rows. */
-    | { readonly k: 'events'; readonly name: string };
+    | { readonly k: 'events'; readonly name: string }
+    /** A typed array the caller owns, passed by reference: its memory and length. */
+    | { readonly k: 'array'; readonly elem: ArrayElem }
+    /**
+     * An object of a fixed shape, held by reference as JS holds it: a local or
+     * a parameter is the object, not a copy. `name` is the shape's, one per
+     * distinct set of fields (`StructDef`), so two interfaces with the same
+     * fields are one type, as TypeScript's structural typing has it.
+     */
+    | { readonly k: 'struct'; readonly name: string }
+    /** What a function that returns nothing returns; never a value's type. */
+    | { readonly k: 'void' };
+
+/** A fixed object shape: its fields, each a number, a boolean or another shape. */
+export interface StructDef {
+    readonly name: string;
+    readonly fields: readonly (readonly [string, EirType])[];
+}
+
+/** A typed array's element type, one per JS typed array constructor of numbers. */
+export type ArrayElem = 'f64' | 'f32' | 'i32' | 'u32' | 'i16' | 'u16' | 'i8' | 'u8' | 'u8c';
+
+/** The constructor each element type is, by name. */
+export const ARRAY_CTORS: Readonly<Record<string, ArrayElem>> = {
+    Float64Array: 'f64', Float32Array: 'f32', Int32Array: 'i32', Uint32Array: 'u32', Int16Array: 'i16',
+    Uint16Array: 'u16', Int8Array: 'i8', Uint8Array: 'u8', Uint8ClampedArray: 'u8c',
+};
 
 export const F64: EirType = { k: 'f64' };
 export const BOOL: EirType = { k: 'bool' };
 export const STR: EirType = { k: 'str' };
 export const ENTITY: EirType = { k: 'entity' };
+export const VOID: EirType = { k: 'void' };
 
 /** One component a query asks for, and whether the system may write it. */
 export interface QueryArg {
@@ -58,7 +85,17 @@ export interface QueryArg {
     readonly mut: boolean;
 }
 
-export type BinOp = '+' | '-' | '*' | '/' | '%' | '<' | '<=' | '>' | '>=' | '==' | '!=';
+export type BinOp = '+' | '-' | '*' | '/' | '%' | '<' | '<=' | '>' | '>=' | '==' | '!='
+    | BitOp;
+
+/**
+ * JS's integer operators: each operand through ToInt32 (ToUint32 for `>>>`'s
+ * result), the shift count masked to five bits, the result a number again.
+ * `~x` lowers as `x ^ -1`, which is the same 32 bits.
+ */
+export type BitOp = '|' | '&' | '^' | '<<' | '>>' | '>>>';
+
+export const BIT_OPS: ReadonlySet<BinOp> = new Set<BinOp>(['|', '&', '^', '<<', '>>', '>>>']);
 
 /**
  * A place a value can be read from or written to. `Field` addresses a component
@@ -98,7 +135,21 @@ export type Expr =
      */
     | { readonly e: 'svc'; readonly base: Place; readonly method: string; readonly key: string | number; readonly type: EirType }
     /** A call. One node, parameterised by target — as `emit` is by record. */
-    | { readonly e: 'call'; readonly target: CallTarget; readonly args: readonly Expr[]; readonly type: EirType };
+    | { readonly e: 'call'; readonly target: CallTarget; readonly args: readonly Expr[]; readonly type: EirType }
+    /**
+     * `a[i]`: the element as a number, or NaN where JS gives undefined — an
+     * index that is not a whole number in `[0, length)`. The two are the same
+     * in arithmetic; a function that returns one returns NaN.
+     */
+    | { readonly e: 'index'; readonly arr: Place; readonly index: Expr; readonly type: EirType }
+    | { readonly e: 'len'; readonly arr: Place; readonly type: EirType }
+    /**
+     * `{ x: a, y: b }`, every field of its shape given, in the shape's order: a
+     * new object. Only where nothing else can hold it yet — a `const`'s value,
+     * a `return`, a field of another literal — so a copy and the object are
+     * the same thing.
+     */
+    | { readonly e: 'object'; readonly fields: readonly (readonly [string, Expr])[]; readonly type: EirType };
 
 export type CallTarget =
     /** Only the Math operations ECMAScript specifies exactly. */
@@ -123,6 +174,8 @@ export const MATH_FNS = {
     abs: 1, floor: 1, ceil: 1, round: 1, trunc: 1, sqrt: 1, sign: 1,
     min: 2, max: 2,
     sin: 1, cos: 1,
+    // Exact by their definitions: 32-bit multiply, leading zeros, nearest float.
+    imul: 2, clz32: 1, fround: 1,
 } as const;
 
 /**
@@ -146,7 +199,15 @@ export type Stmt =
         readonly binds: readonly number[];
         readonly body: readonly Stmt[];
     }
+    /** `while (cond) body`; a `for` is one, its step written at the end of the
+     *  body and before each `continue` in it, so `continue` needs no target. */
+    | { readonly s: 'while'; readonly cond: Expr; readonly body: readonly Stmt[] }
     | { readonly s: 'assign'; readonly target: Place; readonly value: Expr }
+    /** A call made for what it does, its result dropped. */
+    | { readonly s: 'do'; readonly value: Expr }
+    /** `a[i] = v`: converted as the array's constructor converts; an index
+     *  outside it is no write at all, as in JS. */
+    | { readonly s: 'store'; readonly arr: Place; readonly index: Expr; readonly value: Expr }
     /** `value` is null for a SYSTEM's early exit; a module function returns one. */
     | { readonly s: 'return'; readonly value: Expr | null }
     /** Only inside a row loop, where they mean the next row and no more rows. */
@@ -297,6 +358,8 @@ export function typeName(t: EirType): string {
         case 'res': return `res<${t.name}>`;
         case 'service': return `service<${t.name}>`;
         case 'channel': return `channel<${t.name}>`;
+        case 'array': return `array<${t.elem}>`;
+        case 'struct': return `struct<${t.name}>`;
         case 'query': return `query<${t.args.map((a) => (a.mut ? `mut ${a.comp}` : a.comp)).join(', ')}>`;
         default: return t.k;
     }
@@ -312,6 +375,9 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'const': return String(e.value);
         case 'str': return JSON.stringify(e.value);
         case 'read': return placeName(e.place, locals);
+        case 'index': return `${placeName(e.arr, locals)}[${exprText(e.index, locals)}]`;
+        case 'len': return `${placeName(e.arr, locals)}.length`;
+        case 'object': return `{ ${e.fields.map(([k, v]) => `${k}: ${exprText(v, locals)}`).join(', ')} }`;
         case 'bin':
         case 'logic': return `(${exprText(e.l, locals)} ${e.op} ${exprText(e.r, locals)})`;
         case 'neg': return `-${exprText(e.v, locals)}`;
@@ -338,12 +404,19 @@ function stmtText(s: Stmt, locals: ReadonlyMap<number, Local>, indent: string): 
         }
         case 'assign':
             return [`${indent}${placeName(s.target, locals)} = ${exprText(s.value, locals)}`];
+        case 'do':
+            return [`${indent}${exprText(s.value, locals)}`];
+        case 'store':
+            return [`${indent}${placeName(s.arr, locals)}[${exprText(s.index, locals)}] = ${exprText(s.value, locals)}`];
         case 'let':
             return [`${indent}let ${locals.get(s.id)?.name ?? `%${s.id}`} = ${exprText(s.value, locals)}`];
         case 'random':
             return [`${indent}let ${locals.get(s.id)?.name ?? `%${s.id}`} = random(${placeName(s.state, locals)})`];
         case 'return':
             return [s.value ? `${indent}return ${exprText(s.value, locals)}` : `${indent}return`];
+        case 'while':
+            return [`${indent}while ${exprText(s.cond, locals)} {`,
+                ...s.body.flatMap((b) => stmtText(b, locals, `${indent}  `)), `${indent}}`];
         case 'continue': return [`${indent}continue`];
         case 'break': return [`${indent}break`];
         case 'emit':

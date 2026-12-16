@@ -29,13 +29,21 @@ import ts from 'typescript';
 import { engine, withAnyEngine } from './engine';
 import { moduleStateOf, type ModuleState } from './moduleState';
 import {
-    BOOL, ENTITY, F64, HOST_ENC, STR,
+    BOOL, ENTITY, F64, HOST_ENC, STR, VOID,
     type CompShape, type EirModule, type EirSystem, type EirType,
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
-    type MathFn, typeName,
+    type MathFn, typeName, ARRAY_CTORS, type StructDef,
 } from './eir';
+
+/** How a module function's types are read: through the checker, objects included. */
+export interface ModuleTypes {
+    readonly checker: ts.TypeChecker;
+    /** The EIR type of a TS type, registering an object shape the first time; null when there is none. */
+    of(t: ts.Type): EirType | null;
+    readonly structs: ReadonlyMap<string, StructDef>;
+}
 
 export interface Diagnostic {
     readonly file: string;
@@ -127,11 +135,18 @@ const BIN_OPS: ReadonlyMap<ts.SyntaxKind, BinOp> = new Map([
     [ts.SyntaxKind.LessThanToken, '<'], [ts.SyntaxKind.LessThanEqualsToken, '<='],
     [ts.SyntaxKind.GreaterThanToken, '>'], [ts.SyntaxKind.GreaterThanEqualsToken, '>='],
     [ts.SyntaxKind.EqualsEqualsEqualsToken, '=='], [ts.SyntaxKind.ExclamationEqualsEqualsToken, '!='],
+    [ts.SyntaxKind.BarToken, '|'], [ts.SyntaxKind.AmpersandToken, '&'], [ts.SyntaxKind.CaretToken, '^'],
+    [ts.SyntaxKind.LessThanLessThanToken, '<<'], [ts.SyntaxKind.GreaterThanGreaterThanToken, '>>'],
+    [ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken, '>>>'],
 ] as const);
 
 const COMPOUND: ReadonlyMap<ts.SyntaxKind, BinOp> = new Map([
     [ts.SyntaxKind.PlusEqualsToken, '+'], [ts.SyntaxKind.MinusEqualsToken, '-'],
     [ts.SyntaxKind.AsteriskEqualsToken, '*'], [ts.SyntaxKind.SlashEqualsToken, '/'],
+    [ts.SyntaxKind.PercentEqualsToken, '%'],
+    [ts.SyntaxKind.BarEqualsToken, '|'], [ts.SyntaxKind.AmpersandEqualsToken, '&'], [ts.SyntaxKind.CaretEqualsToken, '^'],
+    [ts.SyntaxKind.LessThanLessThanEqualsToken, '<<'], [ts.SyntaxKind.GreaterThanGreaterThanEqualsToken, '>>'],
+    [ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken, '>>>'],
 ] as const);
 
 const LOGIC_OPS: ReadonlyMap<ts.SyntaxKind, LogicOp> = new Map([
@@ -214,6 +229,11 @@ function constValue(node: ts.Expression, named: (name: string) => ConstValue | n
 function annotatedType(node: ts.TypeNode): EirType | null {
     if (node.kind === ts.SyntaxKind.NumberKeyword) return F64;
     if (node.kind === ts.SyntaxKind.BooleanKeyword) return BOOL;
+    // `Float64Array`, and `Float64Array<ArrayBuffer>` as newer lib files spell it.
+    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
+        const elem = ARRAY_CTORS[node.typeName.text];
+        if (elem) return { k: 'array', elem };
+    }
     return null;
 }
 
@@ -226,10 +246,25 @@ function literalKey(node: ts.Expression | undefined): string | number | null {
 }
 
 /** Whether any place in `tree` is rooted in local `id`. */
-/** Whether every path through `stmts` ends at a `return`. */
+const TRUE: Expr = { e: 'const', value: true, type: BOOL };
+
+function structOnly(t: EirType | null): EirType | null {
+    return t && t.k === 'struct' ? t : null;
+}
+
+/**
+ * Whether every path through `stmts` ends at a `return`. A loop whose test is
+ * `true` and that nothing breaks out of ends only by returning, or never.
+ */
 function alwaysReturns(stmts: readonly Stmt[]): boolean {
     return stmts.some((st) => st.s === 'return'
-        || (st.s === 'if' && alwaysReturns(st.then) && alwaysReturns(st.otherwise)));
+        || (st.s === 'if' && alwaysReturns(st.then) && alwaysReturns(st.otherwise))
+        || (st.s === 'while' && st.cond.e === 'const' && st.cond.value === true && !breaks(st.body)));
+}
+
+/** Whether a `break` in `stmts` leaves the loop they are the body of. */
+function breaks(stmts: readonly Stmt[]): boolean {
+    return stmts.some((st) => st.s === 'break' || (st.s === 'if' && (breaks(st.then) || breaks(st.otherwise))));
 }
 
 function mentions(tree: unknown, id: number): boolean {
@@ -313,6 +348,13 @@ class SystemLowerer {
     /** The type a whole-bodied function returns (`lowerBody`); null in a system,
      *  whose `return` leaves it with no value. */
     private fnReturn: EirType | null = null;
+    /** For each loop being lowered, innermost last: the statements a `continue`
+     *  runs before it goes — a `for`'s step, a `do`'s test, nothing for the rest. */
+    private readonly loopSteps: (readonly Stmt[])[] = [];
+    /** Set in a module function: objects of a fixed shape, read through the checker. */
+    types: ModuleTypes | null = null;
+    /** Object locals that hold an object this function made: what it may return. */
+    private readonly fresh = new Set<number>();
 
     constructor(
         private readonly comps: Map<string, CompShape>,
@@ -394,7 +436,7 @@ class SystemLowerer {
             ? this.scoped(() => body.statements.flatMap((st) => this.stmt(st)))
             : [this.returnOf(body)];
         // C has no `undefined` to fall off the end with, and JS would return one.
-        if (!alwaysReturns(stmts)) {
+        if (ret.k !== 'void' && !alwaysReturns(stmts)) {
             throw new NotInSubset(body, `'${name}' can reach its end without returning a ${typeName(ret)}`);
         }
         const paramIds = new Set(bound.map((b) => b.id));
@@ -402,7 +444,19 @@ class SystemLowerer {
     }
 
     private returnOf(node: ts.Expression): Stmt {
-        const value = this.expr(node);
+        const want = this.fnReturn!;
+        const value = want.k === 'struct' ? this.freshExpr(node) : this.expr(node);
+        if (want.k === 'struct') {
+            if (value.type.k !== 'struct' || value.type.name !== want.name) {
+                throw new NotInSubset(node, `returns a ${typeName(value.type)} where ${typeName(want)} is declared`);
+            }
+            // The caller gets a copy, which is the object only if nothing else
+            // can reach it: one this function made, not one it was handed.
+            if (!this.isFresh(value)) {
+                throw new NotInSubset(node, 'a function returns an object it made, not one it was given or a part of one');
+            }
+            return { s: 'return', value };
+        }
         if (value.type.k !== this.fnReturn!.k) {
             throw new NotInSubset(node, `returns a ${typeName(value.type)} where ${typeName(this.fnReturn!)} is declared`);
         }
@@ -415,8 +469,12 @@ class SystemLowerer {
             if (!p.type) {
                 throw new NotInSubset(p, `parameter '${p.name.text}' needs a type annotation`);
             }
-            const t = annotatedType(p.type);
-            if (!t) throw new NotInSubset(p.type, 'a parameter must be annotated number or boolean');
+            const t = annotatedType(p.type)
+                ?? (this.types ? structOnly(this.types.of(this.types.checker.getTypeAtLocation(p))) : null);
+            if (!t) {
+                throw new NotInSubset(p.type, `a parameter must be annotated number, boolean${this.types
+                    ? ', a typed array or an object of numbers and booleans' : ' or a typed array'}`);
+            }
             return this.define(p.name.text, t);
         });
     }
@@ -648,17 +706,35 @@ class SystemLowerer {
     }
 
     private stmtBody(node: ts.Statement): Stmt[] {
-        if (ts.isForOfStatement(node)) return [this.rowLoop(node)];
+        if (ts.isForOfStatement(node)) return [this.inLoop([], () => this.rowLoop(node))];
+        if (ts.isForStatement(node)) return this.forLoop(node);
+        if (ts.isWhileStatement(node)) {
+            const cond = this.loopCond(node.expression);
+            return [{ s: 'while', cond, body: this.inLoop([], () => this.scoped(() => this.stmt(node.statement))) }];
+        }
+        if (ts.isDoStatement(node)) {
+            // The test after the body, as a break out of an endless loop; a
+            // `continue` takes the test too, as JS's goes to it.
+            const cond = this.loopCond(node.expression);
+            const test: Stmt = { s: 'if', cond: { e: 'not', v: cond, type: BOOL }, then: [{ s: 'break' }], otherwise: [] };
+            const body = this.inLoop([test], () => this.scoped(() => this.stmt(node.statement)));
+            return [{ s: 'while', cond: TRUE, body: [...body, test] }];
+        }
         if (ts.isExpressionStatement(node)) {
             if (ts.isCallExpression(node.expression)) return this.callStmt(node.expression);
             return this.assignment(node.expression);
         }
         if (ts.isBlock(node)) return this.scoped(() => node.statements.flatMap((s) => this.stmt(s)));
-        if (ts.isVariableStatement(node)) return this.declarations(node);
+        if (ts.isVariableStatement(node)) return this.declarations(node.declarationList);
+        if (ts.isEmptyStatement(node)) return [];
         if (ts.isIfStatement(node)) return [this.ifStmt(node)];
         // A bare `return` leaves the SYSTEM; one with a value belongs to a
         // module function, which `fn()` lowers on its own.
         if (ts.isReturnStatement(node)) {
+            if (this.fnReturn?.k === 'void') {
+                if (node.expression) throw new NotInSubset(node, 'a function that returns nothing returns no value');
+                return [{ s: 'return', value: null }];
+            }
             if (this.fnReturn) {
                 if (!node.expression) throw new NotInSubset(node, `a return needs a ${typeName(this.fnReturn)}`);
                 return [this.returnOf(node.expression)];
@@ -668,7 +744,7 @@ class SystemLowerer {
         }
         if (ts.isContinueStatement(node)) {
             if (node.label) throw new NotInSubset(node, 'a labelled continue is not lowered');
-            return [{ s: 'continue' }];
+            return [...(this.loopSteps[this.loopSteps.length - 1] ?? []), { s: 'continue' }];
         }
         if (ts.isBreakStatement(node)) {
             if (node.label) throw new NotInSubset(node, 'a labelled break is not lowered');
@@ -678,11 +754,19 @@ class SystemLowerer {
     }
 
     /** `const x = expr` — the local takes the initializer's type; there is none to declare. */
-    private declarations(node: ts.VariableStatement): Stmt[] {
-        return node.declarationList.declarations.map((d) => {
+    private declarations(list: ts.VariableDeclarationList): Stmt[] {
+        return list.declarations.map((d) => {
             if (!ts.isIdentifier(d.name)) throw new NotInSubset(d, 'a declaration must bind a plain name');
             if (!d.initializer) throw new NotInSubset(d, 'a local must be initialized where it is declared');
-            const value = this.expr(d.initializer);
+            const value = this.freshExpr(d.initializer);
+            if (value.type.k === 'struct') {
+                // A `let` could be pointed at another object later, and one made
+                // in a loop would then outlive the pass that made it.
+                if (!(list.flags & ts.NodeFlags.Const)) throw new NotInSubset(d, 'an object is held by a const, not a let');
+                const local = this.define(d.name.text, value.type);
+                if (this.isFresh(value)) this.fresh.add(local.id);
+                return { s: 'let', id: local.id, value } as Stmt;
+            }
             // A string local holds an id, which nothing can drop while the
             // system runs; only storing it into a field is a copy.
             if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str') {
@@ -692,6 +776,48 @@ class SystemLowerer {
             }
             return { s: 'let', id: this.define(d.name.text, value.type).id, value } as Stmt;
         });
+    }
+
+    /** Lower `fn` as the body of a loop whose `continue` runs `step` first. */
+    private inLoop<T>(step: readonly Stmt[], fn: () => T): T {
+        this.loopSteps.push(step);
+        try { return fn(); } finally { this.loopSteps.pop(); }
+    }
+
+    /**
+     * A loop's test, evaluated on every pass. A random draw in it would be taken
+     * once, before the loop, the way a statement's draws are; so there is none.
+     */
+    private loopCond(node: ts.Expression): Expr {
+        const before = this.pending?.length ?? 0;
+        const cond = this.expr(node);
+        if ((this.pending?.length ?? 0) !== before) {
+            throw new NotInSubset(node, 'Math.random in a loop condition: draw it into a local inside the loop');
+        }
+        if (cond.type.k !== 'bool') throw new NotInSubset(node, 'a loop condition must be a boolean');
+        return cond;
+    }
+
+    /** `for (init; cond; step) body`, as `init; while (cond) { body; step }`. */
+    private forLoop(node: ts.ForStatement): Stmt[] {
+        return this.scoped(() => {
+            const init = node.initializer === undefined ? []
+                : ts.isVariableDeclarationList(node.initializer) ? this.declarations(node.initializer)
+                    : this.exprStmt(node.initializer);
+            const cond = node.condition ? this.loopCond(node.condition) : TRUE;
+            const step = node.incrementor ? this.exprStmt(node.incrementor) : [];
+            const body = this.inLoop(step, () => this.scoped(() => this.stmt(node.statement)));
+            return [...init, { s: 'while', cond, body: [...body, ...step] } as Stmt];
+        });
+    }
+
+    /** An expression run for its effect: `i++, j--` is two of them. */
+    private exprStmt(node: ts.Expression): Stmt[] {
+        if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+            return [...this.exprStmt(node.left), ...this.exprStmt(node.right)];
+        }
+        if (ts.isCallExpression(node)) return this.callStmt(node);
+        return this.assignment(node);
     }
 
     private ifStmt(node: ts.IfStatement): Stmt {
@@ -769,6 +895,13 @@ class SystemLowerer {
      */
     private callStmt(node: ts.CallExpression): Stmt[] {
         const callee = node.expression;
+        // A module function called for what it does: its result, if any, dropped.
+        if (this.types && ts.isIdentifier(callee) && this.fns.has(callee.text)) {
+            const value = this.mathCall(node, true);
+            // An object it makes still needs somewhere to be made.
+            if (value.type.k === 'struct') return [{ s: 'let', id: this.define(`%dropped${this.locals.length}`, value.type).id, value }];
+            return [{ s: 'do', value }];
+        }
         if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
             && callee.name.text === 'modify') {
             const target = this.tryLookup(callee.expression.text);
@@ -992,6 +1125,8 @@ class SystemLowerer {
     }
 
     private assignment(node: ts.Expression): Stmt[] {
+        const store = this.elementWrite(node);
+        if (store) return [store];
         // `x++` as a statement: its value is unused, so prefix and postfix are
         // the same write, `x = x + 1`.
         if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
@@ -1016,6 +1151,111 @@ class SystemLowerer {
         return [this.plainAssignment(node)];
     }
 
+    /**
+     * An expression where a new object may stand: a `const`'s value or a return.
+     * Anywhere else a literal or a call that makes an object is refused, as
+     * there is nowhere for the object to live.
+     */
+    private freshExpr(node: ts.Expression): Expr {
+        while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) {
+            node = node.expression;
+        }
+        if (ts.isObjectLiteralExpression(node) && this.types) return this.objectLiteral(node);
+        if (ts.isCallExpression(node)) return this.mathCall(node, true);
+        return this.expr(node);
+    }
+
+    private isFresh(e: Expr): boolean {
+        return e.e === 'object' || (e.e === 'call' && e.type.k === 'struct')
+            || (e.e === 'read' && e.place.p === 'local' && this.fresh.has(e.place.id));
+    }
+
+    /** `{ x: a, y: b }` as a new object of its shape; each field holding an object is given a new one. */
+    private objectLiteral(node: ts.ObjectLiteralExpression): Expr {
+        const type = structOnly(this.types!.of(this.types!.checker.getTypeAtLocation(node)));
+        if (!type || type.k !== 'struct') {
+            throw new NotInSubset(node, 'an object literal must be of numbers, booleans and such objects', 'permanent');
+        }
+        const def = this.types!.structs.get(type.name)!;
+        const given = new Map<string, Expr>();
+        // In the order written, as JS evaluates them; then in the shape's order.
+        for (const prop of node.properties) {
+            const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : null;
+            if (!name || !(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) {
+                throw new NotInSubset(prop, 'an object literal field must be `name: value` or `name`');
+            }
+            const field = def.fields.find(([n]) => n === name);
+            if (!field) throw new NotInSubset(prop, `'${name}' is not a field of ${def.name}`);
+            const init = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+            let value: Expr;
+            if (field[1].k === 'struct') {
+                let inner: ts.Expression = init;
+                while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+                // Held by value inside this one: a shared object would be a copy.
+                if (!ts.isObjectLiteralExpression(inner)) {
+                    throw new NotInSubset(init, `field '${name}' holds an object, and is given a new one: \`{ ... }\``);
+                }
+                value = this.objectLiteral(inner);
+            } else {
+                value = this.expr(init);
+            }
+            if (value.type.k !== field[1].k || (value.type.k === 'struct' && field[1].k === 'struct' && value.type.name !== field[1].name)) {
+                throw new NotInSubset(init, `field '${name}' is a ${typeName(field[1])}, not a ${typeName(value.type)}`);
+            }
+            given.set(name, value);
+        }
+        const fields = def.fields.map(([n]): readonly [string, Expr] => {
+            const v = given.get(n);
+            if (!v) throw new NotInSubset(node, `the object literal leaves out '${n}'`);
+            return [n, v];
+        });
+        return { e: 'object', fields, type };
+    }
+
+    /** The typed array an expression names, as a place, or null when it names none. */
+    private arrayLocal(node: ts.Expression): Place | null {
+        while (ts.isParenthesizedExpression(node)) node = node.expression;
+        if (!ts.isIdentifier(node)) return null;
+        const l = this.tryLookup(node.text);
+        return l && l.type.k === 'array' ? { p: 'local', id: l.id } : null;
+    }
+
+    private arrayIndex(node: ts.ElementAccessExpression): Expr {
+        const index = this.expr(node.argumentExpression);
+        if (index.type.k !== 'f64') throw new NotInSubset(node.argumentExpression, 'an array index must be a number');
+        return index;
+    }
+
+    /** `a[i] = v`, `a[i] += v`, `a[i]++` — a store, or null when the target is no array element. */
+    private elementWrite(node: ts.Expression): Stmt | null {
+        const unary = (ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node))
+            && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken);
+        let target: ts.Expression | null = unary ? (node as ts.PrefixUnaryExpression).operand
+            : ts.isBinaryExpression(node) ? node.left : null;
+        while (target && ts.isParenthesizedExpression(target)) target = target.expression;
+        if (!target || !ts.isElementAccessExpression(target)) return null;
+        const arr = this.arrayLocal(target.expression);
+        if (!arr) return null;
+        const index = this.arrayIndex(target);
+        // Read back from the array, not from the value written: a store converts,
+        // so `a[i] += 1` on a Uint8Array at 255 reads 255 and stores 0.
+        const current: Expr = { e: 'index', arr, index, type: F64 };
+        let value: Expr;
+        if (unary) {
+            const op = (node as ts.PrefixUnaryExpression).operator === ts.SyntaxKind.PlusPlusToken ? '+' : '-';
+            value = { e: 'bin', op, l: current, r: { e: 'const', value: 1, type: F64 }, type: F64 };
+        } else {
+            const bin = node as ts.BinaryExpression;
+            const compound = COMPOUND.get(bin.operatorToken.kind);
+            const right = this.expr(bin.right);
+            if (right.type.k !== 'f64') throw new NotInSubset(bin.right, 'an array element is assigned a number');
+            if (compound) value = { e: 'bin', op: compound, l: current, r: right, type: F64 };
+            else if (bin.operatorToken.kind === ts.SyntaxKind.EqualsToken) value = right;
+            else throw new NotInSubset(node, `'${tokenText(bin.operatorToken.kind)}' is not an assignment this subset lowers`);
+        }
+        return { s: 'store', arr, index, value };
+    }
+
     private plainAssignment(node: ts.BinaryExpression): Stmt {
         const compound = COMPOUND.get(node.operatorToken.kind);
         const target = this.place(node.left);
@@ -1037,6 +1277,9 @@ class SystemLowerer {
         // declared shape has reached the IR verifier rather than being refused
         // here, which coverage.test.ts calls a frontend bug.
         const targetType = this.placeType(node.left);
+        if (targetType.k === 'struct' || targetType.k === 'array') {
+            throw new NotInSubset(node, `${targetType.k === 'struct' ? 'an object' : 'an array'} is not replaced whole; assign its fields`);
+        }
         const value = this.expr(node.right);
         if (targetType.k === 'str' && target.p === 'field' && !isLiteralString(value)) {
             throw new NotInSubset(node, 'a string field is assigned something other than a literal; '
@@ -1180,6 +1423,16 @@ class SystemLowerer {
             if (!f) throw new NotInSubset(node, `resource '${base.type.name}' has no field '${key}'`);
             return this.leafType(node, `${base.type.name}.${key}`, f);
         }
+        if (base.type.k === 'struct' && this.types) {
+            let t: EirType = base.type;
+            for (const key of place.path) {
+                const def: StructDef | undefined = t.k === 'struct' ? this.types.structs.get(t.name) : undefined;
+                const field: readonly [string, EirType] | undefined = def?.fields.find(([n]) => n === key);
+                if (!field) throw new NotInSubset(node, `'${base.name}' has no field '${place.path.join('.')}'`);
+                t = field[1];
+            }
+            return t;
+        }
         throw new NotInSubset(node, `'${base.name}' has no fields to read`);
     }
 
@@ -1204,7 +1457,7 @@ class SystemLowerer {
      * backend and the interpreter would be free to disagree — and a pixel gate
      * would go red on trig rather than on a bug.
      */
-    private mathCall(node: ts.CallExpression): Expr {
+    private mathCall(node: ts.CallExpression, fresh = false): Expr {
         const callee = node.expression;
         // A module-level pure function, called by name.
         if (ts.isIdentifier(callee)) {
@@ -1222,11 +1475,18 @@ class SystemLowerer {
             const args = node.arguments.map((a) => this.expr(a));
             args.forEach((a, i) => {
                 const want = target.params[i]!.type;
-                if (a.type.k !== want.k) {
+                if (a.type.k !== want.k || (a.type.k === 'array' && want.k === 'array' && a.type.elem !== want.elem)
+                    || (a.type.k === 'struct' && want.k === 'struct' && a.type.name !== want.name)) {
                     throw new NotInSubset(node.arguments[i]!,
-                        `${target.name} takes a ${want.k} here, not a ${a.type.k}`);
+                        `${target.name} takes a ${typeName(want)} here, not a ${typeName(a.type)}`);
                 }
             });
+            if (target.ret.k === 'void' && !fresh) {
+                throw new NotInSubset(node, `${target.name} returns nothing, so it is called as a statement`);
+            }
+            if (target.ret.k === 'struct' && !fresh) {
+                throw new NotInSubset(node, `${target.name} makes an object, which stands only as a const's value or a return value`);
+            }
             return { e: 'call', target: { k: 'fn', name: target.name }, args, type: target.ret };
         }
         const receiver = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
@@ -1276,12 +1536,18 @@ class SystemLowerer {
                 `Math.${fn} is not exactly specified by ECMAScript, so a compiled build would be free to disagree with the interpreter`,
                 'permanent');
         }
-        if (node.arguments.length !== arity) {
+        const variadic = fn === 'min' || fn === 'max';
+        if (node.arguments.length !== arity && !(variadic && node.arguments.length >= 1)) {
             throw new NotInSubset(node, `Math.${fn} takes ${arity} argument(s), not ${node.arguments.length}`);
         }
         const args = node.arguments.map((a) => this.expr(a));
         for (const a of args) {
             if (a.type.k !== 'f64') throw new NotInSubset(node, `Math.${fn} takes numbers, not a ${a.type.k}`);
+        }
+        // Math.min(a, b, c) is min(min(a, b), c): NaN still wins, and -0 still
+        // beats +0, whichever pair meets first. One argument is itself.
+        if (variadic) {
+            return args.slice(1).reduce<Expr>((l, r) => ({ e: 'call', target: { k: 'math', fn }, args: [l, r], type: F64 }), args[0]!);
         }
         return { e: 'call', target: { k: 'math', fn }, args, type: F64 };
     }
@@ -1312,6 +1578,18 @@ class SystemLowerer {
 
     private expr(node: ts.Expression): Expr {
         if (ts.isParenthesizedExpression(node)) return this.expr(node.expression);
+        // Types only, gone at run time: `x!`, `x satisfies T`, and `x as T` when
+        // T is what x already lowers to — an `as` that changes it would be a lie
+        // C cannot tell.
+        if (ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) return this.expr(node.expression);
+        if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
+            const inner = this.expr(node.expression);
+            const said = annotatedType(node.type);
+            if (!said || said.k !== inner.type.k || (said.k === 'array' && inner.type.k === 'array' && said.elem !== inner.type.elem)) {
+                throw new NotInSubset(node, `'as' turns a ${typeName(inner.type)} into something else`);
+            }
+            return inner;
+        }
         if (ts.isNumericLiteral(node)) return { e: 'const', value: Number(node.text), type: F64 };
         if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return stringLiteral(node, node.text);
         if (node.kind === ts.SyntaxKind.TrueKeyword) return { e: 'const', value: true, type: BOOL };
@@ -1319,6 +1597,16 @@ class SystemLowerer {
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken) {
             const v = this.expr(node.operand);
             return { e: 'neg', v, type: v.type };
+        }
+        if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.TildeToken) {
+            const v = this.expr(node.operand);
+            if (v.type.k !== 'f64') throw new NotInSubset(node, `'~' applied to a ${v.type.k}`);
+            return { e: 'bin', op: '^', l: v, r: { e: 'const', value: -1, type: F64 }, type: F64 };
+        }
+        if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.PlusToken) {
+            const v = this.expr(node.operand);
+            if (v.type.k !== 'f64') throw new NotInSubset(node, `unary '+' applied to a ${v.type.k}`);
+            return v;
         }
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
             return { e: 'not', v: this.expr(node.operand), type: BOOL };
@@ -1333,6 +1621,11 @@ class SystemLowerer {
             const l = this.expr(node.left);
             const r = this.expr(node.right);
             if (l.type.k === 'str' || r.type.k === 'str') stringComparison(node, op, l, r);
+            for (const x of [l, r]) {
+                if (x.type.k === 'struct' || x.type.k === 'array') {
+                    throw new NotInSubset(node, `operator '${op}' applied to ${x.type.k === 'struct' ? 'an object' : 'an array'}`);
+                }
+            }
             const type = op === '<' || op === '<=' || op === '>' || op === '>=' || op === '==' || op === '!='
                 ? BOOL : F64;
             return { e: 'bin', op, l, r, type };
@@ -1345,9 +1638,23 @@ class SystemLowerer {
             if (then.type.k !== otherwise.type.k) {
                 throw new NotInSubset(node, 'the two arms of a ternary must have the same type');
             }
+            if (then.type.k === 'struct' || then.type.k === 'array') {
+                throw new NotInSubset(node, `a ternary choosing between two ${then.type.k === 'struct' ? 'objects' : 'arrays'}`);
+            }
             return { e: 'select', cond, then, otherwise, type: then.type };
         }
         if (ts.isCallExpression(node)) return this.mathCall(node);
+        if (ts.isObjectLiteralExpression(node) && this.types) {
+            throw new NotInSubset(node, 'a new object stands only as a const\'s value, a return value or a field of another new object');
+        }
+        if (ts.isElementAccessExpression(node)) {
+            const arr = this.arrayLocal(node.expression);
+            if (arr) return { e: 'index', arr, index: this.arrayIndex(node), type: F64 };
+        }
+        if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') {
+            const arr = this.arrayLocal(node.expression);
+            if (arr) return { e: 'len', arr, type: F64 };
+        }
         if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
             const folded = this.foldConst(node);
             if (folded) return folded;
@@ -1846,6 +2153,45 @@ export interface ModuleLowering {
     readonly exports: readonly string[];
     /** One per exported function that did not lower, saying why. */
     readonly diagnostics: readonly Diagnostic[];
+    /** The object shapes the functions use, by name. */
+    readonly structs: ReadonlyMap<string, StructDef>;
+}
+
+/**
+ * Types through the checker: numbers, booleans, and objects whose fields are
+ * those or such objects. Shapes are structural, as TypeScript's are: one
+ * StructDef per distinct set of fields, named after the first type seen with it.
+ */
+function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
+    const structs = new Map<string, StructDef>();
+    const byKey = new Map<string, string>();
+    const of = (t: ts.Type, depth = 0): EirType | null => {
+        if (t.flags & ts.TypeFlags.NumberLike) return F64;
+        if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
+        if (!(t.flags & ts.TypeFlags.Object) || depth > 8) return null;
+        if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return null;
+        const props = checker.getPropertiesOfType(t);
+        if (props.length === 0) return null;
+        const fields: (readonly [string, EirType])[] = [];
+        for (const p of props) {
+            if (p.flags & ts.SymbolFlags.Optional) return null;
+            const ft = of(checker.getTypeOfSymbol(p), depth + 1);
+            if (!ft) return null;
+            fields.push([p.name, ft]);
+        }
+        const key = fields.map(([n, ft]) => `${n}:${typeName(ft)}`).sort().join(';');
+        let name = byKey.get(key);
+        if (!name) {
+            const said = (t.aliasSymbol ?? t.getSymbol())?.name;
+            const base = said && /^[A-Za-z_][A-Za-z0-9_]*$/.test(said) ? said : 'Object';
+            name = base;
+            for (let n = 2; structs.has(name); n++) name = `${base}_${n}`;
+            byKey.set(key, name);
+            structs.set(name, { name, fields });
+        }
+        return { k: 'struct', name };
+    };
+    return { checker, structs, of: (t) => of(t) };
 }
 
 /**
@@ -1891,14 +2237,13 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
                 }
             }
         }
+        const types = moduleTypes(checker);
         // The checker answers the return type, so a function need not annotate it.
         const returnOf = (decl: ts.SignatureDeclaration): EirType | null => {
             const sig = checker.getSignatureFromDeclaration(decl);
             if (!sig) return null;
-            const flags = checker.getReturnTypeOfSignature(sig).flags;
-            if (flags & ts.TypeFlags.NumberLike) return F64;
-            if (flags & ts.TypeFlags.BooleanLike) return BOOL;
-            return null;
+            const rt = checker.getReturnTypeOfSignature(sig);
+            return rt.flags & ts.TypeFlags.Void ? VOID : types.of(rt);
         };
 
         const fns = new Map<string, EirFn>();
@@ -1911,10 +2256,14 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
             const left: Candidate[] = [];
             for (const c of pending) {
                 const ret = returnOf(c.decl);
-                if (!ret) { failures.set(c.name, 'a function must return a number or a boolean'); continue; }
+                if (!ret) {
+                    failures.set(c.name, 'a function must return a number, a boolean, an object of them, or nothing');
+                    continue;
+                }
                 try {
-                    fns.set(c.name, new SystemLowerer(new Map(), new Map(), consts, fns, failures)
-                        .lowerBody(c.name, c.params, c.body, ret));
+                    const lowerer = new SystemLowerer(new Map(), new Map(), consts, fns, failures);
+                    lowerer.types = types;
+                    fns.set(c.name, lowerer.lowerBody(c.name, c.params, c.body, ret));
                     failures.delete(c.name);
                     progress = true;
                 } catch (e) {
@@ -1931,7 +2280,10 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
                 file: c.sf.fileName, line: lineOf(c.sf, c.decl), kind: 'pending' as const, severity: 'note' as const,
                 message: `${c.name}: ${failures.get(c.name) ?? 'not lowered'}`,
             }));
-        return { fns, exports: candidates.filter((c) => c.exported && fns.has(c.name)).map((c) => c.name), diagnostics };
+        return {
+            fns, structs: types.structs, diagnostics,
+            exports: candidates.filter((c) => c.exported && fns.has(c.name)).map((c) => c.name),
+        };
     });
 }
 

@@ -91,14 +91,277 @@ export function nested(x: number, y: number): number {
     return r * 0.5;
 }
 
-/** Not in the language layer yet: a loop. */
 export function triangle(n: number): number {
     let s = 0;
-    for (let i = 0; i < n; i++) s += i;
+    for (let i = 0; i < n && i < 1000; i++) s += i;
     return s;
+}
+
+/** `continue` in a `for` still takes the step; `break` leaves at once. */
+export function skipping(n: number, skip: number, stop: number): number {
+    let s = 0;
+    for (let i = 0, j = 10; i < 50; i++, j--) {
+        if (i === skip) continue;
+        if (i === stop) break;
+        s = s * 0.5 + i * j;
+        if (s > n) continue;
+    }
+    return s;
+}
+
+/** Newton's square root, to a fixed tolerance. */
+export function newton(x: number): number {
+    if (!(x > 0) || x > 1e300) return x;
+    let g = x;
+    let steps = 0;
+    while (Math.abs(g * g - x) > x * 1e-12 && steps < 200) {
+        g = (g + x / g) / 2;
+        steps++;
+    }
+    return g;
+}
+
+/** `do` runs once before its test, and its `continue` goes to the test. */
+export function collatz(seed: number): number {
+    let n = Math.floor(Math.abs(seed)) % 1000 + 1;
+    let steps = 0;
+    do {
+        steps++;
+        if (n % 2 === 0) {
+            n = n / 2;
+            continue;
+        }
+        n = 3 * n + 1;
+    } while (n !== 1 && steps < 500);
+    return steps;
+}
+
+/** Ends only by returning: nothing breaks out of the loop. */
+export function firstAbove(x: number, limit: number): number {
+    let i = 0;
+    for (;;) {
+        if (i * i > limit || i > 100) return i + x;
+        i += 1;
+    }
+}
+
+export function nestedLoops(a: number, b: number): number {
+    let acc = 0;
+    for (let i = 0; i < 6; i++) {
+        let j = 0;
+        while (true) {
+            if (j >= i) break;
+            acc += a * i - b * j;
+            j++;
+        }
+        if (acc > 1e6) break;
+    }
+    return acc;
 }
 
 /** Not in the language layer: it returns a string. */
 export function label(): string {
     return 'x';
+}
+
+/** Every integer operator, on numbers that wrap, truncate and overflow. */
+export function bits(a: number, b: number): number {
+    return ((a | b) ^ (a & ~b)) + (a << b) - (a >> b) + (a >>> b) * 0.5 + (b | 0) - (~~a >>> 0);
+}
+
+export function shifts(a: number, n: number): number {
+    let x = a | 0;
+    x <<= n;
+    x >>= 3;
+    x ^= a;
+    x >>>= n & 7;
+    x |= 1;
+    x &= 0x7fff_ffff;
+    x %= 1000;
+    return x;
+}
+
+/** A 32-bit hash, the way JS code writes one. */
+export function hash(seed: number, n: number): number {
+    let h = 0x811c9dc5 ^ (seed | 0);
+    const count = (n >>> 0) % 64;
+    for (let i = 0; i < count; i++) {
+        h ^= i * 31 + (seed >>> (i & 15));
+        h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+}
+
+export function xorshift(state: number): number {
+    let x = state | 0;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return (x >>> 0) / 4294967296;
+}
+
+export function popcount(v: number): number {
+    let x = v >>> 0;
+    let c = 0;
+    while (x !== 0) {
+        x &= x - 1;
+        c++;
+    }
+    return c + Math.clz32(v) * 100;
+}
+
+export function narrow(x: number, y: number): number {
+    return Math.fround(x) * Math.fround(y) + Math.fround(x * 1e30);
+}
+
+export function sum(a: Float64Array): number {
+    let s = 0;
+    for (let i = 0; i < a.length; i++) s += a[i]!;
+    return s;
+}
+
+/** Writes through: the caller's array is what changed. */
+export function scale(a: Float32Array, k: number): number {
+    for (let i = 0; i < a.length; i++) a[i] = a[i]! * k;
+    return a.length;
+}
+
+/** Reads one past the end, which is undefined in JS and NaN here; neither is below `lo`. */
+export function raise(a: Int32Array, lo: number): number {
+    let n = 0;
+    for (let i = 0; i <= a.length; i++) {
+        if (a[i]! < lo) {
+            a[i] = lo;
+            n++;
+        }
+    }
+    return n;
+}
+
+/** Conversions on store, and stores that are no write: a negative and a fractional index. */
+export function bytes(a: Uint8Array, b: Uint8ClampedArray, v: number): number {
+    for (let i = 0; i < a.length; i++) a[i] = v * i;
+    for (let i = 0; i < b.length; i++) b[i] = v * i - 3.5;
+    a[-1] = 5;
+    a[1.5] = 7;
+    b[-0] = b[-0]! + 1;
+    return a[0]! + b[0]! + a[a.length - 1]!;
+}
+
+export function narrowInts(a: Int16Array, b: Uint16Array, c: Int8Array, d: Uint32Array, v: number): number {
+    const n = Math.min(a.length, b.length, c.length, d.length);
+    for (let i = 0; i < n; i++) {
+        a[i] = v * (i + 1);
+        b[i] = -v * i;
+        c[i] = c[i]! + 1;
+        d[i] = a[i]! * b[i]!;
+    }
+    return a[0]! - c[0]! + d[0]!;
+}
+
+function total(a: Float64Array, from: number): number {
+    let s = 0;
+    for (let i = from; i < a.length; i++) s += a[i]!;
+    return s;
+}
+
+/** Passes an array on to a function. */
+export function tail(a: Float64Array, b: Float64Array): number {
+    return total(a, 1) - total(b, 2);
+}
+
+/** In place, the way a kernel sorts. */
+export function insertionSort(a: Float64Array): number {
+    for (let i = 1; i < a.length; i++) {
+        const v = a[i]!;
+        let j = i - 1;
+        while (j >= 0 && a[j]! > v) {
+            a[j + 1] = a[j]!;
+            j--;
+        }
+        a[j + 1] = v;
+    }
+    return a.length > 0 ? a[0]! : -1;
+}
+
+export interface Vec {
+    x: number;
+    y: number;
+}
+
+interface Body {
+    pos: Vec;
+    vel: Vec;
+    mass: number;
+    alive: boolean;
+}
+
+export function length(v: Vec): number {
+    return Math.sqrt(v.x * v.x + v.y * v.y);
+}
+
+export function add(a: Vec, b: Vec): Vec {
+    return { x: a.x + b.x, y: a.y + b.y };
+}
+
+function scaled(v: Vec, k: number): Vec {
+    const r = { x: v.x * k, y: v.y * k };
+    return r;
+}
+
+/** Writes through to the caller's object, its nested ones included, and through an alias. */
+export function advance(b: Body, dt: number): number {
+    if (!b.alive) return 0;
+    const d = scaled(b.vel, dt);
+    b.pos.x += d.x;
+    b.pos.y = b.pos.y + d.y;
+    const p = b.pos;
+    p.x = p.x - b.mass * 0.001;
+    if (b.mass <= 1) b.alive = false;
+    return length(b.pos);
+}
+
+export function spawn(x: number, y: number, heavy: boolean): Body {
+    const b = { pos: { x, y }, vel: { x: -y, y: x }, mass: heavy ? 10 : 1, alive: true };
+    b.vel.x *= 0.5;
+    return b;
+}
+
+/** An object a call made, changed, then returned. */
+export function midpoint(a: Vec, b: Vec): Vec {
+    const s = add(a, b);
+    s.x /= 2;
+    s.y = s.y / 2;
+    return s;
+}
+
+/** A new object each pass of a loop. */
+export function orbit(v: Vec, n: number): number {
+    let t = 0;
+    for (let i = 0; i < 5 && i < n; i++) {
+        const q = { x: v.x + i, y: v.y * i };
+        t += length(q);
+    }
+    return t;
+}
+
+export function forward(a: Vec): Vec {
+    return scaled(a, 3);
+}
+
+/** Returns nothing, and may leave early. */
+export function fill(a: Float64Array, v: number): void {
+    for (let i = 0; i < a.length; i++) a[i] = v * i;
+    if (v > 100) return;
+    a[0] = -1;
+}
+
+/** Calls for what a call does, dropping what it returns. */
+export function fillTwice(a: Float64Array, v: number): number {
+    fill(a, v);
+    fill(a, v + 1);
+    const p = { x: v, y: v };
+    add(p, p);
+    sum(a);
+    return a.length;
 }

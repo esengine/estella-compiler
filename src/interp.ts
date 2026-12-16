@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { BOOL, F64, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -98,14 +98,26 @@ function readPlace(p: Place, frame: Frame, host: EirHost, owners: Owners): unkno
     if (p.p === 'local') return frame.get(p.id);
     const base = readPlace(p.base, frame, host, owners);
     const id = p.base.p === 'local' ? p.base.id : -1;
-    return host.readField(base, owners.get(id) ?? '', p.path);
+    const owner = owners.get(id);
+    // No component or resource behind it: a module function's own object.
+    if (owner === undefined) {
+        const { owner: o, key } = walk(base, p.path);
+        return o[key];
+    }
+    return host.readField(base, owner, p.path);
 }
 
 function writePlace(p: Place, frame: Frame, host: EirHost, owners: Owners, value: unknown): void {
     if (p.p === 'local') { frame.set(p.id, value); return; }
     const base = readPlace(p.base, frame, host, owners);
     const id = p.base.p === 'local' ? p.base.id : -1;
-    host.writeField(base, owners.get(id) ?? '', p.path, value as number | boolean);
+    const owner = owners.get(id);
+    if (owner === undefined) {
+        const { owner: o, key } = walk(base, p.path);
+        o[key] = value;
+        return;
+    }
+    host.writeField(base, owner, p.path, value as number | boolean);
 }
 
 /** A pure function cannot see the world, so calling one needs only its own frame. */
@@ -114,6 +126,16 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         case 'const': return e.value;
         case 'str': return host.str(e.value) as number | boolean;
         case 'read': return readPlace(e.place, frame, host, owners) as number | boolean;
+        case 'index': {
+            const arr = readPlace(e.arr, frame, host, owners) as ArrayLike<number>;
+            const v = arr[evalExpr(e.index, frame, fns, host, owners) as number];
+            return v === undefined ? NaN : v;
+        }
+        case 'len': return (readPlace(e.arr, frame, host, owners) as ArrayLike<number>).length;
+        // A new object; a function returning one returns it, which a caller
+        // given a copy cannot tell apart, as nothing else holds it.
+        case 'object':
+            return Object.fromEntries(e.fields.map(([k, v]) => [k, evalExpr(v, frame, fns, host, owners)])) as unknown as number;
         case 'neg': return -(evalExpr(e.v, frame, fns, host, owners) as number);
         case 'not': return !(evalExpr(e.v, frame, fns, host, owners) as boolean);
         case 'select':
@@ -142,7 +164,8 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             const out = exec(def.body, inner, fns, host, owners);
             // A module function's body is one `return <expr>`; the control-flow
             // exits belong to a system and cannot reach here.
-            if (typeof out !== 'number' && typeof out !== 'boolean') {
+            if (def.ret.k === 'void') return undefined as unknown as number;
+            if (typeof out !== 'number' && typeof out !== 'boolean' && (typeof out !== 'object' || out === null)) {
                 throw new Error(`EIR: '${def.name}' returned nothing`);
             }
             return out;
@@ -169,6 +192,12 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
                 case '>=': return l >= r;
                 case '==': return l === r;
                 case '!=': return l !== r;
+                case '|': return l | r;
+                case '&': return l & r;
+                case '^': return l ^ r;
+                case '<<': return l << r;
+                case '>>': return l >> r;
+                case '>>>': return l >>> r;
             }
         }
     }
@@ -210,6 +239,16 @@ function exec(
             case 'assign':
                 writePlace(s.target, frame, host, owners, evalExpr(s.value, frame, fns, host, owners));
                 break;
+            case 'do':
+                evalExpr(s.value, frame, fns, host, owners);
+                break;
+            case 'store': {
+                // The typed array itself converts and ignores, as the language says.
+                const arr = readPlace(s.arr, frame, host, owners) as Record<number, number>;
+                const i = evalExpr(s.index, frame, fns, host, owners) as number;
+                arr[i] = evalExpr(s.value, frame, fns, host, owners) as number;
+                break;
+            }
             case 'emit': {
                 const channel = owners.get((s.channel as { id: number }).id);
                 if (!channel) throw new Error('EIR: emit to an unbound channel');
@@ -221,6 +260,18 @@ function exec(
                     ? exec(s.then, frame, fns, host, owners)
                     : exec(s.otherwise, frame, fns, host, owners);
                 if (out !== undefined) return out;
+                break;
+            }
+            case 'while': {
+                let left: Exit = undefined;
+                while (evalExpr(s.cond, frame, fns, host, owners)) {
+                    const out = exec(s.body, frame, fns, host, owners);
+                    if (out === NEXT_ROW || out === undefined) continue;
+                    if (out === NO_MORE_ROWS) break;
+                    left = out;
+                    break;
+                }
+                if (left !== undefined) return left;
                 break;
             }
             case 'rowLoop': {
@@ -367,12 +418,24 @@ const NO_WORLD: EirHost = {
  * Call one of a module's functions by name: the reference answer every backend
  * is compared against, as `runSystem` is for a system.
  */
-export function callFn(fns: Fns, name: string, args: readonly (number | boolean)[]): number | boolean {
+export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number | boolean | FnObject | undefined {
     const def = fns.get(name);
     if (!def) throw new Error(`EIR: no function '${name}'`);
-    const call: Expr = {
-        e: 'call', target: { k: 'fn', name }, type: def.ret,
-        args: args.map((v) => ({ e: 'const', value: v, type: typeof v === 'boolean' ? BOOL : F64 })),
-    };
-    return withAnyEngine(() => evalExpr(call, new Frame(), fns, NO_WORLD, new Map()));
+    return withAnyEngine(() => {
+        const frame = new Frame();
+        def.params.forEach((p, i) => frame.set(p.id, args[i]));
+        const out = exec(def.body, frame, fns, NO_WORLD, new Map());
+        if (def.ret.k === 'void') return undefined;
+        if (typeof out !== 'number' && typeof out !== 'boolean' && (typeof out !== 'object' || out === null)) {
+            throw new Error(`EIR: '${name}' returned nothing`);
+        }
+        return out as number | boolean | FnObject;
+    });
 }
+
+/** An object of a fixed shape, as a module function takes and makes one. */
+export interface FnObject { [field: string]: number | boolean | FnObject }
+
+/** What a module function takes: a number, a boolean, an object or a typed array it may write. */
+export type FnArg = number | boolean | FnObject | Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array
+    | Uint16Array | Int8Array | Uint8Array | Uint8ClampedArray;

@@ -165,6 +165,11 @@ export function installEngine(facts: EngineFacts): void {
     installed = facts;
 }
 
+/** Forget the installed engine: the language layer then runs against `NO_ENGINE`. */
+export function uninstallEngine(): void {
+    installed = null;
+}
+
 /** The installed engine; throws if none was installed. */
 /** What a fact of no engine answers when something asks for it anyway. */
 function none(what: string): never {

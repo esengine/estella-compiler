@@ -11,9 +11,10 @@
  *          The ECS dialect (`lowerProgram`, `emitC`, `installEngine`) is built on
  *          the same EIR and is exported from the package root.
  */
-export { lowerModule, type ModuleLowering, type Diagnostic } from './frontend';
+export { lowerModule, type ModuleLowering, type ModuleTypes, type Diagnostic } from './frontend';
 export { verifyFn, type VerifyError } from './verify';
-export { callFn } from './interp';
+export { callFn, type FnArg, type FnObject } from './interp';
 export { emitModuleC, moduleHeader, CFLAGS, WASM_LINK_FLAGS, type CFunctionModule } from './codegen';
 export { findHostCC, proveHostCC } from './hostCC';
-export { printFn, type EirFn, type EirType, type Expr, type Local, type Stmt } from './eir';
+export { printFn, type ArrayElem, type EirFn, type EirType, type Expr, type Local, type Stmt, type StructDef } from './eir';
+export { uninstallEngine, withAnyEngine } from './engine';

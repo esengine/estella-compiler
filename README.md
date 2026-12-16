@@ -16,13 +16,27 @@ const { fns, exports, diagnostics } = lowerModule(['kernels.ts']);
 const c = emitModuleC(fns, exports);   // c.header, c.source, c.decls
 ```
 
-Each exported function becomes a C function of the same name, with C
-parameters and a C return (`number` → `double`, `boolean` → `int`), and the
+Each exported function becomes a C function of the same name, and the
 functions it calls beside it. A function the layer does not cover yet is left
-out with a diagnostic saying why; the rest still compile. Today that layer is
-numbers, booleans, `const`/`let`, `if`/`else`, `return`, calls between the
-module's functions and the `Math` operations ECMAScript specifies exactly.
-Loops, typed arrays and fixed-shape objects are next.
+out with a diagnostic saying why; the rest still compile. The layer covers:
+
+- `number` (`double`), `boolean` (`int`), and functions that return nothing (`void`);
+- `const`/`let`, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue`, `return`;
+- the integer operators (`| & ^ ~ << >> >>>`) with JS's ToInt32 wrapping, and
+  `Math.imul`, `Math.clz32`, `Math.fround` beside the other `Math` operations
+  ECMAScript specifies exactly; `Math.min`/`max` with any number of arguments;
+- typed array parameters (`Float64Array` … `Uint8ClampedArray`, passed as a
+  pointer and a length): reads, writes and `.length`, an index outside the array
+  reading NaN (JS: undefined) and writing nothing, a store converting as the
+  constructor does;
+- objects of numbers, booleans and such objects, held by reference as JS holds
+  them (a parameter is `Shape *`). A new object stands only where nothing else
+  can hold it yet — a `const`'s value, a `return`, a field of another new
+  object — and a function returns only an object it made, so the copy C makes
+  is the object;
+- `x!`, `x satisfies T`, and `x as T` where `T` is already `x`'s type.
+
+Not yet: strings, arrays of objects, closures, classes, allocation (`new`).
 
 **The ECS dialect** (the package root) compiles `defineSystem` bodies against an
 engine's components, queries and resources, built on the same EIR, verifier,
@@ -70,3 +84,4 @@ pnpm typecheck
 - `subset.test.ts` — what falls outside the subset is refused with a line and a reason;
 - `codegen.test.ts` — the emitted C, compiled by the host compiler, gives the same memory image as the interpreter.
 - `module.test.ts` — the language layer with no engine: each export run as TypeScript, through the interpreter and as C, bit for bit.
+- `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.

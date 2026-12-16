@@ -24,14 +24,14 @@ const compiled = (system: string) => result.module.systems.some((s) => s.name ==
 describe('the subset refuses, and says why', () => {
     it('saw every system in the file, compiled or not', () => {
         expect(result.seen).toEqual([
-            'FixtureLooping', 'FixtureTypo', 'FixtureTrig', 'FixtureCalling',
+            'FixtureSwitching', 'FixtureTypo', 'FixtureTrig', 'FixtureCalling',
             'FixtureWritesReadOnly', 'FixtureWritesConst',
             'FixturePromised', 'FixturePromiseKept', 'FixtureIntegerField', 'FixturePartialWhole',
         ]);
     });
 
     it.each([
-        ['FixtureLooping', /WhileStatement is not a statement/],
+        ['FixtureSwitching', /SwitchStatement is not a statement/],
         ['FixtureTypo', /has no field 'valeu'/],
         ['FixtureTrig', /Math\.sin is implementation-defined.*call exact\.sin instead/],
         ['FixtureCalling', /'damp' cannot be lowered: parameter 'v' needs a type annotation/],

@@ -35,7 +35,7 @@ import {
 import {
     BOOL, F64, type CallSite,
     type CompShape, type EirFn, type EirModule, type EirSystem, type EirType, type Expr, type Local,
-    type LeafEnc, type MathFn, type Place, type Stmt,
+    type ArrayElem, type BitOp, type LeafEnc, type StructDef, type MathFn, type Place, type Stmt,
 } from './eir';
 
 /**
@@ -264,6 +264,86 @@ static inline double es_max(double a, double b) {
 
 /* JS % on doubles is the truncated remainder, which is fmod. */
 static inline double es_rem(double a, double b) { return fmod(a, b); }
+
+/* ---------------------------------------------------------------------------
+   Integers. JS has none: \`a | b\` takes each operand through ToInt32 —
+   truncate, wrap modulo 2^32, NaN and the infinities to 0 — and gives back a
+   number. C's casts are undefined outside the range, and a signed shift or a
+   signed overflow is too, so each step is done on uint32_t, where wrapping is
+   the definition, and turned signed by arithmetic rather than by a cast.
+   --------------------------------------------------------------------------- */
+static inline uint32_t es_u32(double x) {
+    if (x >= 0.0 && x < 4294967296.0) return (uint32_t)x;
+    if (!isfinite(x)) return 0u;
+    double m = fmod(trunc(x), 4294967296.0);
+    if (m < 0.0) m += 4294967296.0;
+    return (uint32_t)m;
+}
+static inline double es_signed(uint32_t u) {
+    return u < 0x80000000u ? (double)u : (double)u - 4294967296.0;
+}
+static inline double es_or(double a, double b) { return es_signed(es_u32(a) | es_u32(b)); }
+static inline double es_and(double a, double b) { return es_signed(es_u32(a) & es_u32(b)); }
+static inline double es_xor(double a, double b) { return es_signed(es_u32(a) ^ es_u32(b)); }
+static inline double es_shl(double a, double b) { return es_signed(es_u32(a) << (es_u32(b) & 31u)); }
+static inline double es_shr(double a, double b) { return (double)(es_u32(a) >> (es_u32(b) & 31u)); }
+/* An arithmetic shift, without shifting a negative int: the sign bits it
+   brings in are written by hand. */
+static inline double es_sar(double a, double b) {
+    uint32_t u = es_u32(a), s = es_u32(b) & 31u;
+    uint32_t r = u >> s;
+    if ((u & 0x80000000u) && s) r |= ~(0xffffffffu >> s);
+    return es_signed(r);
+}
+static inline double es_imul(double a, double b) { return es_signed(es_u32(a) * es_u32(b)); }
+static inline double es_clz32(double x) {
+    uint32_t u = es_u32(x);
+    double n = 0.0;
+    if (u == 0u) return 32.0;
+    while (!(u & 0x80000000u)) { u <<= 1; n += 1.0; }
+    return n;
+}
+/* Annex F makes a double too large for a float an infinity, as JS does. */
+static inline double es_fround(double x) { return (double)(float)x; }
+
+/* ---------------------------------------------------------------------------
+   Typed arrays. An index names an element only when it is a whole number in
+   [0, length) — -0 included, as JS's property key "0"; any other reads
+   undefined, which is NaN in arithmetic, and writes nothing. A store converts
+   as the constructor does: ToInt32 and wrap for the integer arrays, nearest
+   float, or ToUint8Clamp's round-half-to-even.
+   --------------------------------------------------------------------------- */
+/* The whole-number test is a round trip through uint32_t, defined once the
+   range test has passed: trunc() is a library call on baseline x86-64. */
+static inline int es_at(double i, uint32_t n) { return i >= 0.0 && i < (double)n && (double)(uint32_t)i == i; }
+#define ES_ARRAY(T, ELEM, STORE) \\
+    static inline double es_ld_##ELEM(const T *p, uint32_t n, double i) { \\
+        return es_at(i, n) ? (double)p[(uint32_t)i] : (double)NAN; } \\
+    static inline void es_st_##ELEM(T *p, uint32_t n, double i, double v) { \\
+        if (es_at(i, n)) p[(uint32_t)i] = STORE; }
+static inline uint8_t es_clamp8(double v) {
+    double f;
+    if (!(v > 0.0)) return 0u;
+    if (v >= 255.0) return 255u;
+    f = floor(v);
+    if (f + 0.5 < v) return (uint8_t)(f + 1.0);
+    if (v < f + 0.5) return (uint8_t)f;
+    return (uint8_t)(fmod(f, 2.0) == 0.0 ? f : f + 1.0);
+}
+/* The signed stores write the same bits the unsigned conversion makes; C's
+   own conversion to a narrower signed type is implementation-defined. */
+static inline int32_t es_i32_bits(uint32_t u) { int32_t r; memcpy(&r, &u, 4); return r; }
+static inline int16_t es_i16_bits(uint32_t u) { uint16_t h = (uint16_t)u; int16_t r; memcpy(&r, &h, 2); return r; }
+static inline int8_t es_i8_bits(uint32_t u) { uint8_t h = (uint8_t)u; int8_t r; memcpy(&r, &h, 1); return r; }
+ES_ARRAY(double, f64, v)
+ES_ARRAY(float, f32, (float)v)
+ES_ARRAY(int32_t, i32, es_i32_bits(es_u32(v)))
+ES_ARRAY(uint32_t, u32, es_u32(v))
+ES_ARRAY(int16_t, i16, es_i16_bits(es_u32(v)))
+ES_ARRAY(uint16_t, u16, (uint16_t)es_u32(v))
+ES_ARRAY(int8_t, i8, es_i8_bits(es_u32(v)))
+ES_ARRAY(uint8_t, u8, (uint8_t)es_u32(v))
+ES_ARRAY(uint8_t, u8c, es_clamp8(v))
 `;
 }
 
@@ -436,6 +516,19 @@ function decl(type: string, name: string): string {
     return type.endsWith('*') ? `${type}${name}` : `${type} ${name}`;
 }
 
+/** The C element type of each typed array. */
+const ARRAY_C: Record<ArrayElem, string> = {
+    f64: 'double', f32: 'float', i32: 'int32_t', u32: 'uint32_t', i16: 'int16_t', u16: 'uint16_t',
+    i8: 'int8_t', u8: 'uint8_t', u8c: 'uint8_t',
+};
+
+/** A parameter's C declaration: an array is its address and its length. */
+function paramDecl(p: Local): string {
+    return p.type.k === 'array'
+        ? `${decl(cType(p.type), cName(p))}, uint32_t ${cName(p)}_len`
+        : decl(cType(p.type), cName(p));
+}
+
 function cType(t: EirType): string {
     switch (t.k) {
         case 'f64': return 'double';
@@ -446,6 +539,9 @@ function cType(t: EirType): string {
         // A component or resource base: the byte address the host handed over,
         // which every field access adds a constant EHT offset to.
         case 'comp': case 'res': return 'unsigned char *';
+        case 'array': return `${ARRAY_C[t.elem]} *`;
+        case 'struct': return `${structC(t.name)} *`;
+        case 'void': return 'void';
         default: throw new Error(`codegen: a ${t.k} is not a C value`);
     }
 }
@@ -455,7 +551,42 @@ function cType(t: EirType): string {
 type Repr = 'double' | 'int' | 'uint32_t' | 'address';
 
 function repr(t: EirType): Repr {
-    return t.k === 'comp' || t.k === 'res' ? 'address' : (cType(t) as Repr);
+    return t.k === 'comp' || t.k === 'res' || t.k === 'array' || t.k === 'struct' ? 'address' : (cType(t) as Repr);
+}
+
+/** The C type of an object shape; a local or parameter holds a pointer to one. */
+function structC(name: string): string {
+    return `es_s_${name}`;
+}
+
+/** C's keywords, which a field may not be named in C: it gets a trailing underscore. */
+const C_KEYWORDS = new Set([
+    'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double', 'else', 'enum', 'extern',
+    'float', 'for', 'goto', 'if', 'inline', 'int', 'long', 'register', 'restrict', 'return', 'short', 'signed',
+    'sizeof', 'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while',
+    '_Bool', '_Complex', '_Imaginary', '_Alignas', '_Alignof', '_Atomic', '_Generic', '_Noreturn',
+    '_Static_assert', '_Thread_local', 'bool', 'true', 'false', 'NULL',
+]);
+
+function cField(name: string): string {
+    const safe = name.replace(/[^A-Za-z0-9_]/g, '_');
+    return C_KEYWORDS.has(safe) || /^[0-9]/.test(safe) ? `${safe}_` : safe;
+}
+
+/** `typedef struct es_s_Vec { double x; ... } es_s_Vec;` for each shape, one a field holds before it. */
+function structTypedefs(defs: readonly StructDef[]): string[] {
+    const byName = new Map(defs.map((d) => [d.name, d]));
+    const done = new Set<string>();
+    const out: string[] = [];
+    const emit = (d: StructDef): void => {
+        if (done.has(d.name)) return;
+        done.add(d.name);
+        for (const [, t] of d.fields) if (t.k === 'struct') emit(byName.get(t.name)!);
+        const fields = d.fields.map(([n, t]) => `    ${t.k === 'struct' ? structC(t.name) : cType(t)} ${cField(n)};`);
+        out.push(`typedef struct ${structC(d.name)} {`, ...fields, `} ${structC(d.name)};`, '');
+    };
+    defs.forEach(emit);
+    return out;
 }
 
 /** Convert `text` from one EIR type's representation to another's. */
@@ -496,10 +627,16 @@ const STORE: Partial<Record<LeafEnc, string>> = {
     f32: 'es_set_f32', f64: 'es_set_f64', bool8: 'es_set_bool',
 };
 
+/** The integer operators, each a helper of the math runtime (`mathRuntime`). */
+const BIT_C: Record<BitOp, string> = {
+    '|': 'es_or', '&': 'es_and', '^': 'es_xor', '<<': 'es_shl', '>>': 'es_sar', '>>>': 'es_shr',
+};
+
 const MATH_C: Record<MathFn, string> = {
     abs: 'es_abs', floor: 'es_floor', ceil: 'es_ceil', round: 'es_round',
     trunc: 'es_trunc', sqrt: 'es_sqrt', sign: 'es_sign', min: 'es_min', max: 'es_max',
     sin: 'es_exact_sin', cos: 'es_exact_cos',
+    imul: 'es_imul', clz32: 'es_clz32', fround: 'es_fround',
 };
 
 // =============================================================================
@@ -521,11 +658,16 @@ function readsOf(stmts: readonly Stmt[], out: Set<number>): void {
             // The receiver IS read: the bit is at an offset from its base.
             case 'svc': place(e.base); break;
             case 'call': for (const a of e.args) expr(a); break;
+            case 'index': place(e.arr); expr(e.index); break;
+            case 'len': place(e.arr); break;
+            case 'object': for (const [, v] of e.fields) expr(v); break;
         }
     };
     for (const s of stmts) {
         switch (s.s) {
             case 'let': expr(s.value); break;
+            case 'store': place(s.arr); expr(s.index); expr(s.value); break;
+            case 'do': expr(s.value); break;
             case 'random': place(s.state); break;
             case 'return': if (s.value) expr(s.value); break;
             case 'continue': case 'break': break;
@@ -539,6 +681,7 @@ function readsOf(stmts: readonly Stmt[], out: Set<number>): void {
             case 'emit': place(s.channel); for (const a of s.args) expr(a); break;
             case 'if': expr(s.cond); readsOf(s.then, out); readsOf(s.otherwise, out); break;
             case 'rowLoop': place(s.query); readsOf(s.body, out); break;
+            case 'while': expr(s.cond); readsOf(s.body, out); break;
         }
     }
 }
@@ -553,13 +696,15 @@ function loopBound(stmts: readonly Stmt[], out: Set<number>): void {
         } else if (s.s === 'if') {
             loopBound(s.then, out);
             loopBound(s.otherwise, out);
+        } else if (s.s === 'while') {
+            loopBound(s.body, out);
         }
     }
 }
 
 function hasEmit(stmts: readonly Stmt[], only?: (s: Extract<Stmt, { s: 'emit' }>) => boolean): boolean {
     return stmts.some((s) => (s.s === 'emit' && (!only || only(s)))
-        || (s.s === 'rowLoop' && hasEmit(s.body, only))
+        || ((s.s === 'rowLoop' || s.s === 'while') && hasEmit(s.body, only))
         || (s.s === 'if' && (hasEmit(s.then, only) || hasEmit(s.otherwise, only))));
 }
 
@@ -622,14 +767,46 @@ class Emitter {
         return { addr: `${cName(this.local(base.id))} + ${macro}`, leaf };
     }
 
+    /** `o->pos.x`: a field of a module function's object, as a C lvalue; null for any other place. */
+    private member(p: Place): string | null {
+        if (p.p !== 'field' || p.base.p !== 'local') return null;
+        const base = this.local(p.base.id);
+        return base.type.k === 'struct' ? `${cName(base)}->${p.path.map(cField).join('.')}` : null;
+    }
+
     /** Read a place; the result's C type is `cType(type)`. */
     private read(p: Place, type: EirType): string {
         if (p.p === 'local') return cName(this.local(p.id));
+        const member = this.member(p);
+        // A field holding an object is read as the object: its address.
+        if (member) return type.k === 'struct' ? `(&${member})` : member;
         const { addr, leaf } = this.address(p.base, p.path);
         // The read's C type follows the ENCODING, and the coercion after it
         // follows the EIR type: a bool byte reads as an int and never as 0.0f.
         const read = `${LOAD[leaf.enc]}(${addr})`;
         return coerce(read, leaf.enc === 'bool8' ? BOOL : F64, type);
+    }
+
+    /** `{ .x = 1.0, .pos = { ... } }` — the fields in the shape's order, nested literals as braces. */
+    private objectFields(e: Expr & { e: 'object' }): string {
+        const fields = e.fields.map(([k, v]) => `.${cField(k)} = ${v.e === 'object' ? this.objectFields(v) : this.expr(v)}`);
+        return `{ ${fields.join(', ')} }`;
+    }
+
+    /** A call's arguments in C: an array is its address and its length; `out` is where an object it makes goes. */
+    private callArgs(e: Expr & { e: 'call' }, out?: string): string {
+        const args = e.args.map((a) => (a.type.k === 'array' && a.e === 'read'
+            ? `${this.arrayOf(a.place).name}, ${this.arrayOf(a.place).name}_len` : this.expr(a)));
+        if (out) args.push(out);
+        return args.join(', ');
+    }
+
+    /** The array local a place names, with its C name; its length is `<name>_len`. */
+    private arrayOf(p: Place): { name: string; elem: ArrayElem } {
+        if (p.p !== 'local') throw new Error('codegen: an array is a local');
+        const l = this.local(p.id);
+        if (l.type.k !== 'array') throw new Error(`codegen: '${l.name}' is not an array`);
+        return { name: cName(l), elem: l.type.elem };
     }
 
     /** An expression, parenthesised so composition never needs precedence rules. */
@@ -646,6 +823,14 @@ class Emitter {
             }
             case 'read':
                 return this.read(e.place, e.type);
+            case 'index': {
+                const a = this.arrayOf(e.arr);
+                return `es_ld_${a.elem}(${a.name}, ${a.name}_len, ${coerce(this.expr(e.index), e.index.type, F64)})`;
+            }
+            case 'len':
+                return `((double)${this.arrayOf(e.arr).name}_len)`;
+            case 'object':
+                return `((${structC((e.type as { name: string }).name)})${this.objectFields(e)})`;
             case 'svc': {
                 const at = e.base.p === 'local'
                     ? engine().resources.methodBit(this.owners.get(e.base.id) ?? '', e.method, e.key) : null;
@@ -669,6 +854,8 @@ class Emitter {
                 const r = coerce(this.expr(e.r), e.r.type, F64);
                 // `%` is a call because C's % is integer-only; JS's is fmod.
                 if (e.op === '%') return `es_rem(${l}, ${r})`;
+                const bit = BIT_C[e.op as BitOp];
+                if (bit) return `${bit}(${l}, ${r})`;
                 return `(${l} ${e.op} ${r})`;
             }
             case 'call': {
@@ -677,8 +864,9 @@ class Emitter {
                     return `${MATH_C[e.target.fn]}(${args.join(', ')})`;
                 }
                 // The frontend matched each argument's type to its parameter's,
-                // so a boolean goes over as the int it is and not as a double.
-                return `${cFn(e.target.name)}(${e.args.map((a) => this.expr(a)).join(', ')})`;
+                // so a boolean goes over as the int it is and not as a double,
+                // and an array as its address and its length.
+                return `${cFn(e.target.name)}(${this.callArgs(e)})`;
             }
         }
     }
@@ -691,6 +879,14 @@ class Emitter {
         switch (s.s) {
             case 'let': {
                 const l = this.local(s.id);
+                if (l.type.k === 'struct' && (s.value.e === 'object' || s.value.e === 'call')) {
+                    // A new object lives in this function's own storage for it.
+                    const store = `${cName(l)}_st`;
+                    if (s.value.e === 'object') this.line(indent, `${store} = ${this.expr(s.value)};`);
+                    else this.line(indent, `${cFn((s.value.target as { name: string }).name)}(${this.callArgs(s.value, `&${store}`)});`);
+                    this.line(indent, `${cName(l)} = &${store};`);
+                    break;
+                }
                 this.line(indent, `${cName(l)} = ${coerce(this.expr(s.value), s.value.type, l.type)};`);
                 break;
             }
@@ -701,6 +897,18 @@ class Emitter {
                 break;
             }
             case 'return':
+                if (s.value?.type.k === 'struct') {
+                    // Into the caller's storage: the object is new, so the copy is it.
+                    if (s.value.e === 'call') {
+                        this.line(indent, `${cFn((s.value.target as { name: string }).name)}(${this.callArgs(s.value, 'es_out')});`);
+                    } else if (s.value.e === 'object') {
+                        this.line(indent, `*es_out = ${this.expr(s.value)};`);
+                    } else {
+                        this.line(indent, `*es_out = *${this.expr(s.value)};`);
+                    }
+                    this.line(indent, 'return;');
+                    break;
+                }
                 this.line(indent, s.value ? `return ${this.expr(s.value)};` : 'return;');
                 break;
             // A row loop IS the C for-loop, so these need no translation.
@@ -712,10 +920,24 @@ class Emitter {
                     this.line(indent, `${cName(l)} = ${coerce(this.expr(s.value), s.value.type, l.type)};`);
                     break;
                 }
+                const member = this.member(s.target);
+                if (member) {
+                    this.line(indent, `${member} = ${this.expr(s.value)};`);
+                    break;
+                }
                 const { addr, leaf } = this.address(s.target.base, s.target.path);
                 const want = leaf.enc === 'bool8' ? BOOL : F64;
                 this.line(indent,
                     `${STORE[leaf.enc]}(${addr}, ${coerce(this.expr(s.value), s.value.type, want)});`);
+                break;
+            }
+            case 'do':
+                this.line(indent, s.value.type.k === 'void' ? `${this.expr(s.value)};` : `(void)${this.expr(s.value)};`);
+                break;
+            case 'store': {
+                const a = this.arrayOf(s.arr);
+                this.line(indent, `es_st_${a.elem}(${a.name}, ${a.name}_len, `
+                    + `${coerce(this.expr(s.index), s.index.type, F64)}, ${coerce(this.expr(s.value), s.value.type, F64)});`);
                 break;
             }
             case 'if': {
@@ -733,6 +955,11 @@ class Emitter {
                 break;
             case 'rowLoop':
                 this.rowLoop(s, indent);
+                break;
+            case 'while':
+                this.line(indent, `while (${coerce(this.expr(s.cond), s.cond.type, BOOL)}) {`);
+                this.stmts(s.body, indent + 1);
+                this.line(indent, '}');
                 break;
         }
     }
@@ -828,6 +1055,10 @@ class Emitter {
         readsOf(f.body, reads);
         for (const p of f.params) if (!reads.has(p.id)) this.line(1, `(void)${cName(p)};`);
         this.declare(f.locals, reads, 1);
+        for (const id of storedObjects(f.body)) {
+            const l = this.local(id);
+            this.line(1, `${structC((l.type as { name: string }).name)} ${cName(l)}_st;`);
+        }
         this.stmts(f.body, 1);
         this.line(0, '}');
         this.line(0, '');
@@ -1019,6 +1250,8 @@ function stringsOf(module: EirModule, systems: readonly EirSystem[]): string[] {
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
             case 'call': for (const a of e.args) expr(a); break;
+            case 'index': expr(e.index); break;
+            case 'object': for (const [, v] of e.fields) expr(v); break;
             default: break;
         }
     };
@@ -1027,10 +1260,13 @@ function stringsOf(module: EirModule, systems: readonly EirSystem[]): string[] {
             switch (s.s) {
                 case 'let': expr(s.value); break;
                 case 'assign': expr(s.value); break;
+                case 'store': expr(s.index); expr(s.value); break;
+                case 'do': expr(s.value); break;
                 case 'return': if (s.value) expr(s.value); break;
                 case 'emit': for (const a of s.args) expr(a); break;
                 case 'if': expr(s.cond); stmts(s.then); stmts(s.otherwise); break;
                 case 'rowLoop': stmts(s.body); break;
+                case 'while': expr(s.cond); stmts(s.body); break;
                 default: break;
             }
         }
@@ -1130,6 +1366,8 @@ function calledFns(module: EirModule, systems: readonly EirSystem[]): string[] {
             case 'bin': case 'logic': visitExpr(e.l); visitExpr(e.r); break;
             case 'neg': case 'not': visitExpr(e.v); break;
             case 'select': visitExpr(e.cond); visitExpr(e.then); visitExpr(e.otherwise); break;
+            case 'index': visitExpr(e.index); break;
+            case 'object': for (const [, v] of e.fields) visitExpr(v); break;
             default: break;
         }
     };
@@ -1137,10 +1375,13 @@ function calledFns(module: EirModule, systems: readonly EirSystem[]): string[] {
         for (const s of stmts) {
             switch (s.s) {
                 case 'let': case 'assign': visitExpr(s.value); break;
+                case 'store': visitExpr(s.index); visitExpr(s.value); break;
+                case 'do': visitExpr(s.value); break;
                 case 'return': if (s.value) visitExpr(s.value); break;
                 case 'emit': for (const a of s.args) visitExpr(a); break;
                 case 'if': visitExpr(s.cond); visit(s.then); visit(s.otherwise); break;
                 case 'rowLoop': visit(s.body); break;
+                case 'while': visitExpr(s.cond); visit(s.body); break;
             }
         }
     };
@@ -1210,7 +1451,7 @@ function writesCommands(sys: EirSystem, plan: SysPlan): boolean {
     };
     const walk = (body: readonly Stmt[]): boolean => body.some((s) => {
         if (s.s === 'emit') return isCommand(s.channel);
-        if (s.s === 'rowLoop') return walk(s.body);
+        if (s.s === 'rowLoop' || s.s === 'while') return walk(s.body);
         if (s.s === 'if') return walk(s.then) || walk(s.otherwise);
         return false;
     });
@@ -1219,8 +1460,22 @@ function writesCommands(sys: EirSystem, plan: SysPlan): boolean {
 
 /** `static double es_fn_name(double a_0, int b_1)` — a module function's C head. */
 function fnSignature(f: EirFn): string {
-    const params = f.params.map((p) => decl(cType(p.type), cName(p))).join(', ');
-    return `static ${cType(f.ret)} ${cFn(f.name)}(${params || 'void'})`;
+    const params = f.params.map(paramDecl);
+    // An object it returns goes into storage the caller hands over.
+    if (f.ret.k === 'struct') {
+        return `static void ${cFn(f.name)}(${[...params, `${structC(f.ret.name)} *es_out`].join(', ')})`;
+    }
+    return `static ${cType(f.ret)} ${cFn(f.name)}(${params.join(', ') || 'void'})`;
+}
+
+/** The object locals a body makes a new object for, each needing storage of its own. */
+function storedObjects(stmts: readonly Stmt[], out: number[] = []): number[] {
+    for (const s of stmts) {
+        if (s.s === 'let' && s.value.type.k === 'struct' && (s.value.e === 'object' || s.value.e === 'call')) out.push(s.id);
+        else if (s.s === 'if') { storedObjects(s.then, out); storedObjects(s.otherwise, out); }
+        else if (s.s === 'while' || s.s === 'rowLoop') storedObjects(s.body, out);
+    }
+    return out;
 }
 
 // =============================================================================
@@ -1289,7 +1544,11 @@ function reachableFns(fns: ReadonlyMap<string, EirFn>, roots: readonly string[])
  * a caller links or loads, every function it calls beside it as a static. No
  * context block, no offsets, no handshake — the parameters are the interface.
  */
-export function emitModuleC(fns: ReadonlyMap<string, EirFn>, exports: readonly string[]): CFunctionModule {
+export function emitModuleC(
+    fns: ReadonlyMap<string, EirFn>,
+    exports: readonly string[],
+    structs: ReadonlyMap<string, StructDef> = new Map(),
+): CFunctionModule {
     return withAnyEngine(() => {
         for (const name of exports) {
             if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || C_RESERVED.has(name)) {
@@ -1308,24 +1567,37 @@ export function emitModuleC(fns: ReadonlyMap<string, EirFn>, exports: readonly s
         });
         const exported = exports.map((name) => {
             const f = fns.get(name)!;
-            const params = f.params.map((p) => decl(cType(p.type), cName(p))).join(', ');
-            return { head: `ES_EXPORT ${cType(f.ret)} ${name}(${params || 'void'})`, call: `${cFn(f.name)}(${f.params.map(cName).join(', ')})` };
+            const params = f.params.map(paramDecl).join(', ');
+            const args = f.params.map((p) => (p.type.k === 'array' ? `${cName(p)}, ${cName(p)}_len` : cName(p)));
+            // An object comes back by value: the caller's C, not this module's storage.
+            if (f.ret.k === 'struct') {
+                const T = structC(f.ret.name);
+                return {
+                    head: `ES_EXPORT ${T} ${name}(${params || 'void'})`,
+                    body: `{ ${T} r; ${cFn(f.name)}(${[...args, '&r'].join(', ')}); return r; }`,
+                };
+            }
+            const call = `${cFn(f.name)}(${args.join(', ')})`;
+            return { head: `ES_EXPORT ${cType(f.ret)} ${name}(${params || 'void'})`, body: f.ret.k === 'void' ? `{ ${call}; }` : `{ return ${call}; }` };
         });
+        const typedefs = structTypedefs([...structs.values()]);
         const source = [
             '/* GENERATED by @estella/compiler — do not edit. */',
             '#include "estella_lang.h"',
             '',
+            ...typedefs,
             // Declared first, so one function may call another written after it.
             ...reached.map((f) => `${fnSignature(f)};`),
             '',
             ...bodies,
-            ...exported.map((x) => `${x.head} { return ${x.call}; }`),
+            ...exported.map((x) => `${x.head} ${x.body}`),
             '',
         ].join('\n');
         const decls = [
             '/* GENERATED by @estella/compiler — do not edit. */',
             '#include "estella_lang.h"',
             '',
+            ...typedefs,
             ...exported.map((x) => `${x.head};`),
             '',
         ].join('\n');

@@ -18,6 +18,7 @@ import {
     MATH_FNS,
     type CompShape, type EirFn, type EirSystem, type EirType, type Expr, type Local, type Place, type Stmt,
     typeName,
+    type StructDef,
 } from './eir';
 
 export interface VerifyError {
@@ -37,6 +38,8 @@ class Verifier {
         private readonly fns: ReadonlyMap<string, EirFn>,
         /** What a `return` must carry: a function's return type, or null in a system. */
         private readonly returns: EirType | null = null,
+        /** A module function's object shapes. */
+        private readonly structs: ReadonlyMap<string, StructDef> = new Map(),
     ) {
         for (const l of [...sys.params, ...sys.locals]) {
             if (this.byId.has(l.id)) this.fail(`local %${l.id} ('${l.name}') is declared twice`);
@@ -64,6 +67,16 @@ class Verifier {
         if (p.p === 'local') return this.local(p.id)?.type ?? null;
         const base = this.placeType(p.base);
         if (!base) return null;
+        if (base.k === 'struct') {
+            let t: EirType = base;
+            for (const key of p.path) {
+                const def: StructDef | undefined = t.k === 'struct' ? this.structs.get(t.name) : undefined;
+                const f: readonly [string, EirType] | undefined = def?.fields.find(([n]) => n === key);
+                if (!f) { this.fail(`a ${typeName(base)} has no field '${p.path.join('.')}'`); return null; }
+                t = f[1];
+            }
+            return t;
+        }
         if (base.k !== 'comp' && base.k !== 'res') {
             this.fail(`a ${typeName(base)} has no field '${p.path.join('.')}'`);
             return null;
@@ -86,6 +99,21 @@ class Verifier {
                 if (!engine().strings) this.fail(`string ${JSON.stringify(e.value)}, and the engine stores no strings`);
                 if (e.type.k !== 'str') this.fail(`string ${JSON.stringify(e.value)} is declared ${typeName(e.type)}`);
                 return e.type;
+            case 'object': {
+                for (const [, v] of e.fields) this.exprType(v);
+                if (e.type.k !== 'struct') this.fail(`an object literal typed ${typeName(e.type)}`);
+                return e.type;
+            }
+            case 'index': case 'len': {
+                const arr = this.placeType(e.arr);
+                if (arr && arr.k !== 'array') this.fail(`${e.e === 'len' ? '.length' : 'an index'} of a ${typeName(arr)}`);
+                if (e.e === 'index') {
+                    const i = this.exprType(e.index);
+                    if (i && i.k !== 'f64') this.fail(`an array indexed by a ${typeName(i)}`);
+                }
+                if (e.type.k !== 'f64') this.fail(`an array read declared ${typeName(e.type)}`);
+                return e.type;
+            }
             case 'read': {
                 const t = this.placeType(e.place);
                 if (t && t.k !== e.type.k) {
@@ -184,7 +212,7 @@ class Verifier {
             // A jump out of a row loop that is not in one has no target: C would
             // take it to whatever encloses the emitted code instead.
             case 'continue': case 'break':
-                if (this.loopDepth === 0) this.fail(`'${s.s}' outside a row loop`);
+                if (this.loopDepth === 0) this.fail(`'${s.s}' outside a loop`);
                 break;
             case 'return': {
                 if (!this.returns) {
@@ -192,6 +220,10 @@ class Verifier {
                     break;
                 }
                 const t = s.value ? this.exprType(s.value) : null;
+                if (this.returns.k === 'void') {
+                    if (s.value) this.fail('a function that returns nothing returns a value');
+                    break;
+                }
                 if (!s.value) this.fail(`a return with no value where ${typeName(this.returns)} is declared`);
                 else if (t && t.k !== this.returns.k) this.fail(`returns a ${typeName(t)} where ${typeName(this.returns)} is declared`);
                 break;
@@ -213,6 +245,20 @@ class Verifier {
                 const actual = this.exprType(s.value);
                 if (declared && actual && declared.k !== actual.k) {
                     this.fail(`'${this.byId.get(s.id)?.name}' is ${typeName(declared)} but is bound to ${typeName(actual)}`);
+                }
+                break;
+            }
+            case 'do': {
+                if (s.value.e !== 'call') this.fail('only a call is made for what it does');
+                this.exprType(s.value);
+                break;
+            }
+            case 'store': {
+                const arr = this.placeType(s.arr);
+                if (arr && arr.k !== 'array') this.fail(`an element stored into a ${typeName(arr)}`);
+                for (const [what, x] of [['index', s.index], ['value', s.value]] as const) {
+                    const t = this.exprType(x);
+                    if (t && t.k !== 'f64') this.fail(`an array store whose ${what} is a ${typeName(t)}`);
                 }
                 break;
             }
@@ -273,6 +319,14 @@ class Verifier {
                 for (const b of [...s.then, ...s.otherwise]) this.stmt(b);
                 break;
             }
+            case 'while': {
+                const c = this.exprType(s.cond);
+                if (c && c.k !== 'bool') this.fail(`while condition is a ${typeName(c)}`);
+                this.loopDepth++;
+                for (const b of s.body) this.stmt(b);
+                this.loopDepth--;
+                break;
+            }
             case 'rowLoop': {
                 const q = this.placeType(s.query);
                 if (!q) break;
@@ -326,7 +380,7 @@ class Verifier {
         const rootOf = (p: Place): number => (p.p === 'local' ? p.id : rootOf(p.base));
         for (const s of body) {
             if (s.s === 'assign' && rootOf(s.target) === id) return true;
-            if (s.s === 'rowLoop' && this.writesTo(s.body, id)) return true;
+            if ((s.s === 'rowLoop' || s.s === 'while') && this.writesTo(s.body, id)) return true;
             if (s.s === 'if' && (this.writesTo(s.then, id) || this.writesTo(s.otherwise, id))) return true;
         }
         return false;
@@ -354,10 +408,14 @@ export function verifySystem(
  * Every type claim in a module function, re-proved: its returns carry its
  * declared type, and its parameters are values, not world references.
  */
-export function verifyFn(fn: EirFn, fns: ReadonlyMap<string, EirFn>): VerifyError[] {
-    const v = new Verifier({ name: fn.name, params: fn.params, locals: fn.locals, body: fn.body }, new Map(), fns, fn.ret);
+export function verifyFn(
+    fn: EirFn,
+    fns: ReadonlyMap<string, EirFn>,
+    structs: ReadonlyMap<string, StructDef> = new Map(),
+): VerifyError[] {
+    const v = new Verifier({ name: fn.name, params: fn.params, locals: fn.locals, body: fn.body }, new Map(), fns, fn.ret, structs);
     for (const p of fn.params) {
-        if (p.type.k !== 'f64' && p.type.k !== 'bool') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
+        if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
     }
     for (const s of fn.body) v.stmt(s);
     return v.errors;

@@ -20,7 +20,7 @@
  *          that is safe here (subset expressions are pure), it is work the C
  *          compiler would then have to undo.
  */
-import type { EirFn, EirModule, EirSystem, Expr, Local, Stmt } from './eir';
+import { BOOL, type EirFn, type EirModule, type EirSystem, type Expr, type Local, type Place, type Stmt } from './eir';
 
 /** Every function reachable from `name`, or null if the graph has a cycle. */
 function callees(fn: EirFn, fns: ReadonlyMap<string, EirFn>, seen: Set<string>): boolean {
@@ -45,6 +45,8 @@ function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
             case 'call': for (const a of e.args) expr(a); break;
+            case 'index': expr(e.index); break;
+            case 'object': for (const [, v] of e.fields) expr(v); break;
             default: break;
         }
     };
@@ -54,9 +56,12 @@ function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
             case 'random': break;
             case 'return': if (s.value) expr(s.value); break;
             case 'assign': expr(s.value); break;
+            case 'store': expr(s.index); expr(s.value); break;
+            case 'do': expr(s.value); break;
             case 'emit': for (const a of s.args) expr(a); break;
             case 'if': expr(s.cond); walkExprs(s.then, visit); walkExprs(s.otherwise, visit); break;
             case 'rowLoop': walkExprs(s.body, visit); break;
+            case 'while': expr(s.cond); walkExprs(s.body, visit); break;
         }
     }
 }
@@ -99,6 +104,8 @@ class Inliner {
             case 'return': return s.value ? { ...s, value: this.expr(s.value) } : s;
             case 'continue': case 'break': return s;
             case 'assign': return { ...s, value: this.expr(s.value) };
+            case 'store': return { ...s, index: this.expr(s.index), value: this.expr(s.value) };
+            case 'do': return { ...s, value: this.expr(s.value) };
             case 'emit': return { ...s, args: s.args.map((a) => this.expr(a)) };
             case 'if': return {
                 s: 'if',
@@ -109,12 +116,23 @@ class Inliner {
                 otherwise: this.stmts(s.otherwise),
             };
             case 'rowLoop': return { ...s, body: this.stmts(s.body) };
+            case 'while': {
+                // A call in the condition runs once per test, so its temps are
+                // taken inside the loop, before a test that breaks out of it.
+                let calls = false;
+                walkExprs([{ s: 'return', value: s.cond }], (e) => { if (e.e === 'call' && e.target.k === 'fn') calls = true; });
+                if (!calls) return { ...s, cond: this.expr(s.cond), body: this.stmts(s.body) };
+                const exit: Stmt = { s: 'if', cond: { e: 'not', v: s.cond, type: BOOL }, then: [{ s: 'break' }], otherwise: [] };
+                return { s: 'while', cond: { e: 'const', value: true, type: BOOL }, body: [...this.stmts([exit]), ...this.stmts(s.body)] };
+            }
         }
     }
 
     private expr(e: Expr): Expr {
         switch (e.e) {
-            case 'const': case 'str': case 'read': case 'svc': return e;
+            case 'const': case 'str': case 'read': case 'svc': case 'len': return e;
+            case 'index': return { ...e, index: this.expr(e.index) };
+            case 'object': return { ...e, fields: e.fields.map(([k, v]) => [k, this.expr(v)] as const) };
             case 'neg': return { ...e, v: this.expr(e.v) };
             case 'not': return { ...e, v: this.expr(e.v) };
             case 'bin': return { ...e, l: this.expr(e.l), r: this.expr(e.r) };
@@ -161,7 +179,19 @@ function substitute(e: Expr, subst: ReadonlyMap<number, Expr>): Expr {
             otherwise: substitute(e.otherwise, subst),
         };
         case 'call': return { ...e, args: e.args.map((a) => substitute(a, subst)) };
+        case 'index': return { ...e, arr: substitutePlace(e.arr, subst), index: substitute(e.index, subst) };
+        case 'len': return { ...e, arr: substitutePlace(e.arr, subst) };
+        case 'object': return { ...e, fields: e.fields.map(([k, v]) => [k, substitute(v, subst)] as const) };
     }
+}
+
+/** An array parameter rebound to the array local the call passed. */
+function substitutePlace(p: Place, subst: ReadonlyMap<number, Expr>): Place {
+    if (p.p !== 'local') return p;
+    const to = subst.get(p.id);
+    if (!to) return p;
+    if (to.e !== 'read') throw new Error('inline: an array argument must be an array local');
+    return to.place;
 }
 
 function maxId(sys: EirSystem): number {
