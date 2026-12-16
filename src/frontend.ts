@@ -28,6 +28,7 @@ import { dirname, sep } from 'node:path';
 import ts from 'typescript';
 import { engine, withAnyEngine } from './engine';
 import { moduleStateOf, type ModuleState } from './moduleState';
+import { undefinedEquality } from './loops';
 import {
     BOOL, ENTITY, F64, HOST_ENC, STR, VOID,
     type CompShape, type EirModule, type EirSystem, type EirType,
@@ -438,6 +439,10 @@ class SystemLowerer {
         // C has no `undefined` to fall off the end with, and JS would return one.
         if (ret.k !== 'void' && !alwaysReturns(stmts)) {
             throw new NotInSubset(body, `'${name}' can reach its end without returning a ${typeName(ret)}`);
+        }
+        if (undefinedEquality(stmts, this.fns)) {
+            throw new NotInSubset(body, 'compares two values that may both be a read from outside an array: '
+                + 'JS has undefined === undefined, and the compiled NaN equals nothing');
         }
         const paramIds = new Set(bound.map((b) => b.id));
         return { name, params: bound, locals: this.locals.filter((l) => !paramIds.has(l.id)), body: stmts, ret };

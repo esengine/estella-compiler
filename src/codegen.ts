@@ -1067,6 +1067,8 @@ class Emitter {
                 // numbers, so the same answer, without the doubles.
                 const sl = ['<', '<=', '>', '>=', '==', '!='].includes(e.op) ? this.shadowOf(e.l) : null;
                 const sr = sl ? this.shadowOf(e.r) : null;
+                // A shadow is a whole number, never NaN: one compared with itself is a constant.
+                if (sl && sr && sl === sr) return ['==', '<=', '>='].includes(e.op) ? '1' : '0';
                 if (sl && sr) return `(${sl} ${e.op} ${sr})`;
                 const l = coerce(this.expr(e.l), e.l.type, F64);
                 const r = coerce(this.expr(e.r), e.r.type, F64);
@@ -1316,7 +1318,11 @@ class Emitter {
         // An unread parameter or local is a warning, and generated code has none.
         const reads = new Set<number>();
         readsOf(f.body, reads);
-        for (const p of f.params) if (!reads.has(p.id)) this.line(1, `(void)${cName(p)};`);
+        for (const p of f.params) {
+            // An array is two C parameters, and code may use only one of them.
+            if (p.type.k === 'array') this.line(1, `(void)${cName(p)}; (void)${cName(p)}_len;`);
+            else if (!reads.has(p.id)) this.line(1, `(void)${cName(p)};`);
+        }
         this.moved = movedLocals(f.body, (id) => {
             const t = this.byId.get(id)?.type;
             return t?.k === 'array' ? t.elem : null;

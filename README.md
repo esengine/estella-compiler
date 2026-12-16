@@ -28,7 +28,9 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
 - typed array parameters (`Float64Array` … `Uint8ClampedArray`, passed as a
   pointer and a length): reads, writes and `.length`, an index outside the array
   reading NaN (JS: undefined) and writing nothing, a store converting as the
-  constructor does;
+  constructor does. The two agree everywhere but in `===`/`!==` (undefined
+  equals itself, NaN does not), so comparing two values that may both be such a
+  read is refused; a function that returns one returns NaN;
 - objects of numbers, booleans and such objects, held by reference as JS holds
   them (a parameter is `Shape *`). A new object stands only where nothing else
   can hold it yet — a `const`'s value, a `return`, a field of another new
@@ -101,4 +103,5 @@ pnpm typecheck
 - `subset.test.ts` — what falls outside the subset is refused with a line and a reason;
 - `codegen.test.ts` — the emitted C, compiled by the host compiler, gives the same memory image as the interpreter.
 - `module.test.ts` — the language layer with no engine: each export run as TypeScript, through the interpreter and as C, bit for bit.
+- `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), every function run the three ways; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
 - `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.
