@@ -531,6 +531,13 @@ class SystemLowerer {
         } catch (e) {
             if (!this.collected || !(e instanceof NotInSubset)) throw e;
             if (!e.consequence) this.collected.push({ node: e.node, message: e.message, kind: e.kind });
+            // What a dropped declaration names exists for the rest of the scope,
+            // refused: its uses follow from this refusal and are not their own.
+            if (ts.isVariableStatement(node)) {
+                for (const d of node.declarationList.declarations) {
+                    if (ts.isIdentifier(d.name)) this.refusedLocals.add(this.define(d.name.text, REFUSED_PARAM).id);
+                }
+            }
             return [];
         } finally {
             this.pending = outer;
