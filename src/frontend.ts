@@ -244,6 +244,14 @@ class SystemLowerer {
 
     /** The resource local the module's own `let`s are read through, once one is. */
     private moduleLocal: Local | null = null;
+    /** The engine's random-state resource, once a `Math.random()` asks for it. */
+    private randomLocal: Local | null = null;
+    /**
+     * Statements an expression needs run before the statement it is in — a
+     * random draw, taken where C cannot reorder it. Null in a pure helper,
+     * which may not draw at all.
+     */
+    private pending: Stmt[] | null = null;
 
     constructor(
         private readonly comps: Map<string, CompShape>,
@@ -450,9 +458,10 @@ class SystemLowerer {
         const body = ts.isBlock(fn.body)
             ? fn.body.statements.flatMap((s) => this.stmt(s))
             : (() => { throw new NotInSubset(fn, 'the callback must have a block body'); })();
-        // The module's state, if the body touched it, is one more parameter: the
-        // host fills its block like any resource's, from the plan's order.
+        // The module's state and the random state, if the body touched them, are
+        // more parameters: the host fills their blocks like any resource's.
         if (this.moduleLocal) bound.push(this.moduleLocal);
+        if (this.randomLocal) bound.push(this.randomLocal);
         const paramIds = new Set(bound.map((b) => b.id));
         return {
             name,
@@ -463,6 +472,40 @@ class SystemLowerer {
     }
 
     private stmt(node: ts.Statement): Stmt[] {
+        const outer = this.pending;
+        this.pending = [];
+        try {
+            const lowered = this.stmtBody(node);
+            return [...this.pending, ...lowered];
+        } finally {
+            this.pending = outer;
+        }
+    }
+
+    /**
+     * `Math.random()`, as a draw taken just before the statement it is in and
+     * read as a local. In order of appearance, so a line with two draws takes
+     * them in one order on every backend.
+     */
+    private randomDraw(node: ts.Node): Expr {
+        const random = engine().random;
+        if (!random) {
+            throw new NotInSubset(node, 'Math.random is not exactly specified by ECMAScript, and this engine '
+                + 'gives compiled code no random state of its own', 'permanent');
+        }
+        if (!this.pending) throw new NotInSubset(node, 'Math.random in a helper function: only a system may draw');
+        if (!this.randomLocal) {
+            const local: Local = { id: this.next++, name: '%random', type: { k: 'res', name: random.resource, mut: true } };
+            this.locals.push(local);
+            this.randomLocal = local;
+        }
+        const draw: Local = { id: this.next++, name: `%draw${this.next}`, type: F64 };
+        this.locals.push(draw);
+        this.pending.push({ s: 'random', id: draw.id, state: { p: 'field', base: { p: 'local', id: this.randomLocal.id }, path: ['state'] } });
+        return { e: 'read', place: { p: 'local', id: draw.id }, type: F64 };
+    }
+
+    private stmtBody(node: ts.Statement): Stmt[] {
         if (ts.isForOfStatement(node)) return [this.rowLoop(node)];
         if (ts.isExpressionStatement(node)) {
             if (ts.isCallExpression(node.expression)) return this.callStmt(node.expression);
@@ -981,6 +1024,7 @@ class SystemLowerer {
             throw new NotInSubset(node, 'CallExpression is not an expression this subset lowers', 'permanent');
         }
         const fn = (callee as ts.PropertyAccessExpression).name.text as MathFn;
+        if (receiver === 'Math' && (fn as string) === 'random' && node.arguments.length === 0) return this.randomDraw(node);
         const arity = (MATH_FNS as Record<string, number | undefined>)[fn];
         const specified = EXACT_FNS.includes(fn);
         // The two namespaces divide by who specifies the answer, and the message
@@ -1320,6 +1364,15 @@ export function lowerProgram(
     const sources = program.getSourceFiles()
         .filter((sf) => wanted.has(normalizePath(sf.fileName)) && !sf.isDeclarationFile);
 
+    const random = engine().random;
+    if (random) {
+        // The engine's, but a host record the manifest lays out: one field.
+        comps.set(random.resource, {
+            name: random.resource, storage: 'host',
+            fields: new Map([['state', { type: F64, enc: HOST_ENC, offset: null }]]),
+        });
+        userResources.add(random.resource);
+    }
     const root = opts.root ?? commonDirectory(files);
     const moduleStates = new Map<ts.SourceFile, ModuleState>();
     for (const sf of sources) {

@@ -51,6 +51,7 @@ function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
     for (const s of stmts) {
         switch (s.s) {
             case 'let': expr(s.value); break;
+            case 'random': break;
             case 'return': if (s.value) expr(s.value); break;
             case 'assign': expr(s.value); break;
             case 'emit': for (const a of s.args) expr(a); break;
@@ -94,6 +95,7 @@ class Inliner {
     private stmt(s: Stmt): Stmt {
         switch (s.s) {
             case 'let': return { ...s, value: this.expr(s.value) };
+            case 'random': return s;
             case 'return': return s.value ? { ...s, value: this.expr(s.value) } : s;
             case 'continue': case 'break': return s;
             case 'assign': return { ...s, value: this.expr(s.value) };

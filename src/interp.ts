@@ -199,6 +199,14 @@ function exec(
             case 'let':
                 frame.set(s.id, evalExpr(s.value, frame, fns, host, owners));
                 break;
+            case 'random': {
+                const random = engine().random;
+                if (!random) throw new Error('EIR: Math.random, and the engine gives no random state');
+                const next = random.next(readPlace(s.state, frame, host, owners) as number);
+                writePlace(s.state, frame, host, owners, next);
+                frame.set(s.id, random.value(next));
+                break;
+            }
             case 'assign':
                 writePlace(s.target, frame, host, owners, evalExpr(s.value, frame, fns, host, owners));
                 break;

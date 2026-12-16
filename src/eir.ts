@@ -148,6 +148,12 @@ export type Stmt =
     | { readonly s: 'break' }
     | { readonly s: 'let'; readonly id: number; readonly value: Expr }
     /**
+     * `Math.random()`: advance the state at `state` and bind the draw to local
+     * `id`. A statement rather than an expression, so two draws in one line are
+     * taken in one order on every backend — C leaves operand order open.
+     */
+    | { readonly s: 'random'; readonly id: number; readonly state: Place }
+    /**
      * Append one record to a channel. Commands are a QUEUE the runner flushes at
      * system end, not calls — so `despawn`, `spawn` and `EventWriter.send` are
      * one statement with the record name as data, rather than an opcode each.
@@ -300,6 +306,8 @@ function stmtText(s: Stmt, locals: ReadonlyMap<number, Local>, indent: string): 
             return [`${indent}${placeName(s.target, locals)} = ${exprText(s.value, locals)}`];
         case 'let':
             return [`${indent}let ${locals.get(s.id)?.name ?? `%${s.id}`} = ${exprText(s.value, locals)}`];
+        case 'random':
+            return [`${indent}let ${locals.get(s.id)?.name ?? `%${s.id}`} = random(${placeName(s.state, locals)})`];
         case 'return':
             return [s.value ? `${indent}return ${exprText(s.value, locals)}` : `${indent}return`];
         case 'continue': return [`${indent}continue`];

@@ -113,6 +113,19 @@ export interface EngineStrings {
 /** What one field of a script component holds, in its f64 slot. */
 export type ScriptFieldKind = 'number' | 'boolean' | 'string';
 
+/**
+ * Compiled `Math.random`: mulberry32, its state (a signed 32-bit integer) the
+ * one f64 field `state` of an engine resource, as a module has no data. The
+ * emitted C draws exactly what `next` and `value` describe.
+ */
+export interface EngineRandom {
+    readonly resource: string;
+    /** The state after `state`. */
+    next(state: number): number;
+    /** The number in [0, 1) a state stands for. */
+    value(state: number): number;
+}
+
 export interface EngineFacts {
     /** Every engine component, by name. */
     readonly components: Readonly<Record<string, EngineComponentLayout>>;
@@ -128,6 +141,8 @@ export interface EngineFacts {
     /** Absent when the engine's script storage cannot hold a string field: a
      *  component with one is then refused, as it was before strings existed. */
     readonly strings?: EngineStrings;
+    /** Absent when the engine gives compiled code no random state: `Math.random` is then refused. */
+    readonly random?: EngineRandom;
 }
 
 let installed: EngineFacts | null = null;

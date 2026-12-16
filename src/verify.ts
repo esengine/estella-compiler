@@ -187,6 +187,18 @@ class Verifier {
             case 'return':
                 if (s.value !== null) this.fail('a system statement returns a value');
                 break;
+            case 'random': {
+                if (!engine().random) this.fail('Math.random, and the engine gives no random state');
+                const local = this.local(s.id)?.type;
+                if (local && local.k !== 'f64') this.fail(`a random draw bound to a ${typeName(local)}`);
+                const state = this.placeType(s.state);
+                if (state && state.k !== 'f64') this.fail(`random state is a ${typeName(state)}`);
+                const root = this.rootType(s.state);
+                if (root && (root.k !== 'res' || !root.mut || root.name !== engine().random?.resource)) {
+                    this.fail('random state must be the engine\'s writable random resource');
+                }
+                break;
+            }
             case 'let': {
                 const declared = this.local(s.id)?.type;
                 const actual = this.exprType(s.value);
