@@ -134,7 +134,14 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         case 'len': return (readPlace(e.arr, frame, host, owners) as ArrayLike<number>).length;
         case 'text': return e.value as unknown as number;
         case 'strop': return textOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as number;
-        case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as number;
+        case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64') as number;
+        case 'oop': {
+            const a = e.args.map((x) => evalExpr(x, frame, fns, host, owners) as unknown);
+            // JS's own: a field of undefined throws its TypeError, after a value written is evaluated.
+            if (e.op === 'get') return (a[0] as Record<string, number>)[e.field]!;
+            if (e.op === 'set') { (a[0] as Record<string, unknown>)[e.field] = a[1]; return undefined as unknown as number; }
+            return a[0] === a[1];
+        }
         // A new object; a function returning one returns it, which a caller
         // given a copy cannot tell apart, as nothing else holds it.
         case 'object':
@@ -164,10 +171,12 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             if (!def) throw new Error(`EIR: no function '${e.target.name}'`);
             const inner = new Frame();
             def.params.forEach((p, i) => inner.set(p.id, a[i]));
-            const out = exec(def.body, inner, fns, host, owners);
+            const out = returned(exec(def.body, inner, fns, host, owners));
             // A module function's body is one `return <expr>`; the control-flow
             // exits belong to a system and cannot reach here.
             if (def.ret.k === 'void') return undefined as unknown as number;
+            // An object held by reference may be undefined: an element that was not there.
+            if (def.ret.k === 'obj') return out as unknown as number;
             if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {
                 throw new Error(`EIR: '${def.name}' returned nothing`);
             }
@@ -216,8 +225,15 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
 const LEFT = Symbol('return');
 const NEXT_ROW = Symbol('continue');
 const NO_MORE_ROWS = Symbol('break');
+/** A return of undefined (an object an array did not have): undefined itself is a block that ran to its end. */
+const RETURNED_UNDEFINED = Symbol('undefined');
 
-type Exit = number | boolean | undefined | typeof LEFT | typeof NEXT_ROW | typeof NO_MORE_ROWS;
+type Exit = number | boolean | undefined | typeof LEFT | typeof NEXT_ROW | typeof NO_MORE_ROWS | typeof RETURNED_UNDEFINED;
+
+/** What a function's body gave, as its caller sees it. */
+function returned(out: Exit): Exit {
+    return out === RETURNED_UNDEFINED ? undefined : out;
+}
 
 function exec(
     stmts: readonly Stmt[], frame: Frame, fns: Fns, host: EirHost, owners: Owners,
@@ -225,7 +241,8 @@ function exec(
     for (const s of stmts) {
         switch (s.s) {
             case 'return':
-                return s.value === null ? LEFT : evalExpr(s.value, frame, fns, host, owners);
+                if (s.value === null) return LEFT;
+                return evalExpr(s.value, frame, fns, host, owners) ?? RETURNED_UNDEFINED;
             case 'continue': return NEXT_ROW;
             case 'break': return NO_MORE_ROWS;
             case 'let':
@@ -421,18 +438,19 @@ const NO_WORLD: EirHost = {
  * Call one of a module's functions by name: the reference answer every backend
  * is compared against, as `runSystem` is for a system.
  */
-export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number | boolean | string | number[] | FnObject | undefined {
+export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number | boolean | string | number[] | FnObject[] | FnObject | undefined {
     const def = fns.get(name);
     if (!def) throw new Error(`EIR: no function '${name}'`);
     return withAnyEngine(() => {
         const frame = new Frame();
         def.params.forEach((p, i) => frame.set(p.id, args[i]));
-        const out = exec(def.body, frame, fns, NO_WORLD, new Map());
+        const out = returned(exec(def.body, frame, fns, NO_WORLD, new Map()));
         if (def.ret.k === 'void') return undefined;
+        if (def.ret.k === 'obj') return out as unknown as FnObject;
         if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {
             throw new Error(`EIR: '${name}' returned nothing`);
         }
-        return out as number | boolean | string | number[] | FnObject;
+        return out as number | boolean | string | number[] | FnObject[] | FnObject;
     });
 }
 
@@ -440,7 +458,7 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
 export interface FnObject { [field: string]: number | boolean | FnObject }
 
 /** What a module function takes: a number, a boolean, an object or a typed array it may write. */
-export type FnArg = number | boolean | string | number[] | FnObject | Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array
+export type FnArg = number | boolean | string | number[] | FnObject[] | FnObject | Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array
     | Uint16Array | Int8Array | Uint8Array | Uint8ClampedArray;
 
 /**
@@ -449,9 +467,10 @@ export type FnArg = number | boolean | string | number[] | FnObject | Float64Arr
  * included. What JS answers undefined (a hole, a missing key, `pop` of an
  * empty array) this layer answers NaN.
  */
-export function listOp(op: ListOp, a: readonly unknown[]): unknown {
+export function listOp(op: ListOp, a: readonly unknown[], numbers = true): unknown {
     const v = listOpRaw(op, a);
-    return v === undefined && (op === 'get' || op === 'pop') ? NaN : v;
+    // An array of objects answers undefined as itself: a field of it throws.
+    return numbers && v === undefined && (op === 'get' || op === 'pop') ? NaN : v;
 }
 
 /** listOp, with JS's undefined left as it is: what a test of the range analysis needs to see. */

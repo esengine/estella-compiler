@@ -89,12 +89,6 @@ static inline void es_list_grow(es_list *l, uint32_t n) {
     if (n > l->len) l->len = n;
 }
 
-/* Whether k is an array index (a whole number below 2^32 - 1, -0 the index 0), and which. */
-static inline int es_index_key(double k, uint32_t *i) {
-    if (!(k >= 0.0 && k <= 4294967294.0) || k != trunc(k)) return 0;
-    *i = (uint32_t)k;
-    return 1;
-}
 static inline es_prop *es_list_prop(es_list *l, double k) {
     uint32_t j;
     for (j = 0; j < l->nprops; j++) if (l->props[j].key == k) return &l->props[j];

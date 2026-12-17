@@ -109,7 +109,17 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                 case 'strop': set(inst, { value: textOp(inst.fn, a.map((x) => get(x).value)) as number, undef: false }); break;
                 case 'lop': {
                     const v = listOpRaw(inst.fn, a.map((x) => get(x).value));
-                    set(inst, v === undefined && (inst.fn === 'get' || inst.fn === 'pop') ? { value: NaN, undef: true } : { value: v as number, undef: false });
+                    // An array of objects answers undefined as itself.
+                    set(inst, v === undefined && (inst.fn === 'get' || inst.fn === 'pop') && inst.type.k === 'f64'
+                        ? { value: NaN, undef: true } : { value: v as number, undef: false });
+                    break;
+                }
+                case 'oop': {
+                    const o = get(a[0]!).value as unknown as Record<string, number>;
+                    // JS's own TypeError for a field of undefined, a value written evaluated first.
+                    if (inst.fn === 'get') set(inst, { value: o[inst.field]!, undef: false });
+                    else if (inst.fn === 'set') o[inst.field] = get(a[1]!).value as number;
+                    else set(inst, { value: o === (get(a[1]!).value as unknown), undef: false });
                     break;
                 }
                 case 'object': {

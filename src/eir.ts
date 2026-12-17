@@ -70,12 +70,25 @@ export type EirType =
      * (`a[-1]`, `a[1.5]`) are kept as JS keeps them. Not `array`, a typed
      * array of fixed length.
      */
-    | { readonly k: 'list'; readonly elem: EirType };
+    | { readonly k: 'list'; readonly elem: EirType }
+    /**
+     * An object a module function holds by reference, as JS holds every
+     * object: two names, or a name and an array's element, are one object, and
+     * a write through either is seen through both. A shape is one of these,
+     * rather than a `struct`, when the module keeps it in an array: there it
+     * outlives the statement that made it and is shared. Counted by reference
+     * in C. A read of an element that is not there is `undefined`, and a field
+     * of that throws a TypeError, as in JS. Its fields are numbers and
+     * booleans.
+     */
+    | { readonly k: 'obj'; readonly name: string };
 
 /** A fixed object shape: its fields, each a number, a boolean or another shape. */
 export interface StructDef {
     readonly name: string;
     readonly fields: readonly (readonly [string, EirType])[];
+    /** Held by reference (`obj`), because the module keeps the shape in arrays. */
+    readonly boxed?: boolean;
 }
 
 /** A typed array's element type, one per JS typed array constructor of numbers. */
@@ -94,6 +107,28 @@ export const ENTITY: EirType = { k: 'entity' };
 export const VOID: EirType = { k: 'void' };
 export const STRING: EirType = { k: 'string' };
 export const NUMBERS: EirType = { k: 'list', elem: { k: 'f64' } };
+
+/** Whether two types are one: the same kind, shape, element type. */
+export function sameType(a: EirType, b: EirType): boolean {
+    if (a.k !== b.k) return false;
+    if ((a.k === 'struct' || a.k === 'obj') && (b.k === 'struct' || b.k === 'obj')) return a.name === b.name;
+    if (a.k === 'array' && b.k === 'array') return a.elem === b.elem;
+    if (a.k === 'list' && b.k === 'list') return sameType(a.elem, b.elem);
+    return true;
+}
+
+/**
+ * What a module function does with an object it holds by reference (`obj`).
+ * A field read or written of `undefined` (an array's element that is not
+ * there) throws a TypeError, as JS throws one.
+ */
+export type ObjOp =
+    /** (obj) -> the field's value: `o.f` */
+    | 'get'
+    /** (obj, value) -> void: `o.f = v` */
+    | 'set'
+    /** (obj, obj) -> boolean: `a === b`, the same object, undefined only itself */
+    | 'same';
 
 /**
  * What a module function does with arrays, each as ECMAScript says. A read of
@@ -223,16 +258,18 @@ export type Expr =
     | { readonly e: 'index'; readonly arr: Place; readonly index: Expr; readonly type: EirType }
     | { readonly e: 'len'; readonly arr: Place; readonly type: EirType }
     /**
-     * `{ x: a, y: b }`, every field of its shape given, in the shape's order: a
-     * new object. Only where nothing else can hold it yet — a `const`'s value,
-     * a `return`, a field of another literal — so a copy and the object are
-     * the same thing.
+     * `{ x: a, y: b }`, every field of its shape given, in the order written: a
+     * new object. A `struct` only where nothing else can hold it yet — a
+     * `const`'s value, a `return`, a field of another literal — so a copy and
+     * the object are the same thing; an `obj` anywhere, as it is counted.
      */
     | { readonly e: 'object'; readonly fields: readonly (readonly [string, Expr])[]; readonly type: EirType }
     /** A string literal in a module function. */
     | { readonly e: 'text'; readonly value: string; readonly type: EirType }
     | { readonly e: 'strop'; readonly op: StrOp; readonly args: readonly Expr[]; readonly type: EirType }
-    | { readonly e: 'lop'; readonly op: ListOp; readonly args: readonly Expr[]; readonly type: EirType };
+    | { readonly e: 'lop'; readonly op: ListOp; readonly args: readonly Expr[]; readonly type: EirType }
+    /** `field` is the one `get` reads and `set` writes; `same` has none. */
+    | { readonly e: 'oop'; readonly op: ObjOp; readonly args: readonly Expr[]; readonly field: string; readonly type: EirType };
 
 export type CallTarget =
     /** Only the Math operations ECMAScript specifies exactly. */
@@ -445,6 +482,7 @@ export function typeName(t: EirType): string {
         case 'struct': return `struct<${t.name}>`;
         case 'string': return 'string';
         case 'list': return `${typeName(t.elem)}[]`;
+        case 'obj': return `obj<${t.name}>`;
         case 'query': return `query<${t.args.map((a) => (a.mut ? `mut ${a.comp}` : a.comp)).join(', ')}>`;
         default: return t.k;
     }
@@ -466,6 +504,10 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'text': return JSON.stringify(e.value);
         case 'strop': return `${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
         case 'lop': return `list.${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
+        case 'oop':
+            return e.op === 'get' ? `${exprText(e.args[0]!, locals)}.${e.field}`
+                : e.op === 'set' ? `${exprText(e.args[0]!, locals)}.${e.field} := ${exprText(e.args[1]!, locals)}`
+                    : `same(${exprText(e.args[0]!, locals)}, ${exprText(e.args[1]!, locals)})`;
         case 'bin':
         case 'logic': return `(${exprText(e.l, locals)} ${e.op} ${exprText(e.r, locals)})`;
         case 'neg': return `-${exprText(e.v, locals)}`;

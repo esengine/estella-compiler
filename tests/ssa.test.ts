@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildSsa, callFn, lowerModule, printSsa, uninstallEngine, type FnArg, type ModuleLowering, type SsaFn } from '../src/index';
-import { codec, isArray } from './differential';
+import { answerOf, codec, copyArgs } from './differential';
 import { generateModule } from './fuzz/generate';
 import { runSsa } from './ssaInterp';
 
@@ -27,17 +27,16 @@ function ssaOf(lowered: ModuleLowering): Map<string, SsaFn> {
 function compare(lowered: ModuleLowering, calls: number, seed: number): string[] {
     const ssa = ssaOf(lowered);
     const { tuples, decode, encode } = codec(lowered, { calls, seed });
-    const copy = (args: readonly FnArg[]): FnArg[] => args.map((a) => (isArray(a) ? a.slice()
-        : typeof a === 'object' ? structuredClone(a) : a));
+
     const wrong: string[] = [];
     for (const name of lowered.exports) {
         const f = lowered.fns.get(name)!;
         for (const args of tuples(f.params.map((p) => p.type))) {
-            const a = copy(args);
-            const b = copy(args);
-            const want = decode(callFn(lowered.fns, name, a), a);
-            const got = decode(runSsa(ssa, name, b) as never, b);
-            if (got !== want) wrong.push(`${name}(${encode(args)}) = ${want}, SSA gave ${got}`);
+            const a = copyArgs(args);
+            const b = copyArgs(args);
+            const want = decode(answerOf(() => callFn(lowered.fns, name, a)), a, f);
+            const got = decode(answerOf(() => runSsa(ssa, name, b) as never), b, f);
+            if (got !== want) wrong.push(`${name}(${encode(args, f)}) = ${want}, SSA gave ${got}`);
         }
     }
     return wrong;

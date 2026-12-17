@@ -14,7 +14,7 @@ import {
     analyzeModule, buildSsa, lowerModule, uninstallEngine,
     type FnArg, type ModuleLowering, type Range, type Ranges, type SsaFn,
 } from '../src/index';
-import { codec, isArray } from './differential';
+import { answerOf, codec, copyArgs } from './differential';
 import { generateModule } from './fuzz/generate';
 import { runSsa } from './ssaInterp';
 
@@ -42,11 +42,12 @@ function unsound(lowered: ModuleLowering, calls: number, seed: number): string[]
     for (const name of lowered.exports) {
         const f = lowered.fns.get(name)!;
         for (const args of tuples(f.params.map((p) => p.type))) {
-            const shown = encode(args);
-            const copy = args.map((a): FnArg => (isArray(a) ? a.slice() : typeof a === 'object' ? structuredClone(a) : a));
+            const shown = encode(args, f);
+            const copy = copyArgs(args);
             // An array's length as each function sees its array values: they are parameters.
             const lengths = new Map<string, number>();
-            runSsa(ssa, name, copy, (fn, inst, value, undef) => {
+            // A call that throws (a field of undefined) is checked up to the throw.
+            answerOf(() => runSsa(ssa, name, copy, (fn, inst, value, undef) => {
                 if (inst.type.k === 'array') lengths.set(`${fn.name}:${inst.id}`, (value as ArrayLike<number>).length);
                 if (inst.type.k !== 'f64' || typeof value !== 'number' || wrong.length >= 5) return;
                 const r = ranges.get(fn.name)!.of(inst.id);
@@ -56,7 +57,7 @@ function unsound(lowered: ModuleLowering, calls: number, seed: number): string[]
                     if (!why && len !== undefined && !Number.isNaN(value) && value > len + bd.off) why = `above length + ${bd.off} (${len})`;
                 }
                 if (why) wrong.push(`${fn.name} %${inst.id} (${inst.op}${'bin' in inst ? ` ${inst.bin}` : ''}${'fn' in inst ? ` ${inst.fn}` : ''}) = ${value}: ${why}; in ${name}(${shown})`);
-            });
+            }) as never);
         }
     }
     return wrong;

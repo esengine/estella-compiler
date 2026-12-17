@@ -397,12 +397,15 @@ export function analyzeRanges(
                 return NONE;
             case 'lop':
                 // An element may be any number, or a hole or a missing key: undefined.
-                if (i.fn === 'get' || i.fn === 'pop') return { ...TOP, undef: true };
+                // An object's undefined is an object of its own (ES_UNDEF), not a number NaN stands for.
+                if (i.fn === 'get' || i.fn === 'pop') return i.type.k === 'f64' ? { ...TOP, undef: true } : NONE;
                 if (i.fn === 'length') return interval(0, 4294967295);
                 if (i.fn === 'push') return interval(0, 4294967295);
                 if (i.fn === 'indexOf') return interval(-1, 4294967294);
                 return NONE;
             case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
+            // A field of an object kept in arrays is a number or a boolean: undefined is never stored in one (undefinedList).
+            case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : NONE;
             case 'store': case 'setField': return NONE;
             case 'pi': {
                 const c = f.values[i.cond]!;
@@ -428,7 +431,7 @@ export function analyzeRanges(
         for (const b of order) {
             const block = f.blocks[b]!;
             for (const i of [...block.phis, ...block.insts]) {
-                if ((i.op === 'object' || i.op === 'setField')
+                if (((i.op === 'object' && i.type.k === 'struct') || i.op === 'setField')
                     && i.args.slice(i.op === 'setField' ? 1 : 0).some((x) => get(x).undef) && !fieldsUndef) {
                     fieldsUndef = true;
                     changed = true;
@@ -536,7 +539,13 @@ export function undefinedComparison(f: SsaFn, r: Ranges): ValueId | null {
 export function undefinedList(f: SsaFn, r: Ranges): string | null {
     for (let id = 0; id < f.values.length; id++) {
         const inst = f.values[id]!;
-        if (inst.op !== 'lop' || !r.reachable.has(inst.block)) continue;
+        if (!r.reachable.has(inst.block)) continue;
+        // A field of an object held by reference holds a number, and is read from where no analysis follows it.
+        if ((inst.op === 'object' && inst.type.k === 'obj' && inst.args.some((a) => r.of(a).undef))
+            || (inst.op === 'oop' && inst.fn === 'set' && r.of(inst.args[1]!).undef)) {
+            return 'stores a value that may be undefined in a field of an object kept in arrays';
+        }
+        if (inst.op !== 'lop') continue;
         const at = (k: number) => (inst.args[k] === undefined ? null : r.of(inst.args[k]!));
         const undef = (k: number): boolean => at(k)?.undef ?? false;
         switch (inst.fn) {

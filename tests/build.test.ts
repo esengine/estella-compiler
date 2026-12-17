@@ -16,7 +16,7 @@ import {
     CFLAGS, build, compilerFlags, findEmcc, findHostCC, lowerModule, uninstallEngine, type FnArg,
 } from '../src/index';
 import { main } from '../src/cli';
-import { codec, isArray, type Native } from './differential';
+import { answerOf, codec, copyArgs, isArray, type Native } from './differential';
 import * as source from './fixtures/functions';
 
 uninstallEngine();
@@ -115,5 +115,38 @@ describe('build', () => {
         expect(lists.sum!(odd)).toBe(3);
         expect(lists.sum!([1, 'x' as unknown as number])).toBe(listNative.sum!([1, 'x' as unknown as number]));
         expect(readFileSync(join(out, 'js', 'functions.d.ts'), 'utf8')).toMatch(/export declare function lerp\(a: number, b: number, t: number\): number;/);
+
+        // Arrays of objects cross with each object once, written back into the caller's objects, and a throw thrown as JS's.
+        const objFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/objects.ts');
+        const objOut = mkdtempSync(join(tmpdir(), 'estella-build-objects-'));
+        const objReport = build({ files: [objFile], out: objOut, target: 'wasm' });
+        const objLowered = lowerModule([objFile]);
+        expect([...objReport.compiled].sort()).toEqual([...objLowered.exports].sort());
+        const objs = (await import(pathToFileURL(join(objOut, 'objects.js')).href)) as Native;
+        const objNative = (await import(pathToFileURL(objFile).href)) as Native;
+        const oc = codec(objLowered, { calls: 80, seed: 9 });
+        const objWrong: string[] = [];
+        for (const name of objLowered.exports) {
+            const f = objLowered.fns.get(name)!;
+            for (const args of oc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args);
+                const b = copyArgs(args);
+                const want = oc.decode(answerOf(() => objNative[name]!(...a)), a, f);
+                const got = oc.decode(answerOf(() => objs[name]!(...b)), b, f);
+                if (got !== want) objWrong.push(`${name}(${oc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(objWrong.slice(0, 5)).toEqual([]);
+        // The object handed back is the caller's own; one made in C is a new JS object, the same one wherever it is.
+        const pts = [{ x: 1, y: 2 }, { x: 5, y: 0 }];
+        expect(objs.best!(pts)).toBe(pts[1]);
+        const made = objs.made!(3) as unknown as { x: number }[];
+        expect(made.map((p) => p.x)).toEqual([0, 1, 2]);
+        expect(() => objs.first!([])).not.toThrow();
+        expect(() => objs.late!([], { x: 1, y: 1 })).toThrow(TypeError);
+        // An object with a field more than its shape, or an array holding something else, runs as JS.
+        const extra = [{ x: 1, y: 2, z: 3 }];
+        expect(objs.sumX!(extra as unknown as FnArg)).toBe(1);
+        expect(objs.sumX!([{ x: 1, y: 2 }, 7] as unknown as FnArg)).toBe(objNative.sumX!([{ x: 1, y: 2 }, 7] as unknown as FnArg));
     }, 300_000);
 });

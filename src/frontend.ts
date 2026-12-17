@@ -36,7 +36,7 @@ import {
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
-    type MathFn, typeName, ARRAY_CTORS, type StructDef,
+    type MathFn, typeName, ARRAY_CTORS, type StructDef, sameType,
 } from './eir';
 
 /** How a module function's types are read: through the checker, objects included. */
@@ -45,6 +45,11 @@ export interface ModuleTypes {
     /** The EIR type of a TS type, registering an object shape the first time; null when there is none. */
     of(t: ts.Type): EirType | null;
     readonly structs: ReadonlyMap<string, StructDef>;
+    /**
+     * Note the shapes `node` keeps in arrays, before anything is lowered: each
+     * is an `obj`, held by reference, wherever it appears.
+     */
+    scan(node: ts.Node): void;
 }
 
 export interface Diagnostic {
@@ -257,13 +262,9 @@ function concat(a: Expr, b: Expr): Expr {
     return { e: 'strop', op: 'concat', args: [a, b], type: STRING };
 }
 
-function structOnly(t: EirType | null): EirType | null {
-    return t && t.k === 'struct' ? t : null;
-}
-
 /** An object shape or an array of numbers: what a parameter's checker type may lower to beyond the annotations. */
 function structOrList(t: EirType | null): EirType | null {
-    return t && (t.k === 'struct' || t.k === 'list') ? t : null;
+    return t && (t.k === 'struct' || t.k === 'list' || t.k === 'obj') ? t : null;
 }
 
 /**
@@ -471,7 +472,7 @@ class SystemLowerer {
             }
             return { s: 'return', value };
         }
-        if (value.type.k !== this.fnReturn!.k) {
+        if (!sameType(value.type, this.fnReturn!)) {
             throw new NotInSubset(node, `returns a ${typeName(value.type)} where ${typeName(this.fnReturn!)} is declared`);
         }
         return { s: 'return', value };
@@ -786,7 +787,7 @@ class SystemLowerer {
             }
             // A string local holds an id, which nothing can drop while the
             // system runs; only storing it into a field is a copy.
-            if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str' && value.type.k !== 'string' && value.type.k !== 'list') {
+            if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str' && value.type.k !== 'string' && value.type.k !== 'list' && value.type.k !== 'obj') {
                 // A component or query is a reference, and the contract has no
                 // reference values — only memory it was handed, and numbers.
                 throw new NotInSubset(d, `a local cannot hold a ${value.type.k}`, 'permanent');
@@ -1165,7 +1166,9 @@ class SystemLowerer {
         }
         let right: ts.Expression = node.right;
         while (ts.isParenthesizedExpression(right)) right = right.expression;
-        if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isObjectLiteralExpression(right)) {
+        // An object held by reference is pointed at a new one; a component's composite field is filled.
+        if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isObjectLiteralExpression(right)
+            && !(this.types && this.literalType(right)?.k === 'obj')) {
             return this.compositeAssign(node, right);
         }
         return [this.plainAssignment(node)];
@@ -1190,15 +1193,24 @@ class SystemLowerer {
             || (e.e === 'read' && e.place.p === 'local' && this.fresh.has(e.place.id));
     }
 
+    /** The shape an object literal makes: a `struct`, or an `obj` when the module keeps the shape in arrays. */
+    private literalType(node: ts.ObjectLiteralExpression): (EirType & { k: 'struct' | 'obj' }) | null {
+        const checker = this.types!.checker;
+        // Its own type, or, where that has no shape (a field typed never: `y: [][0]!`), the one its context asks for.
+        let t = this.types!.of(checker.getTypeAtLocation(node));
+        const ctx = t ? undefined : checker.getContextualType(node);
+        if (ctx) t = this.types!.of(ctx);
+        return t && (t.k === 'struct' || t.k === 'obj') ? t : null;
+    }
+
     /** `{ x: a, y: b }` as a new object of its shape; each field holding an object is given a new one. */
     private objectLiteral(node: ts.ObjectLiteralExpression): Expr {
-        const type = structOnly(this.types!.of(this.types!.checker.getTypeAtLocation(node)));
-        if (!type || type.k !== 'struct') {
+        const type = this.literalType(node);
+        if (!type) {
             throw new NotInSubset(node, 'an object literal must be of numbers, booleans and such objects', 'permanent');
         }
         const def = this.types!.structs.get(type.name)!;
         const given = new Map<string, Expr>();
-        // In the order written, as JS evaluates them; then in the shape's order.
         for (const prop of node.properties) {
             const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : null;
             if (!name || !(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) {
@@ -1219,17 +1231,14 @@ class SystemLowerer {
             } else {
                 value = this.expr(init);
             }
-            if (value.type.k !== field[1].k || (value.type.k === 'struct' && field[1].k === 'struct' && value.type.name !== field[1].name)) {
+            if (!sameType(value.type, field[1])) {
                 throw new NotInSubset(init, `field '${name}' is a ${typeName(field[1])}, not a ${typeName(value.type)}`);
             }
             given.set(name, value);
         }
-        const fields = def.fields.map(([n]): readonly [string, Expr] => {
-            const v = given.get(n);
-            if (!v) throw new NotInSubset(node, `the object literal leaves out '${n}'`);
-            return [n, v];
-        });
-        return { e: 'object', fields, type };
+        for (const [n] of def.fields) if (!given.has(n)) throw new NotInSubset(node, `the object literal leaves out '${n}'`);
+        // In the order written: JS evaluates them so, and a value may call something that writes.
+        return { e: 'object', fields: [...given], type };
     }
 
     /** `node` lowered when it is a string in a module function, else null; nothing is lowered twice. */
@@ -1255,6 +1264,47 @@ class SystemLowerer {
         return e;
     }
 
+    /** An element for an array of `elem`: a value stored, a value looked for. */
+    private listValue(node: ts.Expression, elem: EirType, what: string): Expr {
+        const e = this.expr(node);
+        if (!sameType(e.type, elem)) throw new NotInSubset(node, `${what} is a ${typeName(elem)}, not a ${typeName(e.type)}`);
+        return e;
+    }
+
+    /** `node` lowered when it is an object held by reference (`obj`), else null; nothing is lowered twice. */
+    private objOf(node: ts.Expression): Expr | null {
+        if (!this.types) return null;
+        if (this.types.of(this.types.checker.getTypeAtLocation(node))?.k !== 'obj') return null;
+        const e = this.expr(node);
+        return e.type.k === 'obj' ? e : null;
+    }
+
+    /** A field of an `obj`'s shape, by name, or a refusal. */
+    private objField(node: ts.Node, o: Expr, name: string): EirType {
+        const def = this.types!.structs.get((o.type as { name: string }).name)!;
+        const field = def.fields.find(([n]) => n === name);
+        if (!field) throw new NotInSubset(node, `'${name}' is not a field of ${def.name}`);
+        return field[1];
+    }
+
+    /** `o.f = v`, `o.f += v`, `o.f++` on an object held by reference. */
+    private fieldWrite(node: ts.Expression, target: ts.PropertyAccessExpression, o: Expr, unary: boolean): Stmt[] {
+        const name = target.name.text;
+        const type = this.objField(target.name, o, name);
+        const pre: Stmt[] = [];
+        const reads = unary || (ts.isBinaryExpression(node) && node.operatorToken.kind !== ts.SyntaxKind.EqualsToken);
+        // The object taken once, as JS takes it, though read and written.
+        const obj = reads ? this.once(o, pre) : o;
+        let value: Expr;
+        if (type.k === 'f64') {
+            value = this.writtenValue(node, unary, { e: 'oop', op: 'get', args: [obj], field: name, type }, `field '${name}'`);
+        } else {
+            if (reads || !ts.isBinaryExpression(node)) throw new NotInSubset(node, `field '${name}' is a ${typeName(type)}, only assigned`);
+            value = this.listValue(node.right, type, `field '${name}'`);
+        }
+        return [...pre, { s: 'do', value: { e: 'oop', op: 'set', args: [obj, value], field: name, type: VOID } }];
+    }
+
     /** `xs.push(1)`, `xs.slice(2)` …: an array call, or null when the receiver is no array of numbers. */
     private listCall(node: ts.CallExpression): Expr | null {
         const callee = node.expression;
@@ -1262,18 +1312,23 @@ class SystemLowerer {
         const receiver = this.listOf(callee.expression);
         if (!receiver) return null;
         const name = callee.name.text;
-        const nums = node.arguments.map((a) => this.listNumber(a, `${name}'s argument`));
+        const elem = (receiver.type as { elem: EirType }).elem;
+        const n = node.arguments.length;
         const arity = (lo: number, hi: number): void => {
-            if (nums.length < lo || nums.length > hi) throw new NotInSubset(node, `${name} takes ${lo} to ${hi} arguments`);
+            if (n < lo || n > hi) throw new NotInSubset(node, `${name} takes ${lo} to ${hi} arguments`);
         };
-        const op = (o: ListOp, type: EirType): Expr => ({ e: 'lop', op: o, args: [receiver, ...nums], type });
+        // The first `valued` arguments are elements, the rest numbers (a start, an end), each lowered in order.
+        const op = (o: ListOp, type: EirType, valued: number): Expr => ({
+            e: 'lop', op: o, type,
+            args: [receiver, ...node.arguments.map((a, i) => (i < valued ? this.listValue(a, elem, `${name}'s argument`) : this.listNumber(a, `${name}'s argument`)))],
+        });
         switch (name) {
-            case 'push': return op('push', F64);
-            case 'pop': arity(0, 0); return op('pop', F64);
-            case 'slice': arity(0, 2); return op('slice', NUMBERS);
-            case 'indexOf': arity(1, 2); return op('indexOf', F64);
-            case 'includes': arity(1, 2); return op('includes', BOOL);
-            case 'fill': arity(1, 3); return op('fill', NUMBERS);
+            case 'push': return op('push', F64, n);
+            case 'pop': arity(0, 0); return op('pop', elem, 0);
+            case 'slice': arity(0, 2); return op('slice', receiver.type, 0);
+            case 'indexOf': arity(1, 2); return op('indexOf', F64, 1);
+            case 'includes': arity(1, 2); return op('includes', BOOL, 1);
+            case 'fill': arity(1, 3); return op('fill', receiver.type, 1);
             default: throw new NotInSubset(node, `array method '${name}' is not in this layer`);
         }
     }
@@ -1381,6 +1436,10 @@ class SystemLowerer {
             : ts.isBinaryExpression(node) ? node.left : null;
         // `a[i]! += v`: under noUncheckedIndexedAccess the target is written with a `!`.
         while (target && (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))) target = target.expression;
+        if (target && ts.isPropertyAccessExpression(target)) {
+            const o = this.objOf(target.expression);
+            if (o) return this.fieldWrite(node, target, o, unary);
+        }
         if (target && ts.isPropertyAccessExpression(target) && target.name.text === 'length') return this.lengthWrite(node, target, unary);
         if (!target || !ts.isElementAccessExpression(target)) return null;
         const pre: Stmt[] = [];
@@ -1393,8 +1452,14 @@ class SystemLowerer {
             const xs = reads ? this.once(list, pre) : list;
             const key = this.listNumber(target.argumentExpression, 'an array key');
             const k = reads ? this.once(key, pre) : key;
-            const current: Expr = { e: 'lop', op: 'get', args: [xs, k], type: F64 };
-            const value = this.writtenValue(node, unary, current, 'an array element');
+            const elem = (list.type as { elem: EirType }).elem;
+            let value: Expr;
+            if (elem.k === 'f64') {
+                value = this.writtenValue(node, unary, { e: 'lop', op: 'get', args: [xs, k], type: F64 }, 'an array element');
+            } else {
+                if (reads || !ts.isBinaryExpression(node)) throw new NotInSubset(node, `an element that is a ${typeName(elem)} is only assigned`);
+                value = this.listValue(node.right, elem, 'an array element');
+            }
             return [...pre, { s: 'do', value: { e: 'lop', op: 'set', args: [xs, k, value], type: VOID } }];
         }
         const index = reads ? this.once(this.arrayIndex(target), pre) : this.arrayIndex(target);
@@ -1661,8 +1726,7 @@ class SystemLowerer {
             const args = node.arguments.map((a) => this.expr(a));
             args.forEach((a, i) => {
                 const want = target.params[i]!.type;
-                if (a.type.k !== want.k || (a.type.k === 'array' && want.k === 'array' && a.type.elem !== want.elem)
-                    || (a.type.k === 'struct' && want.k === 'struct' && a.type.name !== want.name)) {
+                if (!sameType(a.type, want)) {
                     throw new NotInSubset(node.arguments[i]!,
                         `${target.name} takes a ${typeName(want)} here, not a ${typeName(a.type)}`);
                 }
@@ -1818,9 +1882,17 @@ class SystemLowerer {
             const l = this.expr(node.left);
             const r = this.expr(node.right);
             if (l.type.k === 'string' || r.type.k === 'string') return this.textBinary(node, op, l, r);
+            if (l.type.k === 'obj' || r.type.k === 'obj') {
+                // === asks whether two names hold one object.
+                if ((op === '==' || op === '!=') && sameType(l.type, r.type)) {
+                    const same: Expr = { e: 'oop', op: 'same', args: [l, r], field: '', type: BOOL };
+                    return op === '==' ? same : { e: 'not', v: same, type: BOOL };
+                }
+                throw new NotInSubset(node, `operator '${tokenText(node.operatorToken.kind)}' on an object`);
+            }
             if (l.type.k === 'list' || r.type.k === 'list') {
                 // One array is one object here as in JS: === asks whether two names hold the same one.
-                if ((op === '==' || op === '!=') && l.type.k === 'list' && r.type.k === 'list') {
+                if ((op === '==' || op === '!=') && sameType(l.type, r.type)) {
                     const same: Expr = { e: 'lop', op: 'same', args: [l, r], type: BOOL };
                     return op === '==' ? same : { e: 'not', v: same, type: BOOL };
                 }
@@ -1841,7 +1913,7 @@ class SystemLowerer {
             if (cond.type.k !== 'bool') throw new NotInSubset(node.condition, 'a ternary condition must be a boolean');
             const then = this.expr(node.whenTrue);
             const otherwise = this.expr(node.whenFalse);
-            if (then.type.k !== otherwise.type.k) {
+            if (!sameType(then.type, otherwise.type)) {
                 throw new NotInSubset(node, 'the two arms of a ternary must have the same type');
             }
             if (then.type.k === 'struct' || then.type.k === 'array') {
@@ -1851,21 +1923,28 @@ class SystemLowerer {
         }
         if (ts.isCallExpression(node)) return this.mathCall(node);
         if (ts.isObjectLiteralExpression(node) && this.types) {
+            // An object held by reference may be made anywhere: it is counted, and lives as long as something holds it.
+            if (this.literalType(node)?.k === 'obj') return this.objectLiteral(node);
             throw new NotInSubset(node, 'a new object stands only as a const\'s value, a return value or a field of another new object');
         }
         if (ts.isElementAccessExpression(node)) {
             const arr = this.arrayLocal(node.expression);
             if (arr) return { e: 'index', arr, index: this.arrayIndex(node), type: F64 };
             const list = this.listOf(node.expression);
-            if (list) return { e: 'lop', op: 'get', args: [list, this.listNumber(node.argumentExpression, 'an array key')], type: F64 };
+            if (list) return { e: 'lop', op: 'get', args: [list, this.listNumber(node.argumentExpression, 'an array key')], type: (list.type as { elem: EirType }).elem };
         }
         if (this.types && ts.isArrayLiteralExpression(node)) {
+            // Of the type its context asks for (`const ps: P[] = []`), else its own; `[]` alone is of numbers.
+            const checker = this.types.checker;
+            const ctx = checker.getContextualType(node);
+            const said = (ctx && checker.isArrayType(ctx) ? this.types.of(ctx) : null) ?? this.types.of(checker.getTypeAtLocation(node));
+            const type = (said && said.k === 'list' ? said : NUMBERS) as EirType & { k: 'list' };
             const elems = node.elements.map((x) => {
                 if (ts.isOmittedExpression(x)) throw new NotInSubset(x, 'a hole written in an array literal');
                 if (ts.isSpreadElement(x)) throw new NotInSubset(x, 'a spread in an array literal');
-                return this.listNumber(x, 'an array element');
+                return this.listValue(x, type.elem, 'an array element');
             });
-            return { e: 'lop', op: 'make', args: elems, type: NUMBERS };
+            return { e: 'lop', op: 'make', args: elems, type };
         }
         if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') {
             const arr = this.arrayLocal(node.expression);
@@ -1882,6 +1961,10 @@ class SystemLowerer {
         if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && !this.tryLookup(node.text)
             && !this.consts.has(node.text) && !this.moduleField(node.text)) {
             return { e: 'const', value: node.text === 'NaN' ? NaN : Infinity, type: F64 };
+        }
+        if (ts.isPropertyAccessExpression(node) && this.types) {
+            const o = this.objOf(node.expression);
+            if (o) return { e: 'oop', op: 'get', args: [o], field: node.name.text, type: this.objField(node.name, o, node.name.text) };
         }
         if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
             const folded = this.foldConst(node);
@@ -2454,24 +2537,34 @@ function stringLike(t: ts.Type): boolean {
 function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     const structs = new Map<string, StructDef>();
     const byKey = new Map<string, string>();
+    /** The shapes an array holds somewhere in the module, by key: each is an `obj`. */
+    const boxed = new Set<string>();
+    const fieldsOf = (t: ts.Type): readonly ts.Symbol[] | null => {
+        if (!(t.flags & ts.TypeFlags.Object) || checker.isArrayType(t)) return null;
+        if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return null;
+        const props = checker.getPropertiesOfType(t);
+        return props.length === 0 || props.some((p) => (p.flags & ts.SymbolFlags.Optional) !== 0) ? null : props;
+    };
     const of = (t: ts.Type, depth = 0): EirType | null => {
         if (t.flags & ts.TypeFlags.NumberLike) return F64;
         if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
         if (stringLike(t)) return depth === 0 ? STRING : null;
         if (checker.isArrayType(t)) {
-            // number[] (or readonly number[]): an array this layer holds, never inside an object yet.
+            // number[] or an array of objects: an array this layer holds, never inside an object yet.
             const elem = checker.getTypeArguments(t as ts.TypeReference)[0];
-            return depth === 0 && elem && (elem.flags & ts.TypeFlags.NumberLike) !== 0 ? NUMBERS : null;
+            if (depth !== 0 || !elem) return null;
+            if (elem.flags & ts.TypeFlags.NumberLike) return NUMBERS;
+            const e = of(elem, 1);
+            return e && e.k === 'obj' ? { k: 'list', elem: e } : null;
         }
-        if (!(t.flags & ts.TypeFlags.Object) || depth > 8) return null;
-        if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return null;
-        const props = checker.getPropertiesOfType(t);
-        if (props.length === 0) return null;
+        if (depth > 8) return null;
+        const props = fieldsOf(t);
+        if (!props) return null;
         const fields: (readonly [string, EirType])[] = [];
         for (const p of props) {
-            if (p.flags & ts.SymbolFlags.Optional) return null;
             const ft = of(checker.getTypeOfSymbol(p), depth + 1);
-            if (!ft) return null;
+            // An object held by reference is not yet a field of another.
+            if (!ft || ft.k === 'obj') return null;
             fields.push([p.name, ft]);
         }
         const key = fields.map(([n, ft]) => `${n}:${typeName(ft)}`).sort().join(';');
@@ -2482,11 +2575,34 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
             name = base;
             for (let n = 2; structs.has(name); n++) name = `${base}_${n}`;
             byKey.set(key, name);
-            structs.set(name, { name, fields });
+            structs.set(name, { name, fields, boxed: boxed.has(key) });
         }
-        return { k: 'struct', name };
+        return boxed.has(key) ? { k: 'obj', name } : { k: 'struct', name };
     };
-    return { checker, structs, of: (t) => of(t) };
+    /** The key of a shape an array may hold: numbers and booleans only, else null. */
+    const flatKey = (t: ts.Type): string | null => {
+        const props = fieldsOf(t);
+        if (!props) return null;
+        const parts: string[] = [];
+        for (const p of props) {
+            const ft = checker.getTypeOfSymbol(p);
+            if (ft.flags & ts.TypeFlags.NumberLike) parts.push(`${p.name}:f64`);
+            else if (ft.flags & ts.TypeFlags.BooleanLike) parts.push(`${p.name}:bool`);
+            else return null;
+        }
+        return parts.sort().join(';');
+    };
+    const scan = (node: ts.Node): void => {
+        const t = ts.isTypeNode(node) ? checker.getTypeFromTypeNode(node)
+            : ts.isExpression(node) || ts.isParameter(node) || ts.isVariableDeclaration(node) ? checker.getTypeAtLocation(node) : null;
+        if (t && checker.isArrayType(t)) {
+            const elem = checker.getTypeArguments(t as ts.TypeReference)[0];
+            const key = elem ? flatKey(elem) : null;
+            if (key) boxed.add(key);
+        }
+        ts.forEachChild(node, scan);
+    };
+    return { checker, structs, of: (t) => of(t), scan };
 }
 
 /**
@@ -2533,6 +2649,7 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
             }
         }
         const types = moduleTypes(checker);
+        for (const c of candidates) types.scan(c.decl);
         // The checker answers the return type, so a function need not annotate it.
         const returnOf = (decl: ts.SignatureDeclaration): EirType | null => {
             const sig = checker.getSignatureFromDeclaration(decl);

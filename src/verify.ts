@@ -15,7 +15,7 @@
  */
 import { engine } from './engine';
 import {
-    MATH_FNS,
+    MATH_FNS, F64, sameType,
     type CompShape, type EirFn, type EirSystem, type EirType, type Expr, type Local, type Place, type Stmt,
     typeName,
     type StructDef,
@@ -108,23 +108,57 @@ class Verifier {
             }
             case 'lop': {
                 const ts = e.args.map((a) => this.exprType(a));
-                // Each op: the array first (but for make), then numbers; and what it gives.
-                const SIG: Record<string, [number, number, string]> = {
-                    make: [0, Infinity, 'list'], get: [2, 2, 'f64'], length: [1, 1, 'f64'], set: [3, 3, 'void'],
-                    setLength: [2, 2, 'void'], push: [1, Infinity, 'f64'], pop: [1, 1, 'f64'], slice: [1, 3, 'list'],
-                    indexOf: [2, 3, 'f64'], includes: [2, 3, 'bool'], fill: [2, 4, 'list'], same: [2, 2, 'bool'],
+                // Each op: the array first (but for make), then elements and numbers; and what it gives.
+                const SIG: Record<string, [number, number]> = {
+                    make: [0, Infinity], get: [2, 2], length: [1, 1], set: [3, 3], setLength: [2, 2], push: [1, Infinity],
+                    pop: [1, 1], slice: [1, 3], indexOf: [2, 3], includes: [2, 3], fill: [2, 4], same: [2, 2],
                 };
-                const [lo, hi, gives] = SIG[e.op]!;
+                const [lo, hi] = SIG[e.op]!;
                 if (e.args.length < lo || e.args.length > hi) this.fail(`list.${e.op} with ${e.args.length} arguments`);
-                const from = e.op === 'make' ? 0 : 1;
-                if (from === 1 && ts[0] && ts[0].k !== 'list') this.fail(`list.${e.op} on a ${typeName(ts[0])}`);
-                ts.slice(from).forEach((t) => { if (t && t.k !== (e.op === 'same' ? 'list' : 'f64')) this.fail(`list.${e.op} given a ${typeName(t)}`); });
-                if (e.type.k !== gives) this.fail(`list.${e.op} declared ${typeName(e.type)}`);
+                const list = e.op === 'make' ? e.type : ts[0];
+                if (!list || list.k !== 'list') { this.fail(`list.${e.op} on a ${list ? typeName(list) : '?'}`); return e.type; }
+                const elem = list.elem;
+                if (elem.k !== 'f64' && elem.k !== 'obj') this.fail(`an array of ${typeName(elem)}`);
+                // What each argument after the array is: an element, the array again, or a number.
+                const want = (k: number): EirType => {
+                    if (e.op === 'make' || e.op === 'push') return elem;
+                    if (e.op === 'same') return list;
+                    if (e.op === 'set') return k === 2 ? elem : F64;
+                    if (e.op === 'indexOf' || e.op === 'includes' || e.op === 'fill') return k === 1 ? elem : F64;
+                    return F64;
+                };
+                ts.forEach((t, k) => {
+                    if (k === 0 && e.op !== 'make') return;
+                    if (t && !sameType(t, want(k))) this.fail(`list.${e.op} given a ${typeName(t)} where it takes a ${typeName(want(k))}`);
+                });
+                const gives: EirType = e.op === 'get' || e.op === 'pop' ? elem
+                    : e.op === 'make' || e.op === 'slice' || e.op === 'fill' ? list
+                        : e.op === 'set' || e.op === 'setLength' ? { k: 'void' }
+                            : e.op === 'includes' || e.op === 'same' ? { k: 'bool' } : F64;
+                if (!sameType(e.type, gives)) this.fail(`list.${e.op} declared ${typeName(e.type)}`);
+                return e.type;
+            }
+            case 'oop': {
+                const ts = e.args.map((a) => this.exprType(a));
+                const o = ts[0];
+                if (!o || o.k !== 'obj') { this.fail(`a field of a ${o ? typeName(o) : '?'}`); return e.type; }
+                if (e.op === 'same') {
+                    if (e.args.length !== 2 || !ts[1] || !sameType(ts[1], o)) this.fail('same() of two objects of different shapes');
+                    if (e.type.k !== 'bool') this.fail(`same() declared ${typeName(e.type)}`);
+                    return e.type;
+                }
+                const field = this.structs.get(o.name)?.fields.find(([n]) => n === e.field);
+                if (!field) { this.fail(`${o.name} has no field '${e.field}'`); return e.type; }
+                if (e.op === 'get') {
+                    if (e.args.length !== 1 || !sameType(e.type, field[1])) this.fail(`${o.name}.${e.field} read as a ${typeName(e.type)}`);
+                } else if (e.args.length !== 2 || !ts[1] || !sameType(ts[1], field[1]) || e.type.k !== 'void') {
+                    this.fail(`${o.name}.${e.field} written a ${ts[1] ? typeName(ts[1]) : '?'}`);
+                }
                 return e.type;
             }
             case 'object': {
                 for (const [, v] of e.fields) this.exprType(v);
-                if (e.type.k !== 'struct') this.fail(`an object literal typed ${typeName(e.type)}`);
+                if (e.type.k !== 'struct' && e.type.k !== 'obj') this.fail(`an object literal typed ${typeName(e.type)}`);
                 return e.type;
             }
             case 'index': case 'len': {
@@ -248,7 +282,7 @@ class Verifier {
                     break;
                 }
                 if (!s.value) this.fail(`a return with no value where ${typeName(this.returns)} is declared`);
-                else if (t && t.k !== this.returns.k) this.fail(`returns a ${typeName(t)} where ${typeName(this.returns)} is declared`);
+                else if (t && !sameType(t, this.returns)) this.fail(`returns a ${typeName(t)} where ${typeName(this.returns)} is declared`);
                 break;
             }
             case 'random': {
@@ -266,13 +300,13 @@ class Verifier {
             case 'let': {
                 const declared = this.local(s.id)?.type;
                 const actual = this.exprType(s.value);
-                if (declared && actual && declared.k !== actual.k) {
+                if (declared && actual && !sameType(declared, actual)) {
                     this.fail(`'${this.byId.get(s.id)?.name}' is ${typeName(declared)} but is bound to ${typeName(actual)}`);
                 }
                 break;
             }
             case 'do': {
-                if (s.value.e !== 'call' && s.value.e !== 'lop') this.fail('only a call or an array operation is made for what it does');
+                if (s.value.e !== 'call' && s.value.e !== 'lop' && !(s.value.e === 'oop' && s.value.op === 'set')) this.fail('only a call, an array operation or a field written is made for what it does');
                 this.exprType(s.value);
                 break;
             }
@@ -288,7 +322,7 @@ class Verifier {
             case 'assign': {
                 const target = this.placeType(s.target);
                 const value = this.exprType(s.value);
-                if (target && value && target.k !== value.k) {
+                if (target && value && !sameType(target, value)) {
                     this.fail(`assigning ${typeName(value)} into a ${typeName(target)}`);
                 }
                 // Into a field, only a literal: a copied id would be one the
@@ -438,7 +472,7 @@ export function verifyFn(
 ): VerifyError[] {
     const v = new Verifier({ name: fn.name, params: fn.params, locals: fn.locals, body: fn.body }, new Map(), fns, fn.ret, structs);
     for (const p of fn.params) {
-        if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct' && p.type.k !== 'string' && p.type.k !== 'list') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
+        if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct' && p.type.k !== 'string' && p.type.k !== 'list' && p.type.k !== 'obj') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
     }
     for (const s of fn.body) v.stmt(s);
     return v.errors;

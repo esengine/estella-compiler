@@ -14,7 +14,7 @@
  *
  *          The analyses read this; the C is still emitted from the EIR.
  */
-import type { ArrayElem, BinOp, EirFn, EirType, Expr, MathFn, Place, Stmt, StrOp, ListOp } from './eir';
+import type { ArrayElem, BinOp, EirFn, EirType, Expr, MathFn, Place, Stmt, StrOp, ListOp, ObjOp } from './eir';
 
 export type ValueId = number;
 
@@ -36,7 +36,8 @@ export type SsaOp =
     | { readonly op: 'dead'; readonly args: readonly ValueId[] }
     | { readonly op: 'text'; readonly value: string; readonly args: readonly ValueId[] }
     | { readonly op: 'strop'; readonly fn: StrOp; readonly args: readonly ValueId[] }
-    | { readonly op: 'lop'; readonly fn: ListOp; readonly args: readonly ValueId[] };
+    | { readonly op: 'lop'; readonly fn: ListOp; readonly args: readonly ValueId[] }
+    | { readonly op: 'oop'; readonly fn: ObjOp; readonly field: string; readonly args: readonly ValueId[] };
 
 export type SsaInst = SsaOp & { readonly id: ValueId; readonly type: EirType; readonly block: number };
 
@@ -281,6 +282,10 @@ class Builder {
             case 'lop': {
                 const args = e.args.map((a) => this.expr(a));
                 return this.emit({ op: 'lop', fn: e.op, args }, e.type);
+            }
+            case 'oop': {
+                const args = e.args.map((a) => this.expr(a));
+                return this.emit({ op: 'oop', fn: e.op, field: e.field, args }, e.type);
             }
             case 'object': {
                 const args = e.fields.map(([, v]) => this.expr(v));

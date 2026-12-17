@@ -44,7 +44,7 @@ function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'call': case 'strop': case 'lop': for (const a of e.args) expr(a); break;
+            case 'call': case 'strop': case 'lop': case 'oop': for (const a of e.args) expr(a); break;
             case 'index': expr(e.index); break;
             case 'object': for (const [, v] of e.fields) expr(v); break;
             default: break;
@@ -134,7 +134,7 @@ class Inliner {
             case 'index': return { ...e, index: this.expr(e.index) };
             case 'object': return { ...e, fields: e.fields.map(([k, v]) => [k, this.expr(v)] as const) };
             case 'text': return e;
-            case 'strop': case 'lop': return { ...e, args: e.args.map((a) => this.expr(a)) };
+            case 'strop': case 'lop': case 'oop': return { ...e, args: e.args.map((a) => this.expr(a)) };
             case 'neg': return { ...e, v: this.expr(e.v) };
             case 'not': return { ...e, v: this.expr(e.v) };
             case 'bin': return { ...e, l: this.expr(e.l), r: this.expr(e.r) };
@@ -181,7 +181,7 @@ function substitute(e: Expr, subst: ReadonlyMap<number, Expr>): Expr {
             otherwise: substitute(e.otherwise, subst),
         };
         case 'call': return { ...e, args: e.args.map((a) => substitute(a, subst)) };
-        case 'strop': case 'lop': return { ...e, args: e.args.map((a) => substitute(a, subst)) };
+        case 'strop': case 'lop': case 'oop': return { ...e, args: e.args.map((a) => substitute(a, subst)) };
         case 'text': return e;
         case 'index': return { ...e, arr: substitutePlace(e.arr, subst), index: substitute(e.index, subst) };
         case 'len': return { ...e, arr: substitutePlace(e.arr, subst) };
