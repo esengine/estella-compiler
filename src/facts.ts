@@ -20,8 +20,10 @@ import { buildSsa, type SsaFn, type ValueId } from './ssa';
 export interface FnFacts {
     /** What `e` can be wherever it runs, or null where it never does. */
     range(e: Expr): Range | null;
-    /** Locals held as an int64 in C. */
+    /** Locals held as an integer in C: every value they hold is whole within 2^53, never NaN or -0. */
     readonly intLocals: ReadonlySet<number>;
+    /** What a local can hold wherever it is written, or null where it never is. */
+    localRange(id: number): Range | null;
     /** Index expressions every access by which is inside its array. */
     readonly insideIndex: ReadonlySet<Expr>;
     /**
@@ -34,6 +36,7 @@ export interface FnFacts {
 
 export interface Speculation {
     range(e: Expr): Range | null;
+    localRange(id: number): Range | null;
     /** Every int64 local of the fast copy: the proven ones and the speculated ones. */
     readonly intLocals: ReadonlySet<number>;
     /** The locals only the fast copy holds as int64. */
@@ -60,11 +63,17 @@ function calls(e: Expr): boolean {
 }
 
 /** What each function's facts are under one analysis. */
-function factsOf(fn: EirFn, f: SsaFn, r: Ranges): { range(e: Expr): Range | null; intLocals: Set<number>; insideIndex: Set<Expr> } {
+function factsOf(fn: EirFn, f: SsaFn, r: Ranges): {
+    range(e: Expr): Range | null; localRange(id: number): Range | null; intLocals: Set<number>; insideIndex: Set<Expr>;
+} {
     const live = (id: number): boolean => r.reachable.has(f.values[id]!.block);
     const range = (e: Expr): Range | null => {
         const ids = (f.exprs.get(e) ?? []).filter(live);
         return ids.length === 0 ? null : ids.map((id) => r.of(id)).reduce(join);
+    };
+    const localRange = (id: number): Range | null => {
+        const ids = (f.locals.get(id) ?? []).filter(live);
+        return ids.length === 0 ? null : ids.map((v) => r.of(v)).reduce(join);
     };
     const intLocals = new Set<number>();
     for (const l of fn.locals) {
@@ -87,7 +96,7 @@ function factsOf(fn: EirFn, f: SsaFn, r: Ranges): { range(e: Expr): Range | null
             return insideArray(r.of(a.args[1]!), a.args[0]!);
         })) insideIndex.add(index);
     }
-    return { range, intLocals, insideIndex };
+    return { range, localRange, intLocals, insideIndex };
 }
 
 /** The facts of every function in a module, with each one's speculation. */
@@ -151,7 +160,7 @@ export function moduleFacts(fns: ReadonlyMap<string, EirFn>): Map<string, FnFact
                 if (speculated.has(id) && (f.writes.get(st) ?? []).some((v) => r.assumed.has(v))) guarded.add(st);
             }
             speculation = {
-                range: sf.range, insideIndex: sf.insideIndex, guarded, speculated,
+                range: sf.range, localRange: sf.localRange, insideIndex: sf.insideIndex, guarded, speculated,
                 intLocals: new Set([...base.intLocals, ...speculated]),
             };
         }

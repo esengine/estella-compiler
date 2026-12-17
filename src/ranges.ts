@@ -389,7 +389,8 @@ export function analyzeRanges(
                 }
             case 'math': return math(i.fn, a);
             case 'call': return i.type.k === 'f64' ? callee(i.fn) : i.type.k === 'string' ? { ...NONE, undef: callee(i.fn).undef } : NONE;
-            case 'load': return { ...LOADS[i.elem]!, nan: true, undef: true };
+            // A typed array has every element below its length: an index proved inside reads one, not undefined.
+            case 'load': return insideArray(a[1]!, i.args[0]!) ? { ...LOADS[i.elem]! } : { ...LOADS[i.elem]!, nan: true, undef: true };
             case 'object': case 'text': return NONE;
             case 'strop':
                 // The numbers a string answers: a length or a place, within the

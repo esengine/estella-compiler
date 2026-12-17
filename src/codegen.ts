@@ -28,10 +28,10 @@
  *          than what JS computes, and more accurate is still different.
  */
 import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
-import { countedLoop, movedLocals, offsetOf, shadowLoop, stepOf } from './loops';
+import { countedLoop, offsetOf, shadowLoop, stepOf } from './loops';
 import { parallelLoop, parallelRows, type ParallelLoop } from './parallel';
 import { moduleEffects } from './effects';
-import { C_TYPE, Reprs, wholeConst, type Repr as NumRepr } from './reprs';
+import { C_TYPE, isInt, planLocals, Reprs, wholeConst, type Held, type Repr as NumRepr } from './reprs';
 import { moduleFacts, type FnFacts, type Speculation } from './facts';
 import { GUARD_BOUND, type Range } from './ranges';
 import {
@@ -328,6 +328,9 @@ function decl(type: string, name: string): string {
 }
 
 /** The C element type of each typed array. */
+/** The integer arrays a store wraps into (runtime/math.h es_wrap_*): all but the clamped one. */
+const WRAPS: ReadonlySet<ArrayElem> = new Set<ArrayElem>(['i32', 'u32', 'i16', 'u16', 'i8', 'u8']);
+
 const ARRAY_C: Record<ArrayElem, string> = {
     f64: 'double', f32: 'float', i32: 'int32_t', u32: 'uint32_t', i16: 'int16_t', u16: 'uint16_t',
     i8: 'int8_t', u8: 'uint8_t', u8c: 'uint8_t',
@@ -614,8 +617,8 @@ class Emitter {
     private readonly shadows: Map<number, string>[] = [];
     /** Per shadow loop, the shadows that hold their local's value outright while its fast copy runs. */
     private readonly shadowWriters: Set<string>[] = [];
-    /** Locals held as an array element's own type (loops.ts movedLocals). */
-    private moved = new Map<number, string>();
+    /** How each local of the function being emitted is held (reprs.ts planLocals): a speculated one's int64 aside. */
+    private held = new Map<number, Held>();
     /** The facts the copy being emitted reads: the plain copy's, or the fast copy's (its speculation). */
     private view: { range(e: Expr): Range | null; readonly intLocals: ReadonlySet<number>; readonly insideIndex: ReadonlySet<Expr> } | null = null;
     /** Emitting the fast copy: its speculation, and where each guarded write goes on when its guard fails. */
@@ -629,7 +632,21 @@ class Emitter {
 
     /** A local held as an int64: every value it holds is a whole number within 2^53. */
     private intLocal(id: number): boolean {
-        return !!this.view?.intLocals.has(id) && !this.moved.has(id);
+        return isInt(this.localRepr(id));
+    }
+
+    /** The element type a local carrying raw elements is held as, if it is one. */
+    private rawOf(id: number): ArrayElem | undefined {
+        const h = this.held.get(id);
+        return typeof h === 'object' ? h.raw : undefined;
+    }
+
+    /** How a local is held as a number: its plan, or the int64 a fast copy speculates it in. */
+    private localRepr(id: number): NumRepr {
+        const h = this.held.get(id);
+        if (typeof h === 'object') return 'f64';
+        if (this.spec?.speculated.has(id) && this.view?.intLocals.has(id)) return 'i64';
+        return h !== undefined && this.view?.intLocals.has(id) ? h : 'f64';
     }
 
     /** A local's C name: a speculated one has an int64 of its own in the fast copy. */
@@ -639,22 +656,31 @@ class Emitter {
     }
 
     /** Each numeric expression's representation (reprs.ts), as this copy holds its locals; made again when that changes. */
-    private reprsFor: { view: unknown; moved: unknown; spec: unknown; reprs: Reprs } | null = null;
+    private reprsFor: { view: unknown; held: unknown; spec: unknown; reprs: Reprs } | null = null;
     private get reprs(): Reprs {
         const at = this.reprsFor;
-        if (at && at.view === this.view && at.moved === this.moved && at.spec === this.spec) return at.reprs;
+        if (at && at.view === this.view && at.held === this.held && at.spec === this.spec) return at.reprs;
         const reprs = new Reprs({
             range: (e) => this.view?.range(e) ?? null,
-            local: (id) => (this.intLocal(id) ? 'i64' : 'f64'),
+            local: (id) => this.localRepr(id),
             effects: (e) => this.writes(e),
+            elem: (p) => this.elemOf(p),
+            inside: (index) => !!this.view?.insideIndex.has(index),
         });
-        this.reprsFor = { view: this.view, moved: this.moved, spec: this.spec, reprs };
+        this.reprsFor = { view: this.view, held: this.held, spec: this.spec, reprs };
         return reprs;
     }
 
     /** `e` as an int64, when it is computed as an integer (reprs.ts); null for a double. */
     private intExpr(e: Expr): string | null {
         return this.reprs.int(e) ? this.as(e, 'i64') : null;
+    }
+
+    /** The element type of the array a place holds, or null for anything else. */
+    private elemOf(p: Place): ArrayElem | null {
+        if (p.p !== 'local') return null;
+        const t = this.byId.get(p.id)?.type;
+        return t?.k === 'array' ? t.elem : null;
     }
 
     /** `e` in representation `to`, from its own: exact, so `to` must hold every value it has (reprs.ts says which do). */
@@ -665,9 +691,8 @@ class Emitter {
         if (e.e === 'const') return to === 'i64' ? `${e.value as number}LL` : `${e.value as number}`;
         const c = this.intC(e, r);
         if (r === to) return c;
-        // Widening only (reprs.ts never asks an int64 for 32 bits exactly), through es_w64: see there.
-        if (to !== 'i64') throw new Error(`codegen: ${r} asked for as ${to}`);
-        return `es_w64(${c})`;
+        // Widened through es_w64 (see there); narrowed by a cast, exact where reprs.ts holds the value in `to`.
+        return to === 'i64' ? `es_w64(${c})` : `((${C_TYPE[to]})${c})`;
     }
 
     /** `e`'s 32 bits, as ToUint32 takes them: a cast of an integer, es_u32 of a double. */
@@ -686,6 +711,8 @@ class Emitter {
                 return this.heldShadow(id) ?? this.lname(id);
             }
             case 'len': return `es_len64(${this.arrayOf(e.arr).name}_len)`;
+            // Proved there (reprs.ts): the element itself, which a missing one's zero never stands for.
+            case 'index': return this.rawRead(e);
             case 'neg': return `(-${this.as(e.v, 'i64')})`;
             case 'bin': {
                 const bit = BIT_C[e.op as BitOp];
@@ -1048,7 +1075,7 @@ class Emitter {
 
     /** What a write gives local `l`: an int64 local takes the int64 expression, or the double's exact value. */
     private localValue(l: Local, value: Expr): string {
-        if (this.intLocal(l.id)) return this.intExpr(value) ?? `((int64_t)${coerce(this.expr(value), value.type, F64)})`;
+        if (this.intLocal(l.id)) return this.as(value, this.localRepr(l.id));
         return coerce(this.expr(value), value.type, l.type);
     }
 
@@ -1097,7 +1124,7 @@ class Emitter {
         const labels = kept ? this.deoptsAfter : this.deopts;
         let label = labels.get(st);
         if (!label) { label = `es_deopt${this.deopts.size + this.deoptsAfter.size}`; labels.set(st, label); }
-        const back = [...this.spec!.speculated].filter((id) => !this.moved.has(id))
+        const back = [...this.spec!.speculated].filter((id) => this.rawOf(id) === undefined)
             .map((id) => `${cName(this.local(id))} = (double)${cName(this.local(id))}_s;`);
         return `${[...back, ...(kept ? [kept] : []), ...this.temps.map(([t, made]) => `${made}(${t});`)].join(' ')} goto ${label};`;
     }
@@ -1581,7 +1608,7 @@ class Emitter {
         switch (s.s) {
             case 'let': {
                 const l = this.local(s.id);
-                if (this.moved.has(l.id) && s.value.e === 'index') {
+                if (this.rawOf(l.id) !== undefined && s.value.e === 'index') {
                     this.line(indent, `${cName(l)} = ${this.rawRead(s.value)};`);
                     break;
                 }
@@ -1650,7 +1677,7 @@ class Emitter {
                 }
                 if (s.target.p === 'local') {
                     const l = this.local(s.target.id);
-                    if (this.moved.has(l.id) && s.value.e === 'index') {
+                    if (this.rawOf(l.id) !== undefined && s.value.e === 'index') {
                         this.line(indent, `${cName(l)} = ${this.rawRead(s.value)};`);
                         break;
                     }
@@ -1678,10 +1705,14 @@ class Emitter {
                 const v = s.value;
                 // An element copied between arrays of one type goes over as it is
                 // stored: converting it to a double and back gives the same bits.
-                const movedFrom = v.e === 'read' && v.place.p === 'local' ? this.moved.get(v.place.id) : undefined;
-                if ((v.e === 'index' && this.arrayOf(v.arr).elem === a.elem) || movedFrom === a.elem) {
+                const movedFrom = v.e === 'read' && v.place.p === 'local' ? this.rawOf(v.place.id) : undefined;
+                // An integer stored to an integer array that wraps takes its low bits, with no double between.
+                const wraps = WRAPS.has(a.elem) && this.reprs.int(v) !== null && !this.writes(s.index) && !this.writes(v);
+                if ((v.e === 'index' && this.arrayOf(v.arr).elem === a.elem) || movedFrom === a.elem || wraps) {
                     {
-                        const raw = v.e === 'index' ? this.rawRead(v) : cName(this.local((v as { place: { id: number } }).place.id));
+                        const raw = wraps && !(v.e === 'index' && this.arrayOf(v.arr).elem === a.elem) && movedFrom !== a.elem
+                            ? `es_wrap_${a.elem}(${this.u32(v)})`
+                            : v.e === 'index' ? this.rawRead(v) : cName(this.local((v as { place: { id: number } }).place.id));
                         this.line(indent, x.mode === 'direct' ? `${a.name}[${x.at}] = ${raw};`
                             : x.mode === 'shadow' ? `es_wrawk_${a.elem}(${a.name}, ${a.name}_len, ${x.at}, ${raw});`
                                 : `es_wraw_${a.elem}(${a.name}, ${a.name}_len, ${x.at}, ${raw});`);
@@ -1881,11 +1912,11 @@ class Emitter {
             if (p.type.k === 'array') this.line(1, `(void)${cName(p)}; (void)${cName(p)}_len;`);
             else if (!reads.has(p.id)) this.line(1, `(void)${cName(p)};`);
         }
-        this.moved = movedLocals(f.body, (id) => {
-            const t = this.byId.get(id)?.type;
-            return t?.k === 'array' ? t.elem : null;
-        });
         this.view = facts;
+        this.held = facts ? planLocals(f, {
+            range: facts.range, localRange: facts.localRange, intLocals: facts.intLocals,
+            effects: (e) => this.writes(e), elem: (p) => this.elemOf(p), inside: (index) => facts.insideIndex.has(index),
+        }) : new Map();
         this.refLocals = f.locals.filter((l) => isRef(l.type));
         const letGo = (): void => { for (const l of this.refLocals) this.line(1, `${refFns(l.type).release}(${cName(l)});`); };
         this.declare(f.locals, reads, 1);
@@ -1912,7 +1943,7 @@ class Emitter {
             return;
         }
         // The fast copy: speculated locals as int64, each guarded write checked.
-        for (const id of spec.speculated) if (!this.moved.has(id)) this.line(1, `int64_t ${cName(this.local(id))}_s = 0;`);
+        for (const id of spec.speculated) if (this.rawOf(id) === undefined) this.line(1, `int64_t ${cName(this.local(id))}_s = 0;`);
         this.spec = spec;
         this.view = spec;
         this.stmts(f.body, 1);
@@ -1998,12 +2029,13 @@ class Emitter {
      */
     private declare(locals: readonly Local[], reads: ReadonlySet<number> | null, indent: number): void {
         for (const l of locals) {
-            const moved = this.moved.get(l.id);
-            if (moved) {
-                this.line(indent, `${ARRAY_C[moved as ArrayElem]} ${cName(l)} = 0;`);
+            const raw = this.rawOf(l.id);
+            if (raw) {
+                this.line(indent, `${ARRAY_C[raw]} ${cName(l)} = 0;`);
                 continue;
             }
-            this.line(indent, this.intLocal(l.id) ? `int64_t ${cName(l)} = 0;` : `${decl(cType(l.type), cName(l))} = ${zeroOf(l.type)};`);
+            const repr = this.localRepr(l.id);
+            this.line(indent, isInt(repr) ? `${C_TYPE[repr]} ${cName(l)} = 0;` : `${decl(cType(l.type), cName(l))} = ${zeroOf(l.type)};`);
             if (reads && !reads.has(l.id)) this.line(indent, `(void)${cName(l)};`);
         }
     }

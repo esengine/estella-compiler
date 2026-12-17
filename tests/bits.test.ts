@@ -40,4 +40,14 @@ describe('numbers computed as integers', () => {
         expect(body).toMatch(/es_shr\(\(\(uint32_t\)v_\d+\), 3u\)/);
         expect(body).not.toMatch(/es_u32\(es_i2d/);
     });
+
+    it('holds a 32-bit local in 32 bits, and reads and stores an integer array\'s elements as integers', () => {
+        const c = emitModuleC(lowered.fns, ['hashInts']).source;
+        const body = c.slice(c.indexOf('static double es_fn_hashInts('));
+        expect(body).toMatch(/int32_t h_\d+ = 0;/);
+        // The counter is a sum, not a 32-bit result: it stays an int64.
+        expect(body).toMatch(/int64_t i_\d+ = 0;/);
+        expect(body).toMatch(/\(\(uint32_t\)xs_\d+\[i_\d+\]\)/);
+        expect(body).toMatch(/out_\d+\[i_\d+\] = es_wrap_u8\(/);
+    });
 });

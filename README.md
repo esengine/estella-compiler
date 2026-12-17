@@ -202,7 +202,7 @@ interpreter and C emitter.
 | `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare |
 | `ranges.ts` | range analysis over the SSA: each value's interval, whether it may be a fraction, NaN, -0 or a read from outside an array, and bounds against array lengths |
 | `facts.ts` | what the analysis proves, as the emitter asks it: locals held as int64, accesses that need no test |
-| `reprs.ts` | representation inference: whether each number is computed as an int32, a uint32, an int64 or a double; the emitter converts only at the edges |
+| `reprs.ts` | representation inference: whether each number is computed as an int32, a uint32, an int64 or a double, and how each local is held; the emitter converts only at the edges |
 | `codegen.ts` | `emitModuleC` (language) and `emitC` (ECS) share one emitter and one runtime |
 | `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask |
 | `runtime/*.h`, `runtime.ts` | the runtime the emitted C runs on (Math, strings, arrays, objects), as C files; `runtime.ts` puts the parts a module needs together, from the copy `node tools/embed-runtime.mjs` writes into `src/runtime.generated.ts` |

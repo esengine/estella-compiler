@@ -55,3 +55,38 @@ function bump(xs: Float64Array, v: number): number {
 export function ordered(xs: Float64Array, a: number): number {
     return (bump(xs, a) | 0) + (bump(xs, a) << 1) - ((xs.length > 0 ? xs[0]! : 0) & 3);
 }
+
+export function hashInts(xs: Int32Array, out: Uint8Array): number {
+    let h = 2166136261 | 0;
+    for (let i = 0; i < xs.length; i++) {
+        h = Math.imul(h ^ xs[i]!, 16777619);
+        if (i < out.length) out[i] = h >>> 24;
+    }
+    return h >>> 0;
+}
+
+export function narrowStores(us: Uint32Array, ss: Int16Array, bs: Int8Array, cs: Uint8ClampedArray, k: number): number {
+    let t = 0;
+    for (let i = 0; i < us.length; i++) {
+        const u = us[i]!;
+        const v = (u >>> 1) ^ (k | 0);
+        if (i < ss.length) ss[i] = v;
+        if (i < bs.length) bs[i] = v - 200;
+        if (i < cs.length) cs[i] = v & 511;
+        us[i] = u + (v & 3);
+        t = (t + (i < ss.length ? ss[i]! : 0) + (i < bs.length ? bs[i]! : 0)) | 0;
+    }
+    return t;
+}
+
+export function outside(xs: Int32Array, k: number): number {
+    const v = xs[k | 0]!;
+    return (v | 1) + (v > 0 ? 1 : 0);
+}
+
+/** An element given to a local a fast copy speculates whole: a missing one is undefined, which its guard must see. */
+export function speculatedElement(a: Int32Array, n: number): number {
+    let x = a[0]!;
+    for (let i = 0; i < n && i < 1100; i++) x = x + x + 1;
+    return x;
+}

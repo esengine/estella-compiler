@@ -8,7 +8,8 @@
  *          make nothing else: `a | b` is a 32-bit integer whatever its operands were. Each numeric expression
  *          gets the representation it is computed in:
  *
- *            i32  an int32_t: what `|`, `&`, `^`, `<<`, `>>`, Math.imul and Math.clz32 give
+ *            i32  an int32_t: what `|`, `&`, `^`, `<<`, `>>`, Math.imul and Math.clz32 give, and an element of
+ *                 an integer array the analysis proves is there
  *            u32  a uint32_t: what `>>>` gives
  *            i64  an int64_t: a whole number within 2^53, never NaN or -0, where it and the double are the same
  *                 number (an int64 local, a length, a sum or product of integers the range analysis keeps
@@ -20,11 +21,12 @@
  *          operand takes its 32 bits by a cast where a double needs ToUint32, an index is an int64 already.
  *
  *          The rules are here and nowhere else; the emitter (codegen.ts) asks `of(e)` and converts at the
- *          edges. What it is computed from: the range analysis over the SSA (ranges.ts, by facts.ts), and how
+ *          edges. How each local is held is decided here too (planLocals): a 32-bit integer, an int64, a double,
+ *          or an array element's own type for a local that only carries elements between arrays. What it is computed from: the range analysis over the SSA (ranges.ts, by facts.ts), and how
  *          the emitter holds each local, which is the emitter's to say (an int64 local, a double, a float an
  *          array element is moved in as).
  */
-import type { Expr } from './eir';
+import type { ArrayElem, EirFn, Expr, Place, Stmt } from './eir';
 import type { Range } from './ranges';
 
 export type Repr = 'f64' | 'i64' | 'i32' | 'u32';
@@ -45,6 +47,13 @@ export function wholeConst(v: number): boolean {
     return Number.isInteger(v) && Math.abs(v) <= 2 ** 53 && !Object.is(v, -0);
 }
 
+/** Whether a 32-bit representation holds every value of `r`: i32 first, u32 for what only it holds. */
+function narrow(r: Range): Repr | null {
+    if (r.lo >= -(2 ** 31) && r.hi <= 2 ** 31 - 1) return 'i32';
+    if (r.lo >= 0 && r.hi <= 2 ** 32 - 1) return 'u32';
+    return null;
+}
+
 /** The bitwise operators: their result is a 32-bit integer whatever their operands are. */
 const SIGNED32: ReadonlySet<string> = new Set(['|', '&', '^', '<<', '>>']);
 
@@ -59,6 +68,10 @@ export interface ReprInputs {
      * order, as doubles held in temps, and a sum of them is a double's.
      */
     effects(e: Expr): boolean;
+    /** The element type of the array a place holds, or null. */
+    elem(arr: Place): ArrayElem | null;
+    /** Whether every access by this index is proved inside its array (facts.ts insideIndex). */
+    inside(index: Expr): boolean;
 }
 
 /** The representation of each numeric expression of one function, as the emitter holds its locals. */
@@ -85,6 +98,16 @@ export class Reprs {
             case 'const': return typeof e.value === 'number' && wholeConst(e.value) ? 'i64' : 'f64';
             case 'read': return e.place.p === 'local' ? this.inputs.local(e.place.id) : 'f64';
             case 'len': return 'i64';
+            case 'index': {
+                // An element of an integer array, where the access is proved inside (no undefined, which is NaN):
+                // the element's own integer, widened to 32 bits.
+                // The access's own proof, not the element's range: a speculating copy may take that range as
+                // assumed (facts.ts), and a guard checks only what the read gives, which the zero standing for a
+                // missing element would already have lost.
+                const elem = this.inputs.elem(e.arr);
+                if (!elem || elem === 'f64' || elem === 'f32' || !this.inputs.inside(e.index)) return 'f64';
+                return elem === 'u32' ? 'u32' : 'i32';
+            }
             case 'bin':
                 if (SIGNED32.has(e.op)) return 'i32';
                 if (e.op === '>>>') return 'u32';
@@ -117,4 +140,134 @@ export class Reprs {
         }
         return 'i64';
     }
+}
+
+/**
+ * How the emitter holds a local: as a representation, or `raw`, as an array element's own C type (a float, a
+ * uint8_t), for a local that only carries elements between arrays of that type: an element that is not there is
+ * then the zero a store of NaN would make, and no double is made between the load and the store.
+ */
+export type Held = Repr | { readonly raw: ArrayElem };
+
+/** What a plan of a function's locals is made from: the analysis's facts, and what reprs.ts asks of the emitter. */
+export interface HeldInputs {
+    range(e: Expr): Range | null;
+    localRange(id: number): Range | null;
+    /** The locals every value of which an int64 holds exactly (facts.ts). */
+    readonly intLocals: ReadonlySet<number>;
+    effects(e: Expr): boolean;
+    elem(arr: Place): ArrayElem | null;
+    inside(index: Expr): boolean;
+}
+
+/**
+ * Each local's storage. A local every value of which is whole (facts.ts) is an integer: 32 bits when every value
+ * written to it is a 32-bit integer already (a bitwise result, an element of an integer array, another such
+ * local) and fits, so it is stored and taken as an operand with no conversion; else an int64, the machine's own
+ * word, which a counter or a sum stays in. Found by demoting from 32 bits until nothing changes.
+ */
+export function planLocals(fn: EirFn, inputs: HeldInputs): Map<number, Held> {
+    const elemOf = (id: number): ArrayElem | null => inputs.elem({ p: 'local', id });
+    const out = new Map<number, Held>();
+    for (const [id, elem] of carriers(fn.body, elemOf)) out.set(id, { raw: elem });
+    const written = new Map<number, Expr[]>();
+    const scan = (list: readonly Stmt[]): void => {
+        for (const s of list) {
+            if (s.s === 'let') written.set(s.id, [...(written.get(s.id) ?? []), s.value]);
+            else if (s.s === 'assign' && s.target.p === 'local') written.set(s.target.id, [...(written.get(s.target.id) ?? []), s.value]);
+            else if (s.s === 'if') { scan(s.then); scan(s.otherwise); }
+            else if (s.s === 'while' || s.s === 'rowLoop') scan(s.body);
+        }
+    };
+    scan(fn.body);
+    const held = new Map<number, Repr>();
+    for (const id of inputs.intLocals) {
+        if (out.has(id)) continue;
+        const r = inputs.localRange(id);
+        held.set(id, (r && narrow(r)) ?? 'i64');
+    }
+    for (let changed = true; changed;) {
+        changed = false;
+        const reprs = new Reprs({ ...inputs, local: (id) => held.get(id) ?? 'f64' });
+        for (const [id, repr] of held) {
+            if (repr === 'i64') continue;
+            const thirtyTwo = (written.get(id) ?? []).every((w) => {
+                if (w.e === 'const') return true;
+                const wr = reprs.of(w);
+                return wr === 'i32' || wr === 'u32';
+            });
+            if (!thirtyTwo) { held.set(id, 'i64'); changed = true; }
+        }
+    }
+    for (const [id, repr] of held) out.set(id, repr);
+    return out;
+}
+
+/**
+ * Locals given only elements of arrays of one type and read only as values
+ * stored into such arrays: held as that element's C type, since a double and
+ * back gives the same bits. `elemOf` names an array local's element type.
+ */
+function carriers(
+    body: readonly Stmt[],
+    elemOf: (id: number) => ArrayElem | null,
+): Map<number, ArrayElem> {
+    const given = new Map<number, ArrayElem | false>();
+    const readElsewhere = new Set<number>();
+    const storedAs = new Map<number, ArrayElem | false>();
+    const give = (id: number, e: Expr): void => {
+        const elem = e.e === 'index' && e.arr.p === 'local' ? elemOf(e.arr.id) : null;
+        const was = given.get(id);
+        given.set(id, elem !== null && (was === undefined || was === elem) ? elem : false);
+    };
+    const expr = (e: Expr): void => {
+        switch (e.e) {
+            case 'read': if (e.place.p === 'local') readElsewhere.add(e.place.id); break;
+            case 'index': expr(e.index); break;
+            case 'bin': case 'logic': expr(e.l); expr(e.r); break;
+            case 'neg': case 'not': expr(e.v); break;
+            case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
+            case 'call': case 'strop': case 'lop': case 'oop': e.args.forEach(expr); break;
+            case 'object': e.fields.forEach(([, f]) => expr(f)); break;
+            default: break;
+        }
+    };
+    const stmts = (list: readonly Stmt[]): void => {
+        for (const s of list) {
+            switch (s.s) {
+                case 'let': give(s.id, s.value); expr(s.value); break;
+                case 'assign':
+                    if (s.target.p === 'local') give(s.target.id, s.value);
+                    else readElsewhere.add(-1);
+                    expr(s.value);
+                    break;
+                case 'random': given.set(s.id, false); break;
+                case 'store': {
+                    expr(s.index);
+                    const v = s.value;
+                    if (v.e === 'read' && v.place.p === 'local' && s.arr.p === 'local') {
+                        const elem = elemOf(s.arr.id);
+                        const was = storedAs.get(v.place.id);
+                        storedAs.set(v.place.id, elem !== null && (was === undefined || was === elem) ? elem : false);
+                    } else {
+                        expr(v);
+                    }
+                    break;
+                }
+                case 'do': expr(s.value); break;
+                case 'return': if (s.value) expr(s.value); break;
+                case 'emit': s.args.forEach(expr); break;
+                case 'if': expr(s.cond); stmts(s.then); stmts(s.otherwise); break;
+                case 'while': expr(s.cond); stmts(s.body); break;
+                case 'rowLoop': stmts(s.body); break;
+                default: break;
+            }
+        }
+    };
+    stmts(body);
+    const out = new Map<number, ArrayElem>();
+    for (const [id, elem] of given) {
+        if (elem && !readElsewhere.has(id) && storedAs.get(id) === elem) out.set(id, elem);
+    }
+    return out;
 }
