@@ -114,6 +114,7 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                         ? { value: NaN, undef: true } : { value: v as number, undef: false });
                     break;
                 }
+                case 'hold': set(inst, get(a[0]!)); break;
                 case 'defined':
                     // A method or a field of undefined throws when it is read (a field written, once its value is taken).
                     if (get(a[0]!).value === undefined) {

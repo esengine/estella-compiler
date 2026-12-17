@@ -206,6 +206,7 @@ interpreter and C emitter.
 | `facts.ts` | what the analysis proves, as the emitter asks it: locals held as integers, accesses that need no test, and the loops worth speculating in (a fast copy holding numbers that come in whole as int64, guarded, the loop as written behind it) |
 | `reprs.ts` | representation inference: whether each number is computed as an int32, a uint32, an int64 or a double, and how each local is held; the emitter converts only at the edges |
 | `codegen.ts` | `emitModuleC` (language) and `emitC` (ECS) share one emitter and one runtime |
+| `ownership.ts` | which locals of strings, arrays and objects borrow what they hold (no count): ones that take only what something else holds, live across nothing that could let go of it (liveness over the SSA, by type) |
 | `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask |
 | `runtime/*.h`, `runtime.ts` | the runtime the emitted C runs on (Math, strings, arrays, objects), as C files; `runtime.ts` puts the parts a module needs together, from the copy `node tools/embed-runtime.mjs` writes into `src/runtime.generated.ts` |
 | `engine.ts`, `abi.ts`, `builtins.ts`, `moduleState.ts` | ECS dialect only |
@@ -256,6 +257,7 @@ pnpm typecheck
 - `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does, and one starting below 0 writes nothing before its array;
 - `build.test.ts` — `estella-compile`: the C builds clean, and the wasm wrapper answers as the TypeScript for every export (`$EMCC` or emcc on `PATH`);
 - `bits.test.ts` — numbers computed as integers: bitwise operators, `>>>` past 2^31, imul, clz32, sums and indices of them, the three ways, and the C taking a bitwise operand of an integer by a cast;
+- `borrow.test.ts` — locals that borrow and ones that must own: each owning case lets go of what the local holds while it is still needed (pop, a replaced element, a rewritten field, a call that writes, a length set to 0), the three ways with nothing left alive; and which locals the analysis lets borrow;
 - `defined.test.ts` — objects and strings known not to be undefined: a field or a method checks its object or string once, a later statement reads on without, and within one expression (whose order C does not keep) or after a check on one path each still checks; the three ways;
 - `regions.test.ts` — loops speculated in, the three ways: whole or fractional at the entry and partway through, left by break and return, two in one function, one in a function that calls itself;
 - `runtime.test.ts` — the embedded runtime is the files as they are, and every header a module can get compiles alone with `-Wall -Wextra -Werror`, natively, counting what is alive and on the engine's heap;

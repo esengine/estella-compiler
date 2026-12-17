@@ -43,7 +43,9 @@ export type SsaOp =
      * args[0], read as the receiver of a method or a field named `method`: undefined throws here (a method's before
      * its other arguments are taken, a field write's once its value is). The value is args[0], not undefined.
      */
-    | { readonly op: 'defined'; readonly method: string; readonly write: boolean; readonly args: readonly ValueId[] };
+    | { readonly op: 'defined'; readonly method: string; readonly write: boolean; readonly args: readonly ValueId[] }
+    /** args[0], taken by a local of a string, array or object: where the local lets go of what it held (ownership.ts). */
+    | { readonly op: 'hold'; readonly local: number; readonly args: readonly ValueId[] };
 
 export type SsaInst = SsaOp & { readonly id: ValueId; readonly type: EirType; readonly block: number };
 
@@ -327,6 +329,12 @@ class Builder {
         return v;
     }
 
+    /** `v` as local `id` takes it: a `hold` where the local holds a string, an array or an object. */
+    private held(id: number, v: ValueId): ValueId {
+        const t = this.types.get(id);
+        return t && (t.k === 'string' || t.k === 'list' || t.k === 'obj') ? this.emit({ op: 'hold', local: id, args: [v] }, t) : v;
+    }
+
     /** Checks made in the expression being lowered, each a local's value from the end of it (see `settle`). */
     private refined: [number, ValueId, number][] = [];
 
@@ -378,10 +386,10 @@ class Builder {
         this.refined = [];
         switch (s.s) {
             // The value first: evaluating it may move on to another block.
-            case 'let': { const v = this.expr(s.value); this.settle(); this.write(s.id, this.cur, v); note(this.writeValues, s, v); break; }
+            case 'let': { const v = this.held(s.id, this.expr(s.value)); this.settle(); this.write(s.id, this.cur, v); note(this.writeValues, s, v); break; }
             case 'assign':
                 if (s.target.p === 'local') {
-                    const v = this.expr(s.value);
+                    const v = this.held(s.target.id, this.expr(s.value));
                     this.settle();
                     this.write(s.target.id, this.cur, v);
                     note(this.writeValues, s, v);

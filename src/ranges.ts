@@ -424,6 +424,7 @@ export function analyzeRanges(
             case 'store': case 'setField': return NONE;
             // The receiver, once read without throwing: whatever it is, it is not undefined.
             case 'defined': return { ...a[0]!, undef: false };
+            case 'hold': return a[0]!;
             case 'pi': {
                 const c = f.values[i.cond]!;
                 if (c.op !== 'bin') return a[0]!;

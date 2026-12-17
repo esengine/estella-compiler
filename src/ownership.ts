@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
+/**
+ * @file    ownership.ts
+ * @brief   Which locals of strings, arrays and objects hold what they hold without a count of their own.
+ *
+ * @details A local of a string, an array or an object owns what it holds: a count taken when it is written, the
+ *          old value let go of, and what it holds at the end let go of. One that only ever takes what something
+ *          else already holds (an element of an array, a field of an object, a parameter, another such local, a
+ *          literal) can instead borrow it, with no count at all, as long as nothing could let go of it while the
+ *          local still needs it: no operation that may let go of a string, an array or an object runs where the
+ *          local's value is live.
+ *
+ *          What may let go: a call to a function that writes (effects.ts), an array of strings or objects whose
+ *          element is replaced or removed (set, pop, setLength, fill), a field of a string, an array or an object
+ *          written, and a write to a local that owns one (it lets go of the old). Pushing lets go of nothing. What
+ *          is let go of is of a type, and frees only what is of that type or reachable through its fields and
+ *          elements: a point let go of frees no box, so a local borrowing a box is not threatened by it.
+ *
+ *          Liveness is over the SSA (ssa.ts, whose `hold` marks each write to such a local), found to a fixpoint:
+ *          a local that cannot borrow owns, and its writes then may let go of what others borrowed.
+ */
+import type { EirFn, EirType, Expr, Stmt, StructDef } from './eir';
+import type { SsaFn, SsaInst, ValueId } from './ssa';
+
+const isRef = (t: { k: string }): boolean => t.k === 'string' || t.k === 'list' || t.k === 'obj';
+
+/** What a borrowing local may take: what something else holds while it is read. */
+function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<number>): boolean {
+    const local = (x: Expr): boolean => x.e === 'read' && x.place.p === 'local';
+    switch (e.e) {
+        case 'text': return true;
+        case 'read': return e.place.p === 'local' && (params.has(e.place.id) || borrowing.has(e.place.id));
+        case 'lop': return e.op === 'get' && local(e.args[0]!);
+        case 'oop': return e.op === 'get' && local(e.args[0]!);
+        default: return false;
+    }
+}
+
+/** Each write to a local in a body, with the value written. */
+function writes(body: readonly Stmt[], out = new Map<number, Expr[]>()): Map<number, Expr[]> {
+    for (const s of body) {
+        if (s.s === 'let') out.set(s.id, [...(out.get(s.id) ?? []), s.value]);
+        else if (s.s === 'assign' && s.target.p === 'local') out.set(s.target.id, [...(out.get(s.target.id) ?? []), s.value]);
+        else if (s.s === 'if') { writes(s.then, out); writes(s.otherwise, out); }
+        else if (s.s === 'while' || s.s === 'rowLoop') writes(s.body, out);
+    }
+    return out;
+}
+
+/** The array operations that replace or remove an element: each lets go of one of strings or objects. */
+const REPLACES: ReadonlySet<string> = new Set(['set', 'pop', 'setLength', 'fill']);
+
+/** A type as a key: what a value let go of may free is named by these. */
+function keyOf(t: EirType): string {
+    if (t.k === 'list') return `list(${keyOf(t.elem)})`;
+    if (t.k === 'obj') return `obj:${t.name}`;
+    return t.k;
+}
+
+/** The keys of `t` and of every type reachable through its elements and fields: what letting go of a `t` may free. */
+function reach(t: EirType, structs: ReadonlyMap<string, StructDef>, out = new Set<string>()): Set<string> {
+    const k = keyOf(t);
+    if (out.has(k)) return out;
+    out.add(k);
+    if (t.k === 'list') reach(t.elem, structs, out);
+    if (t.k === 'obj') for (const [, ft] of structs.get(t.name)?.fields ?? []) if (isRef(ft)) reach(ft, structs, out);
+    return out;
+}
+
+/**
+ * What `inst` may free, `owners` being the locals that own theirs: the keys of the types (`all` for a call to a
+ * function that writes, which may let go of anything), or null.
+ */
+function letsGo(f: SsaFn, inst: SsaInst, owners: ReadonlySet<number>, pure: (fn: string) => boolean,
+    structs: ReadonlyMap<string, StructDef>): Set<string> | 'all' | null {
+    switch (inst.op) {
+        case 'call': return pure(inst.fn) ? null : 'all';
+        case 'lop': {
+            if (!REPLACES.has(inst.fn)) return null;
+            const list = f.values[inst.args[0]!]!.type;
+            return list.k === 'list' && isRef(list.elem) ? reach(list.elem, structs) : null;
+        }
+        case 'oop': {
+            if (inst.fn !== 'set') return null;
+            const v = f.values[inst.args[1]!]!.type;
+            return isRef(v) ? reach(v, structs) : null;
+        }
+        case 'hold': return owners.has(inst.local) ? reach(inst.type, structs) : null;
+        default: return null;
+    }
+}
+
+/** The values each block uses at its end: its terminator's, and its successors' phi arguments from it. */
+function endUses(f: SsaFn, b: number): ValueId[] {
+    const block = f.blocks[b]!;
+    const out: ValueId[] = [];
+    const t = block.term;
+    if (t?.k === 'branch') out.push(t.cond);
+    if (t?.k === 'return' && t.value !== null) out.push(t.value);
+    const succs = t?.k === 'jump' ? [t.to] : t?.k === 'branch' ? [t.then, t.otherwise] : [];
+    for (const s of succs) {
+        const sb = f.blocks[s]!;
+        const k = sb.preds.indexOf(b);
+        for (const phi of sb.phis) { const a = phi.args[k]; if (a !== undefined) out.push(a); }
+    }
+    return out;
+}
+
+/**
+ * The locals of `fn` that borrow what they hold. `pure` says whether a function of the module writes nothing (and
+ * so lets go of nothing a caller holds).
+ */
+export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolean,
+    structs: ReadonlyMap<string, StructDef> = new Map()): Set<number> {
+    const typeOf = new Map([...fn.params, ...fn.locals].map((l) => [l.id, keyOf(l.type)] as const));
+    const params = new Set(fn.params.filter((p) => isRef(p.type)).map((p) => p.id));
+    const refs = fn.locals.filter((l) => isRef(l.type)).map((l) => l.id);
+    const written = writes(fn.body);
+    let borrowing = new Set(refs.filter((id) => (written.get(id) ?? []).length > 0));
+    const localOf = new Map<ValueId, number>();
+    for (const id of refs) for (const v of f.locals.get(id) ?? []) localOf.set(v, id);
+
+    for (;;) {
+        // What each local may take.
+        const next = new Set([...borrowing].filter((id) => written.get(id)!.every((e) => source(e, params, borrowing))));
+        // Liveness of the borrowing locals' values, block by block, to a fixpoint.
+        const tracked = (v: ValueId): boolean => next.has(localOf.get(v) ?? -1);
+        const liveIn = f.blocks.map(() => new Set<ValueId>());
+        const liveOut = f.blocks.map(() => new Set<ValueId>());
+        for (let changed = true; changed;) {
+            changed = false;
+            for (let b = f.blocks.length - 1; b >= 0; b--) {
+                const block = f.blocks[b]!;
+                const out = new Set<ValueId>(endUses(f, b).filter(tracked));
+                const t = block.term;
+                const succs = t?.k === 'jump' ? [t.to] : t?.k === 'branch' ? [t.then, t.otherwise] : [];
+                for (const s of succs) for (const v of liveIn[s]!) out.add(v);
+                const live = new Set(out);
+                for (let k = block.insts.length - 1; k >= 0; k--) {
+                    const inst = block.insts[k]!;
+                    live.delete(inst.id);
+                    for (const a of inst.args) if (tracked(a)) live.add(a);
+                }
+                for (const phi of block.phis) live.delete(phi.id);
+                if (out.size !== liveOut[b]!.size || live.size !== liveIn[b]!.size) changed = true;
+                liveOut[b] = out;
+                liveIn[b] = live;
+            }
+        }
+        // A borrowing local whose value is live across something that may let go of what it borrowed owns.
+        const owners = new Set(refs.filter((id) => !next.has(id)));
+        const failed = new Set<number>();
+        for (let b = 0; b < f.blocks.length; b++) {
+            const block = f.blocks[b]!;
+            const live = new Set(liveOut[b]);
+            for (let k = block.insts.length - 1; k >= 0; k--) {
+                const inst = block.insts[k]!;
+                live.delete(inst.id);
+                const frees = letsGo(f, inst, owners, pure, structs);
+                if (frees) for (const v of live) if (frees === 'all' || frees.has(typeOf.get(localOf.get(v)!)!)) failed.add(localOf.get(v)!);
+                for (const a of inst.args) if (tracked(a)) live.add(a);
+            }
+        }
+        const kept = new Set([...next].filter((id) => !failed.has(id)));
+        if (kept.size === borrowing.size) return kept;
+        borrowing = kept;
+    }
+}

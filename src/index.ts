@@ -22,5 +22,6 @@ export * from './ssa';
 export * from './ranges';
 export * from './facts';
 export * from './reprs';
+export * from './ownership';
 export * from './parallel';
 export * from './build';

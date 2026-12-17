@@ -31,6 +31,7 @@ import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
 import { countedLoop, offsetOf } from './loops';
 import { parallelLoop, parallelRows, type ParallelLoop } from './parallel';
 import { moduleEffects } from './effects';
+import { borrowedLocals } from './ownership';
 import { C_TYPE, isInt, planLocals, Reprs, wholeConst, type Held, type Repr as NumRepr } from './reprs';
 import { moduleFacts, type FnFacts, type Region } from './facts';
 import { GUARD_BOUND, type Range } from './ranges';
@@ -595,6 +596,8 @@ class Emitter {
     private decls: string[] = [];
     /** The module function's string and array locals, released before it returns. */
     private refLocals: readonly Local[] = [];
+    /** The function's locals that borrow what they hold (ownership.ts): written with no count, let go of never. */
+    private borrows: ReadonlySet<number> = new Set();
     /** The module's functions that may throw: a call to one is followed by a test of es_thrown. */
     throwers: ReadonlySet<string> = new Set();
     /** The module holds arrays of strings: a string may be undefined, and a method of it throws. */
@@ -834,11 +837,16 @@ class Emitter {
      * most operators' operands open; when one of them calls something that
      * may write memory, each before the last that it could change, or that
      * could change it, is held in a temp first, by C's comma, in order.
-     * `show` gives an operand's C from its own C (or the temp's).
+     * `show` gives an operand's C from its own C (or the temp's). With
+     * `borrow`, the operation lets go of nothing before it has counted what
+     * it keeps: where no operand writes, a string, array or object an operand
+     * reads out of an array or a field is passed as it is held (`borrowed`).
      */
-    private ordered(parts: readonly Expr[], show: (c: string, e: Expr, k: number) => string): { pre: string[]; vals: string[] } {
+    private ordered(parts: readonly Expr[], show: (c: string, e: Expr, k: number) => string, borrow = false): { pre: string[]; vals: string[] } {
         const pre: string[] = [];
-        if (!parts.some((p) => this.writes(p))) return { pre, vals: parts.map((p, k) => show(this.expr(p), p, k)) };
+        if (!parts.some((p) => this.writes(p))) {
+            return { pre, vals: parts.map((p, k) => show(borrow && isRef(p.type) ? this.borrowed(p) : this.expr(p), p, k)) };
+        }
         const vals = parts.map((p, k) => {
             if (k === parts.length - 1 || this.stable(p) || p.type.k === 'array' || p.type.k === 'struct') return show(this.expr(p), p, k);
             const h = this.temp('h');
@@ -851,6 +859,17 @@ class Emitter {
 
     private static seq(pre: readonly string[], body: string): string {
         return pre.length === 0 ? body : `(${pre.join(', ')}, ${body})`;
+    }
+
+    /**
+     * `e`, a string, array or object, as it is held where it is read: an element of an array, a field of an object,
+     * with no count of its own. Only for an operation that lets go of nothing before it counts what it keeps, with
+     * nothing evaluated between the read and it that could let go of the array or object holding `e` (`ordered`).
+     */
+    private borrowed(e: Expr): string {
+        if (e.e === 'lop' && e.op === 'get') return `((${cType(e.type)})${this.listValue(e)})`;
+        if (e.e === 'oop' && e.op === 'get') return this.objValue(e);
+        return this.strBorrow(e);
     }
 
     /** `e`, a string or an array, borrowed until the end of the current statement. */
@@ -901,13 +920,14 @@ class Emitter {
 
     /** An array operation's arguments in order: arrays and objects borrowed, numbers as doubles. */
     private listArgs(e: Expr & { e: 'lop' }): { pre: string[]; vals: string[] } {
-        return this.ordered(e.args, (c, x) => (x.type.k === 'list' || x.type.k === 'string' ? c : x.type.k === 'obj' ? `(es_obj *)${c}` : coerce(c, x.type, F64)));
+        // An array operation counts what it keeps before it lets go of what it replaces (runtime/reflist.h).
+        return this.ordered(e.args, (c, x) => (x.type.k === 'list' || x.type.k === 'string' ? c : x.type.k === 'obj' ? `(es_obj *)${c}` : coerce(c, x.type, F64)), true);
     }
 
     /** A new object held by reference: its fields in the order written, then made. */
     private objectMade(e: Expr & { e: 'object' }): string {
         const name = (e.type as { name: string }).name;
-        const { pre, vals } = this.ordered(e.fields.map(([, v]) => v), (c, x) => (isRef(x.type) ? c : coerce(c, x.type, x.type.k === 'bool' ? BOOL : F64)));
+        const { pre, vals } = this.ordered(e.fields.map(([, v]) => v), (c, x) => (isRef(x.type) ? c : coerce(c, x.type, x.type.k === 'bool' ? BOOL : F64)), true);
         const at = new Map(e.fields.map(([f], k) => [f, vals[k]!]));
         const def = this.structDefs.get(name)!;
         return Emitter.seq(pre, `es_new_${name}(${def.fields.map(([f]) => at.get(f)!).join(', ')})`);
@@ -916,7 +936,7 @@ class Emitter {
     /** `o.f = v` of an array or object: the new one counted, then the old one let go (they may be one). */
     private refFieldSet(e: Expr & { e: 'oop' }): string {
         const [o, v] = [e.args[0]!, e.args[1]!];
-        const { pre, vals: [oc, vc] } = this.ordered(e.args, (c) => c);
+        const { pre, vals: [oc, vc] } = this.ordered(e.args, (c) => c, true);
         const t = this.temp('o');
         const val = this.temp('w');
         const old = this.temp('w');
@@ -931,21 +951,21 @@ class Emitter {
         const o = e.args[0]!;
         if (e.op === 'isUndefined') return `((void *)${this.expr(o)} == (void *)ES_UNDEF)`;
         if (e.op === 'same') {
-            const { pre, vals: [a, b] } = this.ordered(e.args, (c) => c);
+            const { pre, vals: [a, b] } = this.ordered(e.args, (c) => c, true);
             return Emitter.seq(pre, a === b ? `((void)${a}, 1)` : `((void *)${a} == (void *)${b})`);
         }
         if (e.op === 'get') {
-            // An element read for its field alone is borrowed: nothing runs between the read and the field's.
-            const base = o.e === 'lop' && o.op === 'get' ? `((${cType(o.type)})${this.listValue(o)})` : this.expr(o);
+            // An object read for its field alone is borrowed: nothing runs between the read and the field's.
+            const base = this.writes(o) ? this.expr(o) : this.borrowed(o);
             return `(${this.mayBeUndefined(o) ? this.defined(base, o.type, 1, e.field) : base}->${cField(e.field)})`;
         }
         const v = e.args[1]!;
         if (isRef(v.type)) return this.refFieldSet(e);
         const want = v.type.k === 'bool' ? BOOL : F64;
-        // An element written borrowed when nothing that runs before the write can let go of it.
-        const borrowed = o.e === 'lop' && o.op === 'get' && !this.writes(v) && !this.writes(o);
+        // An object written borrowed when nothing that runs before the write can let go of it.
+        const borrowed = !this.writes(v) && !this.writes(o);
         const { pre, vals: [oc, vc] } = borrowed
-            ? { pre: [], vals: [`((${cType(o.type)})${this.listValue(o)})`, coerce(this.expr(v), v.type, want)] }
+            ? { pre: [], vals: [this.borrowed(o), coerce(this.expr(v), v.type, want)] }
             : this.ordered(e.args, (c, x) => (x === v ? coerce(c, x.type, want) : c));
         // The value first, as JS takes it before it finds no object to write it to.
         const t = this.temp('o');
@@ -1016,11 +1036,13 @@ class Emitter {
         // A method of undefined (an array's element that is not there) throws when it is read, before any argument
         // is taken (STR_RECEIVER_OPS), where the module has such elements: the receiver is held and tested first,
         // the rest taken after it by C's comma.
-        if (!this.undefStrings || !STR_RECEIVER_OPS.has(e.op) || !this.mayBeUndefined(e.args[0]!)) return this.ordered(e.args, show);
+        // A string operation lets go of nothing: its strings are borrowed where nothing else writes.
+        if (!this.undefStrings || !STR_RECEIVER_OPS.has(e.op) || !this.mayBeUndefined(e.args[0]!)) return this.ordered(e.args, show, true);
         const v = this.temp('u');
         this.decls.push(`es_str *${v} = NULL;`);
-        const test = `(void)(${v} = ${this.expr(e.args[0]!)}, ${v} == ES_STR_UNDEF ? (es_throw(1, ${JSON.stringify(e.op)}), ({ goto ${this.throwTo()}; 0; })) : 0)`;
-        const rest = this.ordered(e.args.slice(1), show);
+        const receiver = e.args.some((x) => this.writes(x)) ? this.expr(e.args[0]!) : this.borrowed(e.args[0]!);
+        const test = `(void)(${v} = ${receiver}, ${v} == ES_STR_UNDEF ? (es_throw(1, ${JSON.stringify(e.op)}), ({ goto ${this.throwTo()}; 0; })) : 0)`;
+        const rest = this.ordered(e.args.slice(1), show, true);
         return { pre: [test, ...rest.pre], vals: [v, ...rest.vals] };
     }
 
@@ -1093,6 +1115,11 @@ class Emitter {
      * at this statement in the plain copy.
      */
     private writeLocal(l: Local, value: Expr, st: Stmt, indent: number): void {
+        if (isRef(l.type) && this.borrows.has(l.id)) {
+            // Taken as it is held (ownership.ts): nothing to count, nothing let go of.
+            this.line(indent, `${cName(l)} = ${this.borrowed(value)};`);
+            return;
+        }
         if (isRef(l.type)) {
             // The new value first (it may be made of the old, or be the old), then the old one let go.
             const t = this.temp('s');
@@ -1422,8 +1449,10 @@ class Emitter {
     /** A call's arguments in C: an array is its address and its length; `out` is where an object it makes goes. */
 
     private callParts(e: Expr & { e: 'call' }): { pre: string[]; vals: string[] } {
+        // A function that writes nothing lets go of nothing a caller holds: what it is given is borrowed.
+        const pure = e.target.k === 'fn' && this.pure.has(e.target.name);
         return this.ordered(e.args, (c, a) => (a.type.k === 'array' && a.e === 'read'
-            ? `${this.arrayOf(a.place).name}, ${this.arrayOf(a.place).name}_len` : c));
+            ? `${this.arrayOf(a.place).name}, ${this.arrayOf(a.place).name}_len` : c), pure);
     }
 
     /** A call to a module function, its arguments in JS's order; `out` is where an object it makes goes. */
@@ -1844,7 +1873,8 @@ class Emitter {
             range: facts.range, localRange: facts.localRange, intLocals: facts.intLocals,
             effects: (e) => this.writes(e), elem: (p) => this.elemOf(p), inside: (index) => facts.insideIndex.has(index),
         }) : new Map();
-        this.refLocals = f.locals.filter((l) => isRef(l.type));
+        this.borrows = facts ? borrowedLocals(f, facts.ssa, (name) => this.pure.has(name), this.structDefs) : new Set();
+        this.refLocals = f.locals.filter((l) => isRef(l.type) && !this.borrows.has(l.id));
         const letGo = (): void => { for (const l of this.refLocals) this.line(1, `${refFns(l.type).release}(${cName(l)});`); };
         this.declare(f.locals, reads, 1);
         for (const id of storedObjects(f.body)) {

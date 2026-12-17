@@ -35,6 +35,8 @@ export interface FnFacts {
     readonly insideIndex: ReadonlySet<Expr>;
     /** Each loop not inside another in which speculating pays, by its statement. */
     readonly regions: ReadonlyMap<Stmt, Region>;
+    /** The function as the analyses saw it. */
+    readonly ssa: SsaFn;
 }
 
 /** A loop's fast copy: its facts while every speculated local holds a whole number within ±2^52, never NaN or -0. */
@@ -244,13 +246,13 @@ export function moduleFacts(fns: ReadonlyMap<string, EirFn>): Map<string, FnFact
     for (const [name, fn] of fns) {
         const f = ssa.get(name)!;
         const base = factsOf(fn, f, proven.get(name)!);
-        const plain: FnFacts = { ...base, regions: new Map() };
+        const plain: FnFacts = { ...base, regions: new Map(), ssa: f };
         const regions = new Map<Stmt, Region>();
         for (const loop of outerLoops(fn.body)) {
             const region = regionOf(fn, f, loop, proven, plain);
             if (region) regions.set(loop, region);
         }
-        out.set(name, { ...base, regions });
+        out.set(name, { ...base, regions, ssa: f });
     }
     return out;
 }
