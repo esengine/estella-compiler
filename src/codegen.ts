@@ -2277,9 +2277,24 @@ export function emitC(
     // Module functions first: a system may call one, and C wants it declared
     // before the call. Only the ones still reachable after the inliner ran are
     // emitted, because an unreferenced static would warn.
-    for (const name of calledFns(module, systems)) {
+    const called = calledFns(module, systems);
+    // The object shapes they hold by value, then each declared: a helper compiled whole may call another, or itself.
+    const shown = JSON.stringify(called.map((name) => module.fns.get(name)!));
+    // All held by value, when any is used: one may hold another, and a typedef nothing names costs nothing.
+    const shapes = shown.includes('"k":"struct"') ? [...(module.structs?.values() ?? [])].filter((d) => !d.boxed) : [];
+    if (shapes.length > 0) bodies.push(...structTypedefs(shapes));
+    if (called.length > 0) bodies.push(...called.map((name) => `${fnSignature(module.fns.get(name)!)};`), '');
+    // What the range analysis proves of them: int64 locals and untested accesses, as in a module of functions.
+    // A helper holding an engine's string (which the SSA does not take) is emitted without them.
+    let facts: ReadonlyMap<string, FnFacts> = new Map();
+    try {
+        facts = moduleFacts(new Map(called.map((name) => [name, module.fns.get(name)!])));
+    } catch (e) {
+        if (!(e instanceof Error) || !e.message.startsWith('ssa: ')) throw e;
+    }
+    for (const name of called) {
         const e = new Emitter(layout, offsets, null);
-        e.fn(module.fns.get(name)!);
+        e.fn(module.fns.get(name)!, facts.get(name) ?? null);
         bodies.push(e.text);
     }
     systems.forEach((sys, i) => {

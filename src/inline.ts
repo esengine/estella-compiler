@@ -72,6 +72,8 @@ class Inliner {
     private next: number;
     /** Statements to place before the one being rewritten. */
     private hoisted: Stmt[] = [];
+    /** The functions whose bodies are being substituted now, innermost last. */
+    private readonly inlining = new Set<string>();
 
     constructor(private readonly fns: ReadonlyMap<string, EirFn>, firstId: number) {
         this.next = firstId;
@@ -146,16 +148,23 @@ class Inliner {
                 if (e.target.k === 'math') return { ...e, args };
                 const def = this.fns.get(e.target.name);
                 if (!def) return { ...e, args };
+                // A function compiled whole (statements, not one return) stays a call, its arguments taken once by it;
+                // so does one being inlined already, which a call to itself would expand without end.
+                const only = def.body[0];
+                if (!only || only.s !== 'return' || !only.value || this.inlining.has(def.name)) return { ...e, args };
                 const subst = new Map<number, Expr>();
                 def.params.forEach((p, i) => {
                     const tmp = this.mint(p.name, p.type);
                     this.hoisted.push({ s: 'let', id: tmp.id, value: args[i]! });
                     subst.set(p.id, { e: 'read', place: { p: 'local', id: tmp.id }, type: p.type });
                 });
-                const only = def.body[0];
-                if (!only || only.s !== 'return' || !only.value) return { ...e, args };
                 // The body is one `return <expr>`, so inlining is substitution.
-                return this.expr(substitute(only.value, subst));
+                this.inlining.add(def.name);
+                try {
+                    return this.expr(substitute(only.value, subst));
+                } finally {
+                    this.inlining.delete(def.name);
+                }
             }
         }
     }

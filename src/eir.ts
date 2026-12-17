@@ -478,6 +478,8 @@ export interface EirModule {
     readonly userResources: ReadonlySet<string>;
     /** Every deferred call a lowered system makes, by channel name. */
     readonly calls?: ReadonlyMap<string, CallSite>;
+    /** The object shapes a helper compiled whole uses, by name. */
+    readonly structs?: ReadonlyMap<string, StructDef>;
 }
 
 // =============================================================================

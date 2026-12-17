@@ -365,6 +365,8 @@ class SystemLowerer {
     private readonly receivers = new Set<number>();
     /** The engine's random-state resource, once a `Math.random()` asks for it. */
     private randomLocal: Local | null = null;
+    /** Lowering a function rather than a system: it has no random state to draw from, whatever its statements. */
+    helper = false;
     /**
      * Statements an expression needs run before the statement it is in — a
      * random draw, taken where C cannot reorder it. Null in a pure helper,
@@ -489,7 +491,7 @@ class SystemLowerer {
         return { s: 'return', value };
     }
 
-    private bindParams(params: readonly ts.ParameterDeclaration[]): Local[] {
+    bindParams(params: readonly ts.ParameterDeclaration[]): Local[] {
         return params.map((p) => {
             if (!ts.isIdentifier(p.name)) throw new NotInSubset(p, 'a parameter must be a plain name');
             if (!p.type) {
@@ -720,7 +722,7 @@ class SystemLowerer {
             throw new NotInSubset(node, 'Math.random is not exactly specified by ECMAScript, and this engine '
                 + 'gives compiled code no random state of its own', 'permanent');
         }
-        if (!this.pending) throw new NotInSubset(node, 'Math.random in a helper function: only a system may draw');
+        if (!this.pending || this.helper) throw new NotInSubset(node, 'Math.random in a helper function: only a system may draw');
         if (!this.randomLocal) {
             const local: Local = { id: this.next++, name: '%random', type: { k: 'res', name: random.resource, mut: true } };
             this.locals.push(local);
@@ -2432,6 +2434,70 @@ export function lowerProgram(
         }
     }
 
+    // A helper the inliner cannot substitute (statements, not one return) is compiled whole: a C function of
+    // its own the systems call, as a module function is. Only over numbers and booleans, and holding nothing
+    // that needs a heap: a compiled module shares the engine's memory, and has no allocator or data of its own.
+    const checker = program.getTypeChecker();
+    const types = moduleTypes(checker);
+    for (let progress = true; progress;) {
+        progress = false;
+        for (const sf of sources) {
+            walkTop(sf, (node, binding) => {
+                let name: string | null = null;
+                let decl: ts.SignatureDeclaration | null = null;
+                let body: ts.ConciseBody | undefined;
+                if (ts.isFunctionDeclaration(node) && node.name && node.body) { name = node.name.text; decl = node; body = node.body; }
+                else if (binding && ts.isArrowFunction(node)) { name = binding; decl = node; body = node.body; }
+                if (!name || !decl || !body || fns.has(name) || !fnFailures.has(name)) return;
+                const make = (): SystemLowerer => new SystemLowerer(comps, bindings, consts, fns, fnFailures, events, eventBindings, unpayloaded);
+                try {
+                    // A one-return helper whose callee is now lowered.
+                    fns.set(name, make().lowerFn(name, decl.parameters, body));
+                    fnFailures.delete(name);
+                    progress = true;
+                    return;
+                } catch (e) {
+                    if (!(e instanceof NotInSubset)) throw e;
+                }
+                const sig = checker.getSignatureFromDeclaration(decl);
+                const ret = sig ? types.of(checker.getReturnTypeOfSignature(sig)) : null;
+                if (!ret || (ret.k !== 'f64' && ret.k !== 'bool')) {
+                    fnFailures.set(name, `${fnFailures.get(name)}; with statements, a helper a system calls returns a number or a boolean`);
+                    return;
+                }
+                // Its signature first, so a call to itself lowers; taken back if the body does not.
+                const signature = make();
+                signature.types = types;
+                try {
+                    fns.set(name, { name, params: signature.bindParams(decl.parameters), locals: [], body: [], ret });
+                } catch (e) {
+                    if (!(e instanceof NotInSubset)) throw e;
+                }
+                try {
+                    const lowerer = make();
+                    lowerer.types = types;
+                    lowerer.helper = true;
+                    const f = lowerer.lowerBody(name, decl.parameters, body, ret);
+                    const odd = f.params.find((p) => p.type.k !== 'f64' && p.type.k !== 'bool');
+                    if (odd) throw new NotInSubset(decl, `parameter '${odd.name}' is a ${typeName(odd.type)}: a system passes numbers and booleans`);
+                    const heap = /"k":"(string|list|obj)"/.exec(JSON.stringify(f));
+                    if (heap) {
+                        const what = { string: 'a string', list: 'an array', obj: 'an object kept in an array' }[heap[1] as 'string' | 'list' | 'obj'];
+                        throw new NotInSubset(decl, `it makes ${what}, which a compiled system cannot hold yet: `
+                            + 'a compiled module shares the engine\'s memory and has no allocator of its own');
+                    }
+                    fns.set(name, f);
+                    fnFailures.delete(name);
+                    progress = true;
+                } catch (e) {
+                    if (!(e instanceof NotInSubset)) throw e;
+                    fns.delete(name);
+                    fnFailures.set(name, e.message);
+                }
+            });
+        }
+    }
+
     for (const sf of sources) {
         walkTop(sf, (node, binding, marked) => {
             if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) return;
@@ -2478,7 +2544,7 @@ export function lowerProgram(
     }
 
     return {
-        module: { systems, comps, fns, events, userResources, calls: callRegistry.sites }, diagnostics, seen, systemBindings, required,
+        module: { systems, comps, fns, events, userResources, calls: callRegistry.sites, structs: types.structs }, diagnostics, seen, systemBindings, required,
         moduleStates: [...moduleStates.values()],
         ...(opts.collect ? { refusals } : {}),
     };
@@ -2764,14 +2830,24 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
                     failures.set(c.name, 'a function must return a number, a boolean, a string, an object of numbers and booleans, or nothing');
                     continue;
                 }
+                // Its signature first, so a call to itself lowers; taken back if the body does not.
+                try {
+                    const signature = new SystemLowerer(new Map(), new Map(), consts, fns, failures);
+                    signature.types = types;
+                    fns.set(c.name, { name: c.name, params: signature.bindParams(c.params), locals: [], body: [], ret });
+                } catch (e) {
+                    if (!(e instanceof NotInSubset)) throw e;
+                }
                 try {
                     const lowerer = new SystemLowerer(new Map(), new Map(), consts, fns, failures);
                     lowerer.types = types;
+                    lowerer.helper = true;
                     fns.set(c.name, lowerer.lowerBody(c.name, c.params, c.body, ret));
                     failures.delete(c.name);
                     progress = true;
                 } catch (e) {
                     if (!(e instanceof NotInSubset)) throw e;
+                    fns.delete(c.name);
                     failures.set(c.name, e.message);
                     left.push(c);
                 }

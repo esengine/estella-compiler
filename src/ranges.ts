@@ -491,20 +491,38 @@ export function analyzeModule(
     // calls do is only known once their callers are analysed, so to a fixpoint.
     const undefParams = new Map<string, Set<number>>();
     const strings = [...fns.values()].some((f) => f.values.some((v) => v.type.k === 'list' && v.type.elem.k === 'string'));
+    // What a function being analysed returns, as a call to it (from itself, or around a cycle) reads it: no value at
+    // first, then each round's answer, widened after a few, until a round changes none.
+    const guesses = new Map<string, Range>();
     for (let round = 0; ; round++) {
-        if (round > fns.size + 2) throw new Error('ranges: parameters reached no fixpoint');
+        if (round > fns.size + 12) throw new Error('ranges: parameters reached no fixpoint');
         const out = new Map<string, Ranges>();
+        const analysing = new Set<string>();
+        const consulted = new Set<string>();
         const of = (name: string): Ranges => {
             let r = out.get(name);
             if (!r) {
-                r = analyzeRanges(fns.get(name)!, (callee) => of(callee).returns,
-                    (k) => undefParams.get(name)?.has(k) ?? false, assume.get(name), strings);
+                analysing.add(name);
+                r = analyzeRanges(fns.get(name)!, (callee) => {
+                    if (analysing.has(callee)) {
+                        consulted.add(callee);
+                        return guesses.get(callee) ?? NONE;
+                    }
+                    return of(callee).returns;
+                }, (k) => undefParams.get(name)?.has(k) ?? false, assume.get(name), strings);
+                analysing.delete(name);
                 out.set(name, r);
             }
             return r;
         };
         for (const name of fns.keys()) of(name);
         let grew = false;
+        for (const name of consulted) {
+            const was = guesses.get(name) ?? NONE;
+            let now = join(was, out.get(name)!.returns);
+            if (round >= 4) now = { ...TOP, undef: now.undef, nan: true };
+            if (!same(was, now)) { guesses.set(name, now); grew = true; }
+        }
         for (const [name, f] of fns) {
             const r = out.get(name)!;
             for (const inst of f.values) {
