@@ -128,7 +128,9 @@ export type ObjOp =
     /** (obj, value) -> void: `o.f = v` */
     | 'set'
     /** (obj, obj) -> boolean: `a === b`, the same object, undefined only itself */
-    | 'same';
+    | 'same'
+    /** (obj) -> boolean: `o === undefined` */
+    | 'isUndefined';
 
 /**
  * What a module function does with arrays, each as ECMAScript says. A read of
@@ -170,12 +172,20 @@ export type ListOp =
  * but `s.slice(1, NaN)` does not.
  */
 export type StrOp =
-    /** (string, string) -> string */
+    /** (string, string) -> string: joined, as in a template */
     | 'concat'
+    /**
+     * (string, string) -> string: JS's `a + b` with a string on a side, each side already made a string.
+     * JS joins only when a side IS a string at run time: a side that is undefined (an array's element)
+     * against a number adds them as numbers, which the range analysis refuses (undefinedPlus).
+     */
+    | 'plus'
     /** (number) -> string: Number::toString */
     | 'fromNumber'
     /** (boolean) -> string */
     | 'fromBool'
+    /** (string) -> string: String(s), undefined (an array's element that is not there) the string "undefined" */
+    | 'show'
     /** (...numbers) -> string: String.fromCharCode, each code unit ToUint16 */
     | 'fromCharCode'
     /** (string) -> number */
@@ -191,7 +201,9 @@ export type StrOp =
     /** (string, string[, number]) -> boolean */
     | 'includes' | 'startsWith' | 'endsWith'
     /** (string, string) -> boolean, by code unit */
-    | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge';
+    | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge'
+    /** (string) -> boolean: `s === undefined`, an array's element that was not there */
+    | 'isUndefined';
 
 /** One component a query asks for, and whether the system may write it. */
 export interface QueryArg {

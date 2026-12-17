@@ -34,7 +34,10 @@ import { moduleFacts, wholeRange, type FnFacts, type Speculation } from './facts
 import { GUARD_BOUND, type Range } from './ranges';
 import { STRING_DECLS, STRING_EXPORTS, refRuntime, stringRuntime } from './strings';
 import { LIST_DECLS, LIST_EXPORTS, listRuntime } from './lists';
-import { OBJECT_DECLS, objectExports, OBJECT_LIST_DECLS, OBJECT_LIST_EXPORTS, objectListRuntime, objectRuntime } from './objects';
+import {
+    OBJECT_DECLS, objectExports, OBJECT_LIST_DECLS, OBJECT_LIST_EXPORTS, objectListRuntime, objectRuntime,
+    STRING_LIST_DECLS, STRING_LIST_EXPORTS, stringListRuntime,
+} from './objects';
 import {
     abiHandshake, planFor,
     type AbiHandshake, type AbiLayout, type FieldOffsets, type Leaf, type SysPlan,
@@ -42,7 +45,7 @@ import {
 import {
     BOOL, F64, type CallSite,
     type CompShape, type EirFn, type EirModule, type EirSystem, type EirType, type Expr, type Local,
-    type ArrayElem, type BitOp, type ListOp, type LeafEnc, type StructDef, type MathFn, type Place, type Stmt,
+    type ArrayElem, type BitOp, type ListOp, type LeafEnc, type StructDef, type MathFn, type Place, type Stmt, type StrOp,
 } from './eir';
 
 /**
@@ -630,7 +633,7 @@ function cType(t: EirType): string {
         case 'struct': case 'obj': return `${structC(t.name)} *`;
         case 'void': return 'void';
         case 'string': return 'es_str *';
-        case 'list': return t.elem.k === 'obj' ? 'es_olist *' : 'es_list *';
+        case 'list': return t.elem.k === 'obj' ? 'es_olist *' : t.elem.k === 'string' ? 'es_slist *' : 'es_list *';
         default: throw new Error(`codegen: a ${t.k} is not a C value`);
     }
 }
@@ -644,6 +647,10 @@ function repr(t: EirType): Repr {
         ? 'address' : (cType(t) as Repr);
 }
 
+/** The string operations on a receiver, `s.length`, `s.slice(…)`: of undefined each throws. */
+const RECEIVES: ReadonlySet<StrOp> = new Set<StrOp>(['length', 'charCodeAt', 'charAt', 'slice', 'substring', 'indexOf', 'lastIndexOf',
+    'includes', 'startsWith', 'endsWith']);
+
 /** The array operations that change the array they are given. */
 const MUTATES: ReadonlySet<ListOp> = new Set<ListOp>(['set', 'setLength', 'push', 'pop', 'fill']);
 
@@ -655,6 +662,7 @@ function isRef(t: EirType): boolean {
 function refFns(t: EirType): { retain: string; release: string; made: string } {
     if (t.k === 'obj') return { retain: `(${cType(t)})es_obj_retain`, release: 'es_obj_release', made: 'es_obj_release_made' };
     if (t.k === 'list' && t.elem.k === 'obj') return { retain: 'es_olist_retain', release: 'es_olist_release', made: 'es_olist_release_made' };
+    if (t.k === 'list' && t.elem.k === 'string') return { retain: 'es_slist_retain', release: 'es_slist_release', made: 'es_slist_release_made' };
     return t.k === 'list'
         ? { retain: 'es_list_retain', release: 'es_list_release', made: 'es_list_release_made' }
         : { retain: 'es_retain', release: 'es_release', made: 'es_release_made' };
@@ -662,7 +670,7 @@ function refFns(t: EirType): { retain: string; release: string; made: string } {
 
 /** The array operations an array of objects has under its own name. */
 function listFn(list: EirType, op: string): string {
-    return `${list.k === 'list' && list.elem.k === 'obj' ? 'es_olist' : 'es_list'}_${op}`;
+    return `${list.k === 'list' && list.elem.k === 'obj' ? 'es_olist' : list.k === 'list' && list.elem.k === 'string' ? 'es_slist' : 'es_list'}_${op}`;
 }
 
 /** The C type of an object shape; a local or parameter holds a pointer to one. */
@@ -882,6 +890,8 @@ class Emitter {
     private refLocals: readonly Local[] = [];
     /** The module's functions that may throw: a call to one is followed by a test of es_thrown. */
     throwers: ReadonlySet<string> = new Set();
+    /** The module holds arrays of strings: a string may be undefined, and a method of it throws. */
+    undefStrings = false;
     /** The module's object shapes, by name. */
     structDefs: ReadonlyMap<string, StructDef> = new Map();
     /** Where a throw in the current lines goes: their handler, which releases their temps; named when first used. */
@@ -1080,9 +1090,10 @@ class Emitter {
                 const n = e.args.length;
                 const made = ((): string | null => {
                     switch (e.op) {
-                        case 'concat': return `es_concat(${a[0]}, ${a[1]})`;
+                        case 'concat': case 'plus': return `es_concat(${a[0]}, ${a[1]})`;
                         case 'fromNumber': return `es_num_str(${a[0]})`;
                         case 'fromBool': return `es_bool_str(${a[0]})`;
+                        case 'show': return `es_retain(es_str_real(${a[0]}))`;
                         case 'fromCharCode': return n === 0 ? 'ES_STR_STATIC(es_str_empty)' : `es_from_codes((const double[]){ ${a.join(', ')} }, ${n}u)`;
                         case 'charAt': return `es_char_at(${a[0]}, ${a[1]})`;
                         case 'slice': case 'substring': return `es_${e.op}(${a[0]}, ${a[1]}, ${n > 2 ? 1 : 0}, ${n > 2 ? a[2] : '0.0'})`;
@@ -1099,7 +1110,7 @@ class Emitter {
 
     /** An array operation's arguments in order: arrays and objects borrowed, numbers as doubles. */
     private listArgs(e: Expr & { e: 'lop' }): { pre: string[]; vals: string[] } {
-        return this.ordered(e.args, (c, x) => (x.type.k === 'list' ? c : x.type.k === 'obj' ? `(es_obj *)${c}` : coerce(c, x.type, F64)));
+        return this.ordered(e.args, (c, x) => (x.type.k === 'list' || x.type.k === 'string' ? c : x.type.k === 'obj' ? `(es_obj *)${c}` : coerce(c, x.type, F64)));
     }
 
     /** A new object held by reference: its fields in the order written, then made. */
@@ -1127,6 +1138,7 @@ class Emitter {
     /** An object operation: a field read or written, two objects compared. */
     private objValue(e: Expr & { e: 'oop' }): string {
         const o = e.args[0]!;
+        if (e.op === 'isUndefined') return `((void *)${this.expr(o)} == (void *)ES_UNDEF)`;
         if (e.op === 'same') {
             const { pre, vals: [a, b] } = this.ordered(e.args, (c) => c);
             return Emitter.seq(pre, a === b ? `((void)${a}, 1)` : `((void *)${a} == (void *)${b})`);
@@ -1157,17 +1169,18 @@ class Emitter {
         const opt = (i: number): string => (a.length > i ? `1, ${a[i]}` : '0, 0.0');
         const list = e.op === 'make' ? e.type : e.args[0]!.type;
         const L = (op: string): string => listFn(list, op);
-        const objects = list.k === 'list' && list.elem.k === 'obj';
+        const elem = list.k === 'list' ? list.elem.k : 'f64';
         const body = ((): string => {
             switch (e.op) {
                 case 'make': return a.length === 0 ? `${L('new')}(0u)`
-                    : `${L('make')}((${objects ? 'es_obj *const' : 'const double'}[]){ ${a.join(', ')} }, ${a.length}u)`;
+                    : `${L('make')}((${elem === 'obj' ? 'es_obj *const' : elem === 'string' ? 'es_str *const' : 'const double'}[]){ ${a.join(', ')} }, ${a.length}u)`;
                 case 'slice': return `${L('slice')}(${a[0]}, ${opt(1)}, ${opt(2)})`;
                 // The same array back: one more count, for the receiver to own.
                 case 'fill': return `${L('retain')}(${L('fill')}(${a[0]}, ${a[1]}, ${opt(2)}, ${opt(3)}))`;
                 // An element of an array of objects, counted once more for the receiver; pop hands its count over.
-                case 'get': return `((${cType(e.type)})es_obj_retain(es_olist_get(${a[0]}, ${a[1]})))`;
-                case 'pop': return `((${cType(e.type)})es_olist_pop(${a[0]}))`;
+                case 'get': return elem === 'string' ? `es_retain(es_slist_get(${a[0]}, ${a[1]}))`
+                    : `((${cType(e.type)})es_obj_retain(es_olist_get(${a[0]}, ${a[1]})))`;
+                case 'pop': return elem === 'string' ? `es_slist_pop(${a[0]})` : `((${cType(e.type)})es_olist_pop(${a[0]}))`;
                 default: throw new Error(`codegen: list.${e.op} makes no array`);
             }
         })();
@@ -1191,8 +1204,8 @@ class Emitter {
                     if (a.length === 1) return `${L('length')}(${a[0]})`;
                     // Every value taken before any is pushed, as JS takes them, into the statement's own array.
                     const v = `es_v${this.counters++}`;
-                    const objects = e.args[1]!.type.k === 'obj';
-                    this.decls.push(`${objects ? 'es_obj *' : 'double '}${v}[${a.length - 1}] = { 0 };`);
+                    const k = e.args[1]!.type.k;
+                    this.decls.push(`${k === 'obj' ? 'es_obj *' : k === 'string' ? 'es_str *' : 'double '}${v}[${a.length - 1}] = { 0 };`);
                     return `(${a.slice(1).map((x, k) => `${v}[${k}] = ${x}`).join(', ')}, ${L('push_n')}(${a[0]}, ${v}, ${a.length - 1}u))`;
                 }
                 case 'pop': return `es_list_pop(${a[0]})`;
@@ -1208,7 +1221,13 @@ class Emitter {
 
     /** A string operation's arguments in order: strings borrowed, numbers as doubles, booleans as ints. */
     private strArgs(e: Expr & { e: 'strop' }): { pre: string[]; vals: string[] } {
-        return this.ordered(e.args, (c, x) => (x.type.k === 'string' ? c : x.type.k === 'bool' ? coerce(c, x.type, BOOL) : coerce(c, x.type, F64)));
+        const r = this.ordered(e.args, (c, x) => (x.type.k === 'string' ? c : x.type.k === 'bool' ? coerce(c, x.type, BOOL) : coerce(c, x.type, F64)));
+        // A method of undefined (an array's element that is not there) throws, where the module has such elements.
+        if (this.undefStrings && RECEIVES.has(e.op)) {
+            const v = `es_u${this.counters++}`;
+            r.vals[0] = `({ es_str *${v} = ${r.vals[0]}; if (${v} == ES_STR_UNDEF) { es_throw(1, ${JSON.stringify(e.op)}); goto ${this.throwTo()}; } ${v}; })`;
+        }
+        return r;
     }
 
     /** A string operation that answers a number or a boolean. */
@@ -1225,11 +1244,10 @@ class Emitter {
                 case 'startsWith': return `es_starts_with(${a[0]}, ${a[1]}, ${opt(2)})`;
                 case 'endsWith': return `es_ends_with(${a[0]}, ${a[1]}, ${opt(2)})`;
                 case 'eq': return `es_str_eq(${a[0]}, ${a[1]})`;
+                case 'isUndefined': return `(${a[0]} == ES_STR_UNDEF)`;
                 case 'ne': return `(!es_str_eq(${a[0]}, ${a[1]}))`;
-                case 'lt': case 'le': case 'gt': case 'ge': {
-                    const op = { lt: '<', le: '<=', gt: '>', ge: '>=' }[e.op];
-                    return `(es_str_cmp(${a[0]}, ${a[1]}) ${op} 0)`;
-                }
+                // undefined against anything is false every way.
+                case 'lt': case 'le': case 'gt': case 'ge': return `es_str_${e.op}(${a[0]}, ${a[1]})`;
                 default: throw new Error(`codegen: '${e.op}' makes a string`);
             }
         })();
@@ -2632,7 +2650,7 @@ const C_RESERVED = new Set([
 /** The header a function module includes: the language runtime and no engine. */
 export function moduleHeader(
     exact: EngineExactCoefficients | null = null,
-    refs: { strings?: boolean; lists?: boolean; objects?: boolean; objectLists?: boolean } = {},
+    refs: { strings?: boolean; lists?: boolean; objects?: boolean; objectLists?: boolean; stringLists?: boolean } = {},
 ): string {
     const counted = refs.strings || refs.lists || refs.objects || refs.objectLists;
     return `/* GENERATED by @estella/compiler — do not edit. */
@@ -2642,19 +2660,20 @@ export function moduleHeader(
 
 ${PRELUDE}${EXPORT_MACRO}
 ${mathRuntime(exact)}${counted ? refRuntime() : ''}${refs.strings ? stringRuntime() : ''}${refs.lists ? listRuntime() : ''}\
-${refs.objects || refs.objectLists ? objectRuntime() : ''}${refs.objectLists ? objectListRuntime() : ''}
+${refs.objects || refs.objectLists || refs.stringLists ? objectRuntime() : ''}${refs.objectLists ? objectListRuntime() : ''}${refs.stringLists ? stringListRuntime() : ''}
 #endif /* ESTELLA_LANG_H */
 `;
 }
 
 /** The functions that may throw: a field of an object read or written, or a call to one that may. */
-function throwingFunctions(fns: ReadonlyMap<string, EirFn>): Set<string> {
+function throwingFunctions(fns: ReadonlyMap<string, EirFn>, undefStrings: boolean): Set<string> {
     const own = (f: EirFn): { fields: boolean; calls: string[] } => {
         let fields = false;
         const calls: string[] = [];
         JSON.stringify(f.body, (_k, v: unknown) => {
             const c = v as { e?: string; op?: string; target?: { k: string; name?: string } } | null;
-            if (c && c.e === 'oop' && c.op !== 'same') fields = true;
+            if (c && c.e === 'oop' && c.op !== 'same' && c.op !== 'isUndefined') fields = true;
+            if (c && undefStrings && c.e === 'strop' && RECEIVES.has(c.op as StrOp)) fields = true;
             if (c && c.e === 'call' && c.target?.k === 'fn') calls.push(c.target.name!);
             return v;
         });
@@ -2717,15 +2736,17 @@ export function emitModuleC(
         const strings = shown.includes('"k":"string"');
         const lists = shown.includes('"k":"list","elem":{"k":"f64"}');
         const objectLists = shown.includes('"k":"list","elem":{"k":"obj"');
+        const stringLists = shown.includes('"k":"list","elem":{"k":"string"');
         const objects = objectLists || shown.includes('"k":"obj"');
         const counted = strings || lists || objects;
-        const throwers = throwingFunctions(fns);
+        const throwers = throwingFunctions(fns, stringLists);
         const literals = new Map<string, string>();
         const bodies = reached.map((f) => {
             const e = new Emitter(layout, offsets, null);
             e.pure = pure;
             e.literals = literals;
             e.throwers = throwers;
+            e.undefStrings = stringLists;
             e.structDefs = structs;
             e.fn(f, facts.get(f.name) ?? null);
             return e.text;
@@ -2766,12 +2787,14 @@ export function emitModuleC(
             ...exported.map((x) => `${x.head} ${x.body}`),
             ...(strings ? ['', STRING_EXPORTS] : []),
             ...(lists ? ['', LIST_EXPORTS] : []),
-            ...(objects ? ['', objectExports(boxedDefs.map((d) => (d.fields.some(([, t]) => isRef(t)) ? `es_drop_${d.name}` : null)))] : []),
+            ...(objects || stringLists ? ['', objectExports(boxedDefs.map((d) => (d.fields.some(([, t]) => isRef(t)) ? `es_drop_${d.name}` : null)))] : []),
             // An array put in an object's field, counted by it.
             ...(objects && strings ? ['ES_EXPORT void es_obj_put_str(void *o, uint32_t k, es_str *v) { es_str **at = (es_str **)((unsigned char *)o + 16u + 8u * k); es_str *old = *at; *at = es_retain(v); es_release(old); }'] : []),
             ...(objects && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v) { es_list **at = (es_list **)((unsigned char *)o + 16u + 8u * k); es_list *old = *at; *at = es_list_retain(v); es_list_release(old); }'] : []),
+            ...(objects && stringLists ? ['ES_EXPORT void es_obj_put_slist(void *o, uint32_t k, es_slist *v) { es_slist **at = (es_slist **)((unsigned char *)o + 16u + 8u * k); es_slist *old = *at; *at = es_slist_retain(v); es_slist_release(old); }'] : []),
             ...(objects && objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v) { es_olist **at = (es_olist **)((unsigned char *)o + 16u + 8u * k); es_olist *old = *at; *at = es_olist_retain(v); es_olist_release(old); }'] : []),
             ...(objectLists ? ['', OBJECT_LIST_EXPORTS] : []),
+            ...(stringLists ? ['', STRING_LIST_EXPORTS] : []),
             '',
         ].join('\n');
         const decls = [
@@ -2781,14 +2804,16 @@ export function emitModuleC(
             ...typedefs,
             ...(strings ? [STRING_DECLS] : []),
             ...(lists ? [LIST_DECLS] : []),
-            ...(objects ? [OBJECT_DECLS] : []),
+            ...(objects || stringLists ? [OBJECT_DECLS] : []),
+            ...(stringLists ? [STRING_LIST_DECLS] : []),
             ...(objects && strings ? ['ES_EXPORT void es_obj_put_str(void *o, uint32_t k, es_str *v);'] : []),
             ...(objects && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v);'] : []),
+            ...(objects && stringLists ? ['ES_EXPORT void es_obj_put_slist(void *o, uint32_t k, es_slist *v);'] : []),
             ...(objects && objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v);'] : []),
             ...(objectLists ? [OBJECT_LIST_DECLS] : []),
             ...exported.map((x) => `${x.head};`),
             '',
         ].join('\n');
-        return { header: moduleHeader(exact, { strings, lists, objects, objectLists }), source, decls, symbols: [...exports] };
+        return { header: moduleHeader(exact, { strings, lists, objects, objectLists, stringLists }), source, decls, symbols: [...exports] };
     });
 }

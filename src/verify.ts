@@ -118,7 +118,7 @@ class Verifier {
                 const list = e.op === 'make' ? e.type : ts[0];
                 if (!list || list.k !== 'list') { this.fail(`list.${e.op} on a ${list ? typeName(list) : '?'}`); return e.type; }
                 const elem = list.elem;
-                if (elem.k !== 'f64' && elem.k !== 'obj') this.fail(`an array of ${typeName(elem)}`);
+                if (elem.k !== 'f64' && elem.k !== 'obj' && elem.k !== 'string') this.fail(`an array of ${typeName(elem)}`);
                 // What each argument after the array is: an element, the array again, or a number.
                 const want = (k: number): EirType => {
                     if (e.op === 'make' || e.op === 'push') return elem;
@@ -142,6 +142,10 @@ class Verifier {
                 const ts = e.args.map((a) => this.exprType(a));
                 const o = ts[0];
                 if (!o || o.k !== 'obj') { this.fail(`a field of a ${o ? typeName(o) : '?'}`); return e.type; }
+                if (e.op === 'isUndefined') {
+                    if (e.args.length !== 1 || e.type.k !== 'bool') this.fail('isUndefined of one object, a boolean');
+                    return e.type;
+                }
                 if (e.op === 'same') {
                     if (e.args.length !== 2 || !ts[1] || !sameType(ts[1], o)) this.fail('same() of two objects of different shapes');
                     if (e.type.k !== 'bool') this.fail(`same() declared ${typeName(e.type)}`);

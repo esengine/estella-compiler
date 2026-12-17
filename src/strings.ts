@@ -93,6 +93,16 @@ static const uint16_t es_false_units[5] = { 'f', 'a', 'l', 's', 'e' };
 static const es_str es_str_false = { ES_STR_IMMORTAL, 5, es_false_units };
 #define ES_STR_STATIC(s) ((es_str *)(uintptr_t)&(s))
 
+/* undefined, as a string value holds it (an array's element that is not there). Its units are
+   "undefined", what JS makes of it wherever it becomes a string, so a join or a search for it needs
+   nothing more; compared it is itself only, and its fields throw where the module tests for it. */
+static const uint16_t es_undef_units[9] = { 'u', 'n', 'd', 'e', 'f', 'i', 'n', 'e', 'd' };
+static const es_str es_str_undef = { ES_STR_IMMORTAL, 9, es_undef_units };
+static const es_str es_str_undefined_text = { ES_STR_IMMORTAL, 9, es_undef_units };
+#define ES_STR_UNDEF ES_STR_STATIC(es_str_undef)
+/* String(s): undefined as the string "undefined". */
+static inline es_str *es_str_real(es_str *s) { return s == ES_STR_UNDEF ? ES_STR_STATIC(es_str_undefined_text) : s; }
+
 static inline es_str *es_retain(es_str *s) { if (s->rc != ES_STR_IMMORTAL) s->rc++; return s; }
 static inline void es_release(es_str *s) {
     /* NULL is a field of an object not yet given its string. */
@@ -124,8 +134,8 @@ static inline es_str *es_ascii(const char *c, uint32_t n) {
 
 static inline es_str *es_concat(es_str *a, es_str *b) {
     es_str *s;
-    if (a->len == 0) return es_retain(b);
-    if (b->len == 0) return es_retain(a);
+    if (a->len == 0) return es_retain(es_str_real(b));
+    if (b->len == 0) return es_retain(es_str_real(a));
     s = es_str_alloc(a->len + b->len);
     memcpy(es_units(s), a->u, (size_t)a->len * 2u);
     memcpy(es_units(s) + a->len, b->u, (size_t)b->len * 2u);
@@ -291,8 +301,14 @@ static inline int es_str_cmp(es_str *a, es_str *b) {
     return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
 }
 static inline int es_str_eq(es_str *a, es_str *b) {
+    if (a == ES_STR_UNDEF || b == ES_STR_UNDEF) return a == b;
     return a == b || (a->len == b->len && memcmp(a->u, b->u, (size_t)a->len * 2u) == 0);
 }
+/* < <= > >=: undefined against anything is NaN against it, false every way. */
+static inline int es_str_lt(es_str *a, es_str *b) { return a != ES_STR_UNDEF && b != ES_STR_UNDEF && es_str_cmp(a, b) < 0; }
+static inline int es_str_le(es_str *a, es_str *b) { return a != ES_STR_UNDEF && b != ES_STR_UNDEF && es_str_cmp(a, b) <= 0; }
+static inline int es_str_gt(es_str *a, es_str *b) { return a != ES_STR_UNDEF && b != ES_STR_UNDEF && es_str_cmp(a, b) > 0; }
+static inline int es_str_ge(es_str *a, es_str *b) { return a != ES_STR_UNDEF && b != ES_STR_UNDEF && es_str_cmp(a, b) >= 0; }
 `;
 }
 
@@ -300,11 +316,13 @@ static inline int es_str_eq(es_str *a, es_str *b) {
 export const STRING_EXPORTS = `/* A string for a caller: made with es_str_make, its units written through
    es_str_data; one a function returns is the caller's, dropped with es_str_drop. */
 ES_EXPORT es_str *es_str_make(uint32_t len) { return es_str_alloc(len); }
+ES_EXPORT es_str *es_str_undefined(void) { return ES_STR_UNDEF; }
 ES_EXPORT uint16_t *es_str_data(es_str *s) { return es_units(s); }
 ES_EXPORT uint32_t es_str_length(es_str *s) { return s->len; }
 ES_EXPORT void es_str_drop(es_str *s) { es_release(s); }`;
 
 export const STRING_DECLS = `ES_EXPORT es_str *es_str_make(uint32_t len);
+ES_EXPORT es_str *es_str_undefined(void);
 ES_EXPORT uint16_t *es_str_data(es_str *s);
 ES_EXPORT uint32_t es_str_length(es_str *s);
 ES_EXPORT void es_str_drop(es_str *s);`;

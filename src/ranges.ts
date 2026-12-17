@@ -341,6 +341,8 @@ export function analyzeRanges(
     paramUndef: (index: number) => boolean = () => false,
     /** Values taken to be whole numbers within ±2^52, never NaN or -0: each one a guard checks. */
     assume: ReadonlySet<ValueId> = new Set(),
+    /** The module holds arrays of strings: a string read from a field may be undefined. */
+    strings = false,
 ): Ranges {
     const assumed = new Set<ValueId>();
     const ranges = new Map<ValueId, Range>();
@@ -368,7 +370,8 @@ export function analyzeRanges(
     const transfer = (i: SsaInst): Range => {
         const a = i.args.map(get);
         switch (i.op) {
-            case 'param': return i.type.k === 'f64' ? { ...TOP, undef: paramUndef(i.index) } : NONE;
+            // A string's range is only whether it may be undefined (an array's element that was not there).
+            case 'param': return i.type.k === 'f64' ? { ...TOP, undef: paramUndef(i.index) } : i.type.k === 'string' ? { ...NONE, undef: paramUndef(i.index) } : NONE;
             case 'const': return typeof i.value === 'number' ? exact(i.value) : NONE;
             case 'dead': return NONE;
             case 'neg': return neg(a[0]!);
@@ -385,7 +388,7 @@ export function analyzeRanges(
                     default: return NONE;
                 }
             case 'math': return math(i.fn, a);
-            case 'call': return i.type.k === 'f64' ? callee(i.fn) : NONE;
+            case 'call': return i.type.k === 'f64' ? callee(i.fn) : i.type.k === 'string' ? { ...NONE, undef: callee(i.fn).undef } : NONE;
             case 'load': return { ...LOADS[i.elem]!, nan: true, undef: true };
             case 'object': case 'text': return NONE;
             case 'strop':
@@ -398,14 +401,14 @@ export function analyzeRanges(
             case 'lop':
                 // An element may be any number, or a hole or a missing key: undefined.
                 // An object's undefined is an object of its own (ES_UNDEF), not a number NaN stands for.
-                if (i.fn === 'get' || i.fn === 'pop') return i.type.k === 'f64' ? { ...TOP, undef: true } : NONE;
+                if (i.fn === 'get' || i.fn === 'pop') return i.type.k === 'f64' ? { ...TOP, undef: true } : i.type.k === 'string' ? { ...NONE, undef: true } : NONE;
                 if (i.fn === 'length') return interval(0, 4294967295);
                 if (i.fn === 'push') return interval(0, 4294967295);
                 if (i.fn === 'indexOf') return interval(-1, 4294967294);
                 return NONE;
             case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
             // A field of an object kept in arrays is a number or a boolean: undefined is never stored in one (undefinedList).
-            case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : NONE;
+            case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : i.fn === 'get' && i.type.k === 'string' ? { ...NONE, undef: strings } : NONE;
             case 'store': case 'setField': return NONE;
             case 'pi': {
                 const c = f.values[i.cond]!;
@@ -487,6 +490,7 @@ export function analyzeModule(
     // A parameter may be undefined when some call passes it an outside read: which
     // calls do is only known once their callers are analysed, so to a fixpoint.
     const undefParams = new Map<string, Set<number>>();
+    const strings = [...fns.values()].some((f) => f.values.some((v) => v.type.k === 'list' && v.type.elem.k === 'string'));
     for (let round = 0; ; round++) {
         if (round > fns.size + 2) throw new Error('ranges: parameters reached no fixpoint');
         const out = new Map<string, Ranges>();
@@ -494,7 +498,7 @@ export function analyzeModule(
             let r = out.get(name);
             if (!r) {
                 r = analyzeRanges(fns.get(name)!, (callee) => of(callee).returns,
-                    (k) => undefParams.get(name)?.has(k) ?? false, assume.get(name));
+                    (k) => undefParams.get(name)?.has(k) ?? false, assume.get(name), strings);
                 out.set(name, r);
             }
             return r;
@@ -515,6 +519,25 @@ export function analyzeModule(
         }
         if (!grew) return out;
     }
+}
+
+/**
+ * The first `a + b` (StrOp 'plus') JS might add as numbers, or null: JS joins only when a side is a
+ * string when it runs, and a string here may be undefined (an array's element that was not there).
+ * A side made from a number or a boolean is no string; a side that is a string and cannot be undefined
+ * makes it a join.
+ */
+export function undefinedPlus(f: SsaFn, r: Ranges): ValueId | null {
+    for (let id = 0; id < f.values.length; id++) {
+        const inst = f.values[id]!;
+        if (inst.op !== 'strop' || inst.fn !== 'plus' || !r.reachable.has(inst.block)) continue;
+        const string = (a: ValueId): boolean => {
+            const v = f.values[a]!;
+            return !(v.op === 'strop' && (v.fn === 'fromNumber' || v.fn === 'fromBool')) && !r.of(a).undef;
+        };
+        if (!inst.args.some(string)) return id;
+    }
+    return null;
 }
 
 /** The first `===`/`!==` both of whose sides may be a read from outside an array, or null. */
@@ -541,11 +564,15 @@ export function undefinedList(f: SsaFn, r: Ranges): string | null {
         const inst = f.values[id]!;
         if (!r.reachable.has(inst.block)) continue;
         // A field of an object held by reference holds a number, and is read from where no analysis follows it.
-        if ((inst.op === 'object' && inst.type.k === 'obj' && inst.args.some((a) => r.of(a).undef))
-            || (inst.op === 'oop' && inst.fn === 'set' && r.of(inst.args[1]!).undef)) {
+        const number = (a: ValueId): boolean => f.values[a]!.type.k === 'f64';
+        if ((inst.op === 'object' && inst.type.k === 'obj' && inst.args.some((a) => number(a) && r.of(a).undef))
+            || (inst.op === 'oop' && inst.fn === 'set' && number(inst.args[1]!) && r.of(inst.args[1]!).undef)) {
             return 'stores a value that may be undefined in a field of an object held by reference';
         }
         if (inst.op !== 'lop') continue;
+        // An array of strings or objects holds undefined as itself: only an array of numbers conflates it with NaN.
+        const list = inst.fn === 'make' ? inst.type : f.values[inst.args[0]!]!.type;
+        if (list.k !== 'list' || list.elem.k !== 'f64') continue;
         const at = (k: number) => (inst.args[k] === undefined ? null : r.of(inst.args[k]!));
         const undef = (k: number): boolean => at(k)?.undef ?? false;
         switch (inst.fn) {

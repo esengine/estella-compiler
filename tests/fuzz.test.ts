@@ -43,7 +43,8 @@ describe('random programs', () => {
 
             const lowered = lowerModule([file]);
             // The layer refuses these on purpose; the functions are left to JS.
-            const KNOWN = [/may both be a read from outside an array/, /a value that may be a read from outside an array/, /undefined and NaN are one value here/, /cannot be lowered: (compares two values|gives a string operation|.*undefined and NaN are one value here)/];
+            const KNOWN = [/may both be a read from outside an array/, /a value that may be a read from outside an array/, /undefined and NaN are one value here/, /JS then adds them as numbers/,
+                /cannot be lowered: (compares two values|gives a string operation|adds a string that may be undefined|.*undefined and NaN are one value here)/];
             const refused = lowered.diagnostics.filter((d) => !KNOWN.some((k) => k.test(d.message)))
                 .map((d) => `${d.message}\n${sourceOf(source, d.message.split(':')[0]!)}`);
             expect(refused.slice(0, 3), `${where}: the generator wrote only what the layer covers`).toEqual([]);

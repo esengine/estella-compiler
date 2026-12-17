@@ -140,6 +140,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             // JS's own: a field of undefined throws its TypeError, after a value written is evaluated.
             if (e.op === 'get') return (a[0] as Record<string, number>)[e.field]!;
             if (e.op === 'set') { (a[0] as Record<string, unknown>)[e.field] = a[1]; return undefined as unknown as number; }
+            if (e.op === 'isUndefined') return a[0] === undefined;
             return a[0] === a[1];
         }
         // A new object; a function returning one returns it, which a caller
@@ -176,7 +177,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             // exits belong to a system and cannot reach here.
             if (def.ret.k === 'void') return undefined as unknown as number;
             // An object held by reference may be undefined: an element that was not there.
-            if (def.ret.k === 'obj') return out as unknown as number;
+            if (def.ret.k === 'obj' || def.ret.k === 'string') return out as unknown as number;
             if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {
                 throw new Error(`EIR: '${def.name}' returned nothing`);
             }
@@ -446,7 +447,7 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
         def.params.forEach((p, i) => frame.set(p.id, args[i]));
         const out = returned(exec(def.body, frame, fns, NO_WORLD, new Map()));
         if (def.ret.k === 'void') return undefined;
-        if (def.ret.k === 'obj') return out as unknown as FnObject;
+        if (def.ret.k === 'obj' || def.ret.k === 'string') return out as unknown as FnObject;
         if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {
             throw new Error(`EIR: '${name}' returned nothing`);
         }
@@ -455,7 +456,7 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
 }
 
 /** An object of a fixed shape, as a module function takes and makes one. */
-export interface FnObject { [field: string]: number | boolean | string | FnObject | (number | FnObject | undefined)[] | undefined }
+export interface FnObject { [field: string]: number | boolean | string | FnObject | (number | string | FnObject | undefined)[] | undefined }
 
 /** What a module function takes: a number, a boolean, an object or a typed array it may write. */
 export type FnArg = number | boolean | string | number[] | FnObject[] | FnObject | Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array
@@ -500,9 +501,11 @@ export function textOp(op: StrOp, a: readonly unknown[]): unknown {
     const n = (i: number): number => a[i] as number;
     const has = (i: number): boolean => a.length > i;
     switch (op) {
-        case 'concat': return s + (a[1] as string);
+        case 'concat': case 'plus': return s + (a[1] as string);
         case 'fromNumber': return String(a[0] as number);
         case 'fromBool': return String(a[0] as boolean);
+        case 'show': return String(a[0]);
+        case 'isUndefined': return a[0] === undefined;
         case 'fromCharCode': return String.fromCharCode(...(a as number[]));
         case 'length': return s.length;
         case 'charCodeAt': return s.charCodeAt(n(1));

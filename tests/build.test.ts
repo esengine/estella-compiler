@@ -148,5 +148,28 @@ describe('build', () => {
         const extra = [{ x: 1, y: 2, z: 3 }];
         expect(objs.sumX!(extra as unknown as FnArg)).toBe(1);
         expect(objs.sumX!([{ x: 1, y: 2 }, 7] as unknown as FnArg)).toBe(objNative.sumX!([{ x: 1, y: 2 }, 7] as unknown as FnArg));
+
+        // Arrays of strings: undefined crosses as itself, back out of an element or a return.
+        const wordFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/words.ts');
+        const wordOut = mkdtempSync(join(tmpdir(), 'estella-build-words-'));
+        const wordReport = build({ files: [wordFile], out: wordOut, target: 'wasm' });
+        const wordLowered = lowerModule([wordFile]);
+        expect([...wordReport.compiled].sort()).toEqual([...wordLowered.exports].sort());
+        const words = (await import(pathToFileURL(join(wordOut, 'words.js')).href)) as Native;
+        const wordNative = (await import(pathToFileURL(wordFile).href)) as Native;
+        const wc = codec(wordLowered, { calls: 80, seed: 13 });
+        const wordWrong: string[] = [];
+        for (const name of wordLowered.exports) {
+            const f = wordLowered.fns.get(name)!;
+            for (const args of wc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args);
+                const b = copyArgs(args);
+                const want = wc.decode(answerOf(() => wordNative[name]!(...a)), a, f);
+                const got = wc.decode(answerOf(() => words[name]!(...b)), b, f);
+                if (got !== want) wordWrong.push(`${name}(${wc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(wordWrong.slice(0, 5)).toEqual([]);
+        expect(words.first!([] as unknown as FnArg)).toBeUndefined();
     }, 300_000);
 });

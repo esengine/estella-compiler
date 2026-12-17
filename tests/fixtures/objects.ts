@@ -308,3 +308,9 @@ export function tagAt(ts: Tag[], s: Shelf): string {
     s.title = 'seen';
     return ts[7]!.name;
 }
+
+/** An element that is not there is undefined, and says so. */
+export function firstOr(ps: P[], q: P): P {
+    const p = ps[0]!;
+    return p === undefined ? q : p !== undefined ? p : q;
+}

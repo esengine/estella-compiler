@@ -119,6 +119,7 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                     // JS's own TypeError for a field of undefined, a value written evaluated first.
                     if (inst.fn === 'get') set(inst, { value: o[inst.field]!, undef: false });
                     else if (inst.fn === 'set') o[inst.field] = get(a[1]!).value as number;
+                    else if (inst.fn === 'isUndefined') set(inst, { value: o === undefined, undef: false });
                     else set(inst, { value: o === (get(a[1]!).value as unknown), undef: false });
                     break;
                 }

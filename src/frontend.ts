@@ -28,7 +28,7 @@ import { dirname, sep } from 'node:path';
 import ts from 'typescript';
 import { engine, withAnyEngine } from './engine';
 import { moduleStateOf, type ModuleState } from './moduleState';
-import { analyzeModule, undefinedComparison, undefinedList, undefinedText } from './ranges';
+import { analyzeModule, undefinedComparison, undefinedList, undefinedPlus, undefinedText } from './ranges';
 import { buildSsa, type SsaFn } from './ssa';
 import {
     BOOL, ENTITY, F64, HOST_ENC, NUMBERS, STR, STRING, VOID, type ListOp, type StrOp,
@@ -255,14 +255,25 @@ function literalKey(node: ts.Expression | undefined): string | number | null {
 /** Whether any place in `tree` is rooted in local `id`. */
 const TRUE: Expr = { e: 'const', value: true, type: BOOL };
 
-/** `a + b` of two strings, one already joined to nothing skipped. */
+/** `a + b` of two strings, one already joined to nothing skipped (as String(b): undefined made "undefined"). */
 function concat(a: Expr, b: Expr): Expr {
-    if (a.e === 'text' && a.value === '') return b;
-    if (b.e === 'text' && b.value === '') return a;
+    if (a.e === 'text' && a.value === '') return shown(b);
+    if (b.e === 'text' && b.value === '') return shown(a);
     return { e: 'strop', op: 'concat', args: [a, b], type: STRING };
 }
 
 /** An object shape or an array of numbers: what a parameter's checker type may lower to beyond the annotations. */
+/** JS's `a + b` where a side is a string: joined as concat, but checked by the range analysis (see StrOp 'plus'). */
+function plus(a: Expr, b: Expr): Expr {
+    const joined = concat(a, b);
+    return joined.e === 'strop' && joined.op === 'concat' ? { ...joined, op: 'plus' } : joined;
+}
+
+/** String(e) of a string: itself, but where it may be undefined (an array's element), the string "undefined". */
+function shown(e: Expr): Expr {
+    return e.e === 'text' || e.e === 'strop' ? e : { e: 'strop', op: 'show', args: [e], type: STRING };
+}
+
 function structOrList(t: EirType | null): EirType | null {
     return t && (t.k === 'struct' || t.k === 'list' || t.k === 'obj') ? t : null;
 }
@@ -1301,7 +1312,7 @@ class SystemLowerer {
         } else if (type.k === 'string' && !unary && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) {
             // The field read first (a field of undefined throws before the value is taken), then joined.
             const current: Expr = { e: 'oop', op: 'get', args: [obj], field: name, type };
-            value = concat(current, this.toText(node.right, this.expr(node.right)));
+            value = plus(current, this.toText(node.right, this.expr(node.right)));
         } else {
             if (reads || !ts.isBinaryExpression(node)) throw new NotInSubset(node, `field '${name}' is a ${typeName(type)}, only assigned`);
             value = this.listValue(node.right, type, `field '${name}'`);
@@ -1358,7 +1369,7 @@ class SystemLowerer {
 
     /** `+` with a string on either side joins; a comparison of two strings is by code unit. */
     private textBinary(node: ts.BinaryExpression, op: BinOp, l: Expr, r: Expr): Expr {
-        if (op === '+') return concat(this.toText(node.left, l), this.toText(node.right, r));
+        if (op === '+') return plus(this.toText(node.left, l), this.toText(node.right, r));
         const cmp: Partial<Record<BinOp, StrOp>> = { '==': 'eq', '!=': 'ne', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge' };
         const which = cmp[op];
         if (!which) throw new NotInSubset(node, `operator '${op}' on a string`);
@@ -1374,7 +1385,7 @@ class SystemLowerer {
         if (ts.isIdentifier(callee)) {
             if (callee.text !== 'String' || this.tryLookup('String') || this.fns.has('String')) return null;
             if (node.arguments.length !== 1) throw new NotInSubset(node, 'String(x) takes one value');
-            return this.toText(node.arguments[0]!, this.expr(node.arguments[0]!));
+            return shown(this.toText(node.arguments[0]!, this.expr(node.arguments[0]!)));
         }
         if (ts.isIdentifier(callee.expression) && callee.expression.text === 'String' && !this.tryLookup('String')) {
             if (callee.name.text !== 'fromCharCode') throw new NotInSubset(node, `String.${callee.name.text} is not in this layer`);
@@ -1460,6 +1471,9 @@ class SystemLowerer {
             let value: Expr;
             if (elem.k === 'f64') {
                 value = this.writtenValue(node, unary, { e: 'lop', op: 'get', args: [xs, k], type: F64 }, 'an array element');
+            } else if (elem.k === 'string' && !unary && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) {
+                // The element read (undefined, if not there, joins as "undefined"), then joined.
+                value = plus({ e: 'lop', op: 'get', args: [xs, k], type: STRING }, this.toText(node.right, this.expr(node.right)));
             } else {
                 if (reads || !ts.isBinaryExpression(node)) throw new NotInSubset(node, `an element that is a ${typeName(elem)} is only assigned`);
                 value = this.listValue(node.right, elem, 'an array element');
@@ -1515,7 +1529,7 @@ class SystemLowerer {
             if (type.k === 'string') {
                 if (compound !== '+') throw new NotInSubset(node, `'${tokenText(node.operatorToken.kind)}' on a string`);
                 const read: Expr = { e: 'read', place: target, type };
-                return { s: 'assign', target, value: concat(read, this.toText(node.right, this.expr(node.right))) };
+                return { s: 'assign', target, value: plus(read, this.toText(node.right, this.expr(node.right))) };
             }
             const read: Expr = { e: 'read', place: target, type };
             const r = this.expr(node.right);
@@ -1883,6 +1897,17 @@ class SystemLowerer {
             }
             const op = BIN_OPS.get(node.operatorToken.kind);
             if (!op) throw new NotInSubset(node, `operator '${tokenText(node.operatorToken.kind)}' is not in this subset`);
+            // `x === undefined` of a string or an object: an array's element that was not there.
+            const undef = (n: ts.Expression): boolean => ts.isIdentifier(n) && n.text === 'undefined' && !this.tryLookup('undefined');
+            if ((op === '==' || op === '!=') && this.types && (undef(node.left) || undef(node.right))) {
+                const x = this.expr(undef(node.left) ? node.right : node.left);
+                if (x.type.k !== 'string' && x.type.k !== 'obj') {
+                    throw new NotInSubset(node, `a ${typeName(x.type)} compared with undefined (a number's undefined is NaN here)`);
+                }
+                const test: Expr = x.type.k === 'string' ? { e: 'strop', op: 'isUndefined', args: [x], type: BOOL }
+                    : { e: 'oop', op: 'isUndefined', args: [x], field: '', type: BOOL };
+                return op === '==' ? test : { e: 'not', v: test, type: BOOL };
+            }
             const l = this.expr(node.left);
             const r = this.expr(node.right);
             if (l.type.k === 'string' || r.type.k === 'string') return this.textBinary(node, op, l, r);
@@ -2503,6 +2528,10 @@ function refuseUndefinedComparisons(fns: Map<string, EirFn>, failures: Map<strin
                 return 'gives a string operation a value that may be a read from outside an array: '
                     + 'JS writes undefined as "undefined" and takes it as no end, where the compiled NaN is "NaN" and 0';
             }
+            if (undefinedPlus(f, ranges.get(n)!) !== null) {
+                return 'adds a string that may be undefined (an array\'s element that is not there) to something that may not be a string: '
+                    + 'JS then adds them as numbers, where the compiled code joins them';
+            }
             const list = undefinedList(f, ranges.get(n)!);
             return list ? `${list}: undefined and NaN are one value here` : null;
         };
@@ -2566,7 +2595,7 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         const elem = elemOf(t);
         if (elem) {
             const e = keyOf(elem, stack);
-            return e && e !== 'bool' && e !== 'string' ? `${e}[]` : null;
+            return e && e !== 'bool' ? `${e}[]` : null;
         }
         if (stack.includes(t) || stack.length > 8) return null;
         const props = fieldsOf(t);
@@ -2624,7 +2653,7 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
             // number[] or an array of objects held by reference: at the top, or as a field of such an object.
             if (elem.flags & ts.TypeFlags.NumberLike) return NUMBERS;
             const e = of(elem, depth + 1);
-            return e && e.k === 'obj' ? { k: 'list', elem: e } : null;
+            return e && (e.k === 'obj' || e.k === 'string') ? { k: 'list', elem: e } : null;
         }
         if (depth > 8) return null;
         const props = fieldsOf(t);

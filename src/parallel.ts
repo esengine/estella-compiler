@@ -155,7 +155,7 @@ export function pureFunctions(fns: ReadonlyMap<string, { readonly body: readonly
         let found = false;
         JSON.stringify(f.body, (_k, v: unknown) => {
             const c = v as { e?: string; op?: string } | null;
-            if (c && ((c.e === 'lop' && ['set', 'setLength', 'push', 'pop', 'fill'].includes(c.op!)) || (c.e === 'oop' && c.op !== 'same'))) found = true;
+            if (c && ((c.e === 'lop' && ['set', 'setLength', 'push', 'pop', 'fill'].includes(c.op!)) || (c.e === 'oop' && c.op !== 'same' && c.op !== 'isUndefined'))) found = true;
             return v;
         });
         return found;

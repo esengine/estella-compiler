@@ -101,6 +101,16 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   allocates every element in between, where JS keeps the array sparse. A
   caller outside C makes one with `es_list_alloc`/`es_list_data` and lets go
   of one with `es_list_drop`; a parallel loop takes no array;
+- `string[]`, as JS has it (`es_slist *`): the array rules above, `indexOf`
+  and `includes` by code unit. An element that is not there is undefined,
+  held as one static string whose units are "undefined": joined, in a
+  template, through `String()` or searched for it is the string
+  "undefined", as JS makes it; compared it is itself only (`===` true only
+  against undefined, `<` and the rest false); `s === undefined` asks for it;
+  and a method of it (`.length`, `.charAt`, `.slice`, ...) throws JS's
+  TypeError. `a + b` where neither side is surely a string (a number, or a
+  string that may be undefined) is refused: JS adds those as numbers. A module
+  without arrays of strings tests no string for it;
 - arrays of objects, and objects holding arrays and objects, as JS has them:
   a shape the module keeps in an array, or one with a field that is an array
   (`number[]`, `P[]`) or a string, is held by reference wherever it appears, as is every
@@ -127,7 +137,7 @@ open, so where an operand calls a function that may write an array, an object
 or the module's state, the operands before it are held in temps first; a
 string is made only where JS makes it, never in a branch not taken.
 
-Not yet: arrays of strings or of arrays, a shape that holds itself,
+Not yet: arrays of arrays, a shape that holds itself,
 closures, classes, allocation (`new`).
 
 What the range analysis proves (`src/facts.ts`) the C uses first: a local whose
@@ -235,6 +245,7 @@ pnpm typecheck
 - `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), half of them with strings and some with arrays of numbers or of objects, every function run the three ways, no string or array left alive; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
 - `text.test.ts` — strings, the three ways by code unit over inputs with surrogate pairs, lone halves and CJK, with no string left alive (`-DES_REF_COUNT`), and `String(x)` digit for digit over every power of two, random doubles and the ties where printf's rounding does not read back;
 - `lists.test.ts` — `number[]`, the three ways element by element with holes and keys that are not indices, no array left alive, and the refusals;
+- `words.test.ts` — `string[]`, the three ways with undefined joined, compared, searched for and its methods throwing;
 - `objects.test.ts` — arrays of objects and objects holding arrays, the three ways with each call's objects and arrays numbered where first seen (so an alias and a copy differ), throws compared, no object left alive (one let go is kept and marked dead, so a count one short shows), and the refusals;
 - `order.test.ts` — operands, arguments, object fields and a store's index and value taken in JS's order when a call writes what the others read;
 - `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does, and one starting below 0 writes nothing before its array;

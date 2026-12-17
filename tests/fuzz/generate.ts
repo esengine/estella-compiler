@@ -81,6 +81,8 @@ interface Scope {
     /** Objects holding arrays and an object (`Bag`), and the locals of them a statement may point elsewhere. */
     readonly bags: string[];
     readonly bagWrites: string[];
+    /** Arrays of strings: an element read may be undefined, which joins as "undefined" and throws for its methods. */
+    readonly words: string[];
     /** 'for' where a `continue` takes the step; 'while' where it would skip it; null outside loops. */
     readonly loop: 'for' | 'while' | null;
     readonly depth: number;
@@ -251,6 +253,7 @@ class Generator {
     /** A string expression. */
     text(sc: Scope, depth: number): string {
         const roll = this.r();
+        if (sc.words.length > 0 && roll < 0.12) return `${this.pick(sc.words)}[${this.index(sc)}]!`;
         if (depth >= 3 || roll < 0.3) return sc.texts.length > 0 && this.chance(0.6) ? this.pick(sc.texts) : this.lit();
         if (roll < 0.42) return `(${this.text(sc, depth + 1)} + ${this.text(sc, depth + 1)})`;
         if (roll < 0.5) {
@@ -281,6 +284,10 @@ class Generator {
 
     /** A number a string answers. */
     private textNumber(sc: Scope, depth: number): string {
+        if (sc.words.length > 0 && this.chance(0.25)) {
+            const w = this.pick(sc.words);
+            return this.pick([`${w}.length`, `${w}.indexOf(${this.text(sc, depth + 1)})`, `${w}.push(${this.text(sc, depth + 1)})`]);
+        }
         const t = this.text(sc, depth + 1);
         switch (this.pick(['length', 'length', 'charCodeAt', 'indexOf', 'lastIndexOf'])) {
             case 'length': return `${t}.length`;
@@ -374,6 +381,7 @@ class Generator {
             if (t === 'Pt[]') return this.objList(sc, depth + 1);
             if (t === 'Pt') return this.item(sc, depth + 1);
             if (t === 'Bag') return this.bag(sc, depth + 1);
+            if (t === 'string[]') return sc.words.length > 0 ? this.pick(sc.words) : `[${this.text(sc, depth + 1)}]`;
             const same = sc.arrays.filter((a) => this.arrayTypes.get(a) === t);
             return same.length > 0 ? this.pick(same) : null;
         });
@@ -416,7 +424,7 @@ class Generator {
         const inner: Scope = { ...sc, reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites],
             lists: [...sc.lists], listWrites: [...sc.listWrites],
             objs: [...sc.objs], objWrites: [...sc.objWrites], items: [...sc.items], itemWrites: [...sc.itemWrites],
-            bags: [...sc.bags], bagWrites: [...sc.bagWrites] };
+            bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words] };
         for (let k = 0; k < n; k++) out.push(...this.stmt(inner));
         return out;
     }
@@ -494,6 +502,16 @@ class Generator {
     }
 
     private textStmt(sc: Scope): string[] {
+        if (sc.words.length > 0 && this.chance(0.35)) {
+            const w = this.pick(sc.words);
+            switch (this.pick(['set', 'join', 'push', 'pop', 'length'])) {
+                case 'set': return [`${w}[${this.key(sc)}] = ${this.text(sc, 1)};`];
+                case 'join': return [`${w}[${this.key(sc)}] += ${this.lit()};`];
+                case 'push': return [`${w}.push(${this.text(sc, 1)});`];
+                case 'pop': return [`${w}.pop();`];
+                default: return [`${w}.length = ((${this.expr(sc, 1)}) | 0) & 15;`];
+            }
+        }
         if (sc.textWrites.length === 0 || this.chance(0.3)) {
             const t = this.fresh('t');
             const line = `let ${t}: string = ${this.text(sc, 0)};`;
@@ -559,11 +577,12 @@ class Generator {
         const objs = this.objects && this.chance(0.7) ? Array.from({ length: this.chance(0.3) ? 2 : 1 }, () => this.fresh('ps')) : [];
         const items = this.objects && this.chance(0.3) ? [this.fresh('q')] : [];
         const bags = this.objects && this.chance(0.35) ? [this.fresh('b')] : [];
+        const words = this.strings && this.chance(0.4) ? [this.fresh('w')] : [];
         const types = arrays.map(() => this.pick(ARRAYS));
         arrays.forEach((a, k) => this.arrayTypes.set(a, types[k]!));
         this.hasLoop = false;
         const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays, texts: [...texts], textWrites: [], lists: [...lists], listWrites: [],
-            objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], loop: null, depth: 0 };
+            objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], words: [...words], loop: null, depth: 0 };
         for (const b of bags) this.holdBag(sc, b);
         // The body's own statements in this scope, so its locals reach the return.
         const body: string[] = [];
@@ -571,9 +590,9 @@ class Generator {
         const ret = this.answer(sc);
         const params = [...nums.map((p) => `${p}: number`), ...arrays.map((a, k) => `${a}: ${types[k]}`), ...texts.map((t) => `${t}: string`),
             ...lists.map((l) => `${l}: number[]`), ...objs.map((l) => `${l}: Pt[]`), ...items.map((q) => `${q}: Pt`),
-            ...bags.map((b) => `${b}: Bag`)];
+            ...bags.map((b) => `${b}: Bag`), ...words.map((w) => `${w}: string[]`)];
         this.fns.push({ name, params: [...nums.map(() => 'number'), ...types, ...texts.map(() => 'string'), ...lists.map(() => 'number[]'),
-            ...objs.map(() => 'Pt[]'), ...items.map(() => 'Pt'), ...bags.map(() => 'Bag')], ret: this.ret, loops: this.hasLoop });
+            ...objs.map(() => 'Pt[]'), ...items.map(() => 'Pt'), ...bags.map(() => 'Bag'), ...words.map(() => 'string[]')], ret: this.ret, loops: this.hasLoop });
         const lines = [`export function ${name}(${params.join(', ')}): ${this.ret} {`, ...body.map((l) => `    ${l}`),
             `    return ${ret};`, '}'];
         return { source: lines.join('\n'), name };
