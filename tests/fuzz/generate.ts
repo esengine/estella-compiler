@@ -48,7 +48,8 @@ type Ret = 'number' | 'string' | 'number[]' | 'Pt' | 'Pt[]';
 
 /** The one shape a generated module keeps in arrays. */
 // The function keeps Pt in an array, so the module holds it by reference wherever it appears.
-export const SHAPE = 'interface Pt { x: number; y: number; on: boolean }\nfunction ptKeep(ps: Pt[]): Pt[] { return ps; }';
+export const SHAPE = 'interface Pt { x: number; y: number; on: boolean }\nfunction ptKeep(ps: Pt[]): Pt[] { return ps; }\n'
+    + 'interface Bag { n: number; xs: number[]; pts: Pt[]; head: Pt }';
 
 interface Fn {
     readonly name: string;
@@ -77,6 +78,9 @@ interface Scope {
     readonly objWrites: string[];
     readonly items: string[];
     readonly itemWrites: string[];
+    /** Objects holding arrays and an object (`Bag`), and the locals of them a statement may point elsewhere. */
+    readonly bags: string[];
+    readonly bagWrites: string[];
     /** 'for' where a `continue` takes the step; 'while' where it would skip it; null outside loops. */
     readonly loop: 'for' | 'while' | null;
     readonly depth: number;
@@ -119,8 +123,23 @@ class Generator {
         return `{ ${this.chance(0.5) ? `x: ${this.expr(sc, depth + 1)}, y: ${this.expr(sc, depth + 1)}` : `y: ${this.expr(sc, depth + 1)}, x: ${this.expr(sc, depth + 1)}`}, on: ${this.cond(sc, depth + 1)} }`;
     }
 
+    /** A bag in scope: its arrays and object are read and written as any other, through it. */
+    private holdBag(sc: Scope, b: string): void {
+        sc.bags.push(b);
+        sc.lists.push(`${b}.xs`);
+        sc.objs.push(`${b}.pts`);
+        sc.items.push(`${b}.head`);
+    }
+
+    /** A bag expression: one in scope, or a new one. */
+    bag(sc: Scope, depth: number): string {
+        if (sc.bags.length > 0 && (depth >= 2 || this.chance(0.6))) return this.pick(sc.bags);
+        return `{ n: ${this.expr(sc, depth + 1)}, xs: ${this.list(sc, Math.max(depth + 1, 2))}, pts: ${this.objList(sc, Math.max(depth + 1, 2))}, head: ${this.item(sc, Math.max(depth + 1, 2))} }`;
+    }
+
     /** A number objects answer. */
     private objNumber(sc: Scope, depth: number): string {
+        if (sc.bags.length > 0 && this.chance(0.15)) return `${this.pick(sc.bags)}.n`;
         switch (this.pick(['field', 'field', 'field', 'length', 'indexOf', 'push'])) {
             case 'field': return `${this.item(sc, depth + 1)}.${this.pick(['x', 'y'])}`;
             case 'length': return `${this.objList(sc, depth + 1, true)}.length`;
@@ -136,6 +155,23 @@ class Generator {
             sc.objs.push(l);
             sc.objWrites.push(l);
             return [line];
+        }
+        if (this.chance(0.08)) {
+            const b = this.fresh('B');
+            const line = `let ${b}: Bag = ${this.bag(sc, 1)};`;
+            this.holdBag(sc, b);
+            sc.bagWrites.push(b);
+            return [line];
+        }
+        if (sc.bags.length > 0 && this.chance(0.25)) {
+            const b = this.pick(sc.bags);
+            switch (this.pick(['head', 'pts', 'xs', 'n', 'repoint'])) {
+                case 'head': return [`${b}.head = ${this.item(sc, 1)};`];
+                case 'pts': return [`${b}.pts = ${sc.loop ? `${this.objList(sc, 1, true)}.slice(0, 16)` : this.objList(sc, 1)};`];
+                case 'xs': return [`${b}.xs = ${sc.loop ? `${this.list(sc, 1)}.slice(0, 16)` : this.list(sc, 1)};`];
+                case 'n': return [`${b}.n ${this.pick(['=', '+='])} ${this.expr(sc, 1)};`];
+                default: return sc.bagWrites.length > 0 ? [`${this.pick(sc.bagWrites)} = ${this.bag(sc, 1)};`] : [`${b}.n++;`];
+            }
         }
         if (this.chance(0.15)) {
             const o = this.fresh('o');
@@ -161,7 +197,7 @@ class Generator {
             default: {
                 if (sc.objWrites.length === 0) return [`${l}.pop();`];
                 const w = this.pick(sc.objWrites);
-                return [`${w} = ${sc.loop ? `${this.objList(sc, 1)}.slice(0, 16)` : this.objList(sc, 0)};`];
+                return [`${w} = ${sc.loop ? `${this.objList(sc, 1, true)}.slice(0, 16)` : this.objList(sc, 0)};`];
             }
         }
     }
@@ -333,6 +369,7 @@ class Generator {
             if (t === 'number[]') return this.list(sc, depth + 1);
             if (t === 'Pt[]') return this.objList(sc, depth + 1);
             if (t === 'Pt') return this.item(sc, depth + 1);
+            if (t === 'Bag') return this.bag(sc, depth + 1);
             const same = sc.arrays.filter((a) => this.arrayTypes.get(a) === t);
             return same.length > 0 ? this.pick(same) : null;
         });
@@ -374,7 +411,8 @@ class Generator {
         const out: string[] = [];
         const inner: Scope = { ...sc, reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites],
             lists: [...sc.lists], listWrites: [...sc.listWrites],
-            objs: [...sc.objs], objWrites: [...sc.objWrites], items: [...sc.items], itemWrites: [...sc.itemWrites] };
+            objs: [...sc.objs], objWrites: [...sc.objWrites], items: [...sc.items], itemWrites: [...sc.itemWrites],
+            bags: [...sc.bags], bagWrites: [...sc.bagWrites] };
         for (let k = 0; k < n; k++) out.push(...this.stmt(inner));
         return out;
     }
@@ -516,19 +554,22 @@ class Generator {
         const lists = this.arrays && this.chance(0.6) ? Array.from({ length: this.chance(0.3) ? 2 : 1 }, () => this.fresh('x')) : [];
         const objs = this.objects && this.chance(0.7) ? Array.from({ length: this.chance(0.3) ? 2 : 1 }, () => this.fresh('ps')) : [];
         const items = this.objects && this.chance(0.3) ? [this.fresh('q')] : [];
+        const bags = this.objects && this.chance(0.35) ? [this.fresh('b')] : [];
         const types = arrays.map(() => this.pick(ARRAYS));
         arrays.forEach((a, k) => this.arrayTypes.set(a, types[k]!));
         this.hasLoop = false;
         const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays, texts: [...texts], textWrites: [], lists: [...lists], listWrites: [],
-            objs: [...objs], objWrites: [], items: [...items], itemWrites: [], loop: null, depth: 0 };
+            objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], loop: null, depth: 0 };
+        for (const b of bags) this.holdBag(sc, b);
         // The body's own statements in this scope, so its locals reach the return.
         const body: string[] = [];
         for (let k = 2 + Math.floor(this.r() * 5); k > 0; k--) body.push(...this.stmt(sc));
         const ret = this.answer(sc);
         const params = [...nums.map((p) => `${p}: number`), ...arrays.map((a, k) => `${a}: ${types[k]}`), ...texts.map((t) => `${t}: string`),
-            ...lists.map((l) => `${l}: number[]`), ...objs.map((l) => `${l}: Pt[]`), ...items.map((q) => `${q}: Pt`)];
+            ...lists.map((l) => `${l}: number[]`), ...objs.map((l) => `${l}: Pt[]`), ...items.map((q) => `${q}: Pt`),
+            ...bags.map((b) => `${b}: Bag`)];
         this.fns.push({ name, params: [...nums.map(() => 'number'), ...types, ...texts.map(() => 'string'), ...lists.map(() => 'number[]'),
-            ...objs.map(() => 'Pt[]'), ...items.map(() => 'Pt')], ret: this.ret, loops: this.hasLoop });
+            ...objs.map(() => 'Pt[]'), ...items.map(() => 'Pt'), ...bags.map(() => 'Bag')], ret: this.ret, loops: this.hasLoop });
         const lines = [`export function ${name}(${params.join(', ')}): ${this.ret} {`, ...body.map((l) => `    ${l}`),
             `    return ${ret};`, '}'];
         return { source: lines.join('\n'), name };

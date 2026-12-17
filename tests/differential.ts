@@ -104,7 +104,20 @@ export function codec(
                 ? EDGES[Math.floor(next() * EDGES.length)]!
                 : (next() - 0.5) * 10 ** Math.floor(next() * 12 - 4));
             const object = (t: EirType): FnObject => Object.fromEntries(lowered.structs.get((t as { name: string }).name)!
-                .fields.map(([n, ft]) => [n, ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5 : number()]));
+                .fields.map(([n, ft]) => [n, ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5
+                    : ft.k === 'obj' ? (next() < 0.1 ? undefined : held(ft)) : ft.k === 'list' ? listOf(ft) : number()]));
+            // Up to 8 numbers or objects, now and then a hole, or an element that is undefined, among them.
+            const listOf = (t: EirType & { k: 'list' }): (number | FnObject | undefined)[] => {
+                const xs: (number | FnObject | undefined)[] = [];
+                const n = Math.floor(next() * 9);
+                for (let i = 0; i < n; i++) {
+                    const r = next();
+                    if (r < 0.12) xs.length = i + 1;
+                    else if (t.elem.k === 'obj') xs[i] = r < 0.17 ? undefined : held(t.elem);
+                    else xs[i] = number();
+                }
+                return xs;
+            };
             // Objects held by reference: now and then one the call holds already, by another argument or element.
             const pool = new Map<string, FnObject[]>();
             const held = (t: EirType & { k: 'obj' }): FnObject => {
@@ -122,18 +135,7 @@ export function codec(
                 if (t.k === 'bool') return next() < 0.5;
                 if (t.k === 'string') return text();
                 if (t.k === 'obj') return (next() < 0.1 ? undefined : held(t)) as unknown as FnArg;
-                if (t.k === 'list' && t.elem.k === 'obj') {
-                    // Up to 8 objects, now and then a hole or an element that is undefined among them.
-                    const elem = t.elem;
-                    const xs: (FnObject | undefined)[] = [];
-                    const n = Math.floor(next() * 9);
-                    for (let i = 0; i < n; i++) {
-                        const r = next();
-                        if (r < 0.12) xs.length = i + 1;
-                        else xs[i] = r < 0.17 ? undefined : held(elem);
-                    }
-                    return xs as FnObject[];
-                }
+                if (t.k === 'list' && t.elem.k === 'obj') return listOf(t) as FnObject[];
                 if (t.k === 'list') {
                     // Up to 8 numbers, now and then a hole among them.
                     const xs = Array.from({ length: Math.floor(next() * 9) }, number);
@@ -167,8 +169,12 @@ export function codec(
      */
     function encode(args: readonly FnArg[], f?: EirFn): string {
         if (!f || !f.params.some((p) => holdsObjects(p.type))) return encodePlain(args);
+        // Every object the call reaches, each once, and every array an object's field holds, each once.
         const table = new Map<FnObject, number>();
         const shapes: string[] = [];
+        const arrays = new Map<unknown[], number>();
+        const arrayTypes: (EirType & { k: 'list' })[] = [];
+        const kinds = [...lowered.structs.values()].filter((d) => d.boxed).map((d) => d.name);
         const ref = (o: unknown, t: EirType): string => {
             if (o === undefined) return 'u';
             let k = table.get(o as FnObject);
@@ -176,6 +182,21 @@ export function codec(
                 k = table.size;
                 table.set(o as FnObject, k);
                 shapes.push((t as { name: string }).name);
+                for (const [n, ft] of lowered.structs.get((t as { name: string }).name)!.fields) {
+                    const v = (o as FnObject)[n] as unknown;
+                    if (ft.k === 'obj') ref(v, ft);
+                    if (ft.k === 'list') array(v as unknown[], ft);
+                }
+            }
+            return String(k);
+        };
+        const array = (xs: unknown[], t: EirType & { k: 'list' }): string => {
+            let k = arrays.get(xs);
+            if (k === undefined) {
+                k = arrays.size;
+                arrays.set(xs, k);
+                arrayTypes.push(t);
+                if (t.elem.k === 'obj') for (let j = 0; j < xs.length; j++) if (j in xs) ref(xs[j], t.elem);
             }
             return String(k);
         };
@@ -188,11 +209,24 @@ export function codec(
             }
             return encodePlain([a]);
         });
+        // An object: its shape's place among those held by reference, its field count, each field.
         const objects = [...table.keys()].flatMap((o, k) => {
             const def = lowered.structs.get(shapes[k]!)!;
-            return [def.fields.length, ...def.fields.map(([n, ft]) => (ft.k === 'bool' ? (o[n] ? 'Y' : 'N') : hexOf(o[n] as number)))];
+            return [kinds.indexOf(def.name), def.fields.length, ...def.fields.map(([n, ft]) => {
+                const v = o[n] as unknown;
+                if (ft.k === 'bool') return v ? 'Y' : 'N';
+                if (ft.k === 'obj') return v === undefined ? 'u' : `o${ref(v, ft)}`;
+                if (ft.k === 'list') return `l${array(v as unknown[], ft)}`;
+                return hexOf(v as number);
+            })];
         });
-        return [...toks, ['T', table.size, ...objects].join(',')].join(' ');
+        // An array: n of numbers or o of objects, its length, each element (h a hole, u undefined).
+        const lists = [...arrays.keys()].flatMap((xs, k) => {
+            const t = arrayTypes[k]!;
+            return [t.elem.k === 'obj' ? 'o' : 'n', xs.length, ...Array.from({ length: xs.length }, (_, j) => (!(j in xs) ? 'h'
+                : t.elem.k === 'obj' ? ref(xs[j], t.elem) : hexOf(xs[j] as number)))];
+        });
+        return [...toks, ['T', table.size, ...objects].join(','), ['A', arrays.size, ...lists].join(',')].join(' ');
     }
 
     function encodePlain(args: readonly FnArg[]): string {
@@ -231,8 +265,10 @@ export function codec(
             return [result === 'throw' ? 'throw' : shown(result as never), ...args.filter((a) => typeof a === 'object')
                 .map((a) => (isArray(a) ? `[${Array.from(a as ArrayLike<number>, bits).join(',')}]` : shown(a as FnObject | number[])))].join(' ');
         }
-        // Each object held by reference numbered where first seen: the answer first, then each argument in turn.
+        // Each object held by reference, and each array, numbered where first seen: the answer first, then each
+        // argument in turn, an object's fields as they come. One held twice shows once, then by its number.
         const seen = new Map<FnObject, number>();
+        const seenLists = new Map<unknown, number>();
         const typed = (v: unknown, t: EirType): string => {
             if (t.k === 'obj') {
                 if (v === undefined) return 'u';
@@ -240,14 +276,20 @@ export function codec(
                 const k = seen.get(o);
                 if (k !== undefined) return `#${k}`;
                 seen.set(o, seen.size);
-                return `#${seen.size - 1}{${lowered.structs.get(t.name)!.fields.map(([n]) => bits(Number(o[n]))).join(',')}}`;
+                const at = seen.size - 1;
+                return `#${at}{${lowered.structs.get(t.name)!.fields.map(([n, ft]) => (ft.k === 'obj' || ft.k === 'list' ? typed(o[n], ft) : bits(Number(o[n])))).join(',')}}`;
             }
-            if (t.k === 'list' && t.elem.k === 'obj') {
+            if (t.k === 'list') {
+                const k = seenLists.get(v);
+                if (k !== undefined) return `@${k}`;
+                seenLists.set(v, seenLists.size);
+                const at = seenLists.size - 1;
                 const xs = v as unknown as Record<string, unknown> & unknown[];
-                const elems = Array.from({ length: xs.length }, (_, i) => (i in xs ? typed(xs[i], t.elem) : 'h'));
+                const one = (x: unknown): string => (t.elem.k === 'obj' ? typed(x, t.elem) : bits(x as number));
+                const elems = Array.from({ length: xs.length }, (_, i) => (i in xs ? one(xs[i]) : 'h'));
                 const props = Object.keys(xs).filter((k) => !(String(Number(k) >>> 0) === k && Number(k) < 4294967295))
-                    .map((k) => `${bits(Number(k))}:${typed(xs[k], t.elem)}`);
-                return `[${elems.join(',')}${props.length > 0 ? `|${props.join(',')}` : ''}]`;
+                    .map((k) => `${bits(Number(k))}:${one(xs[k])}`);
+                return `@${at}[${elems.join(',')}${props.length > 0 ? `|${props.join(',')}` : ''}]`;
             }
             if (t.k === 'array') return `[${Array.from(v as ArrayLike<number>, bits).join(',')}]`;
             if (t.k === 'void') return 'void';
@@ -270,7 +312,7 @@ export function codec(
             const setup: string[] = [];
             const after: string[] = [];
             const table = f.params.some((p) => holdsObjects(p.type));
-            if (table) setup.push(`mktable(tok[${f.params.length + 1}]);`);
+            if (table) setup.push(`mktable(tok[${f.params.length + 1}]); mkarrays(tok[${f.params.length + 2}]);`);
             const args = f.params.map((p, i) => {
                 const tok = `tok[${i + 1}]`;
                 if (p.type.k === 'bool') return `atoi(${tok})`;
@@ -331,8 +373,8 @@ export function codec(
                 }
             })();
             const print = objects ? `{ ${held} if (es_take_thrown()) printf("throw"); else { ${show} } }` : `{ ${held} ${show} }`;
-            const drop = table ? ' { int j; for (j = 0; j < nob; j++) es_obj_drop(ob[j]); }' : '';
-            return `        case ${k}: { ${objects ? 'nseen = 0; ' : ''}${setup.join(' ')} ${print} ${after.join(' ')}${drop} printf("\\n"); break; }`;
+            const drop = table ? ' droptables();' : '';
+            return `        case ${k}: { nseen = 0; nlseen = 0; ${setup.join(' ')} ${print} ${after.join(' ')}${drop} printf("\\n"); break; }`;
         });
         return `/* Test scaffolding, not compiler output. */
     #include <stdio.h>
@@ -348,6 +390,10 @@ export function codec(
         printf("%08x%08x", (unsigned)(u >> 32), (unsigned)(u & 0xffffffffu));
     }
     static double vals[64];
+    /* The objects and arrays a call's answer and arguments show, numbered where first seen. */
+    static __attribute__((unused)) void *seen[1024], *lseen[1024];
+    static int nseen, nlseen;
+    static __attribute__((unused)) int seen_in(void **at, int *n, void *o) { int k; for (k = 0; k < *n; k++) if (at[k] == o) return k; at[*n] = o; return -1 - (*n)++; }
     ${strings ? `/* "t,n,u0,u1,..." as a string the call borrows. */
     static inline es_str *mkstr(char *s) {
         uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
@@ -367,36 +413,94 @@ export function codec(
     }
     static inline void showlist(es_list *l) {
         uint32_t j;
-        printf("[");
+        int k = seen_in(lseen, &nlseen, l);
+        if (k >= 0) { printf("@%d", k); return; }
+        printf("@%d[", -1 - k);
         for (j = 0; j < es_list_size(l); j++) { if (j) printf(","); if (es_is_hole(es_list_data(l)[j])) printf("h"); else hex(es_list_data(l)[j]); }
         for (j = 0; j < es_list_props(l); j++) { printf(j ? "," : "|"); hex(es_list_prop_key(l, j)); printf(":"); hex(es_list_prop_value(l, j)); }
         printf("]");
     }` : ''}
-    ${objects ? `/* The objects a call holds, from "T,count,k,v0,...": k fields each, Y/N a boolean. */
+    ${objects ? `/* The objects a call holds, from "T,count,(kind,k,v0,...)*": k fields each of the kind-th shape,
+       Y/N a boolean, oK the table's object K, u undefined, lK the arrays table's array K. */
     static void *ob[256];
     static int nob;
-    static void *seen[1024];
-    static int nseen;
+    static int pend_ob[1024], pend_field[1024], pend_to[1024];
+    static char pend_kind[1024];
+    static int npend;
     static void mktable(char *s) {
         char *p = strchr(s, ',');
         int count = atoi(p + 1), i, j;
         nob = 0;
+        npend = 0;
         p = strchr(p + 1, ',');
         for (i = 0; i < count && p; i++) {
-            int k = atoi(p + 1);
-            unsigned char *o = (unsigned char *)es_obj_new((uint32_t)k);
+            int kind = atoi(p + 1), k;
+            unsigned char *o;
+            p = strchr(p + 1, ',');
+            k = atoi(p + 1);
+            o = (unsigned char *)es_obj_new((uint32_t)k, (uint32_t)kind);
             p = strchr(p + 1, ',');
             for (j = 0; j < k && p; j++) {
-                if (p[1] == 'Y' || p[1] == 'N') { int64_t b = p[1] == 'Y'; memcpy(o + 8 + 8 * j, &b, 8); }
-                else { double v = d(p + 1); memcpy(o + 8 + 8 * j, &v, 8); }
+                if (p[1] == 'Y' || p[1] == 'N') { int64_t b = p[1] == 'Y'; memcpy(o + 16 + 8 * j, &b, 8); }
+                else if (p[1] == 'o' || p[1] == 'u' || p[1] == 'l') {
+                    pend_ob[npend] = nob; pend_field[npend] = j; pend_kind[npend] = p[1];
+                    pend_to[npend++] = p[1] == 'u' ? -1 : atoi(p + 2);
+                }
+                else { double v = d(p + 1); memcpy(o + 16 + 8 * j, &v, 8); }
                 p = strchr(p + 1, ',');
             }
             ob[nob++] = o;
         }
     }
+    /* The arrays objects' fields hold, from "A,count,(n|o,len,e0,...)*", then each field that holds one or an object set. */
+    static void *arr[256];
+    static char arrkind[256];
+    static int narr;
+    static void mkarrays(char *s) {
+        char *p = strchr(s, ',');
+        int count = atoi(p + 1), i;
+        narr = 0;
+        p = strchr(p + 1, ',');
+        for (i = 0; i < count && p; i++) {
+            char kind = p[1];
+            uint32_t n, k;
+            p = strchr(p + 1, ',');
+            n = (uint32_t)strtoul(p + 1, NULL, 10);
+            arrkind[narr] = kind;
+${refs.lists ? `            if (kind == 'n') {
+                es_list *l = es_list_alloc(n);
+                for (k = 0; k < n; k++) { p = strchr(p + 1, ','); es_list_data(l)[k] = p[1] == 'h' ? es_hole() : d(p + 1); }
+                arr[narr++] = l;
+            }
+` : ''}${refs.objectLists ? `            if (kind == 'o') {
+                es_olist *l = es_olist_alloc(n);
+                for (k = 0; k < n; k++) {
+                    p = strchr(p + 1, ',');
+                    if (p[1] == 'u') es_olist_put(l, k, (es_obj *)es_undefined());
+                    else if (p[1] != 'h') es_olist_put(l, k, (es_obj *)ob[atoi(p + 1)]);
+                }
+                arr[narr++] = l;
+            }
+` : ''}            (void)k;
+            p = strchr(p + 1, ',');
+        }
+        for (i = 0; i < npend; i++) {
+            void *o = ob[pend_ob[i]];
+            if (pend_kind[i] != 'l') es_obj_put_obj(o, (uint32_t)pend_field[i], pend_to[i] < 0 ? es_undefined() : ob[pend_to[i]]);
+${refs.lists ? `            else if (arrkind[pend_to[i]] == 'n') es_obj_put_list(o, (uint32_t)pend_field[i], (es_list *)arr[pend_to[i]]);
+` : ''}${refs.objectLists ? `            else if (arrkind[pend_to[i]] == 'o') es_obj_put_olist(o, (uint32_t)pend_field[i], (es_olist *)arr[pend_to[i]]);
+` : ''}        }
+    }
+    static void droptables(void) {
+        int j;
+        for (j = 0; j < narr; j++) {
+${refs.lists ? `            if (arrkind[j] == 'n') es_list_drop((es_list *)arr[j]);
+` : ''}${refs.objectLists ? `            if (arrkind[j] == 'o') es_olist_drop((es_olist *)arr[j]);
+` : ''}        }
+        for (j = 0; j < nob; j++) es_obj_drop(ob[j]);
+    }
     /* "p,k" the table's object k, "p,u" undefined. */
     static __attribute__((unused)) void *objarg(char *s) { return s[2] == 'u' ? es_undefined() : ob[atoi(s + 2)]; }
-    static __attribute__((unused)) int seen_at(void *o) { int k; for (k = 0; k < nseen; k++) if (seen[k] == o) return k; seen[nseen] = o; return -1 - nseen++; }
 ${refs.objectLists ? `    /* "L,n,e0,h,u,..." as an array of the table's objects: h a hole, u undefined. */
     static es_olist *mkolist(char *s) {
         uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
@@ -410,19 +514,25 @@ ${refs.objectLists ? `    /* "L,n,e0,h,u,..." as an array of the table's objects
         }
         return r;
     }
-` : ''}${boxed.map((def) => `    static void show_${def.name}(es_s_${def.name} *o) {
+` : ''}${boxed.map((def) => `    static __attribute__((unused)) void show_${def.name}(es_s_${def.name} *o);
+${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(es_olist *l);
+` : ''}`).join('')}${boxed.map((def) => `    static void show_${def.name}(es_s_${def.name} *o) {
         int k;
         if ((void *)o == es_undefined()) { printf("u"); return; }
         if (((es_obj *)o)->rc == 0xDEADDEADDEADDEADull) { printf("dead"); return; }
-        k = seen_at(o);
+        k = seen_in(seen, &nseen, o);
         if (k >= 0) { printf("#%d", k); return; }
         printf("#%d{", -1 - k);
-        ${def.fields.map(([n], j) => `${j ? 'printf(","); ' : ''}hex((double)o->${n});`).join(' ')}
+        ${def.fields.map(([n, ft], j) => `${j ? 'printf(","); ' : ''}${ft.k === 'obj' ? `show_${ft.name}(o->${n});`
+            : ft.k === 'list' ? (ft.elem.k === 'obj' ? `showl_${(ft.elem as { name: string }).name}(o->${n});` : `showlist(o->${n});`)
+                : `hex((double)o->${n});`}`).join(' ')}
         printf("}");
     }
 ${refs.objectLists ? `    static void showl_${def.name}(es_olist *l) {
         uint32_t j;
-        printf("[");
+        int k = seen_in(lseen, &nlseen, l);
+        if (k >= 0) { printf("@%d", k); return; }
+        printf("@%d[", -1 - k);
         for (j = 0; j < es_olist_size(l); j++) { if (j) printf(","); if (!es_olist_data(l)[j]) printf("h"); else show_${def.name}((es_s_${def.name} *)es_olist_data(l)[j]); }
         for (j = 0; j < es_olist_props(l); j++) { printf(j ? "," : "|"); hex(es_olist_prop_key(l, j)); printf(":"); show_${def.name}((es_s_${def.name} *)es_olist_prop_value(l, j)); }
         printf("]");
@@ -516,7 +626,10 @@ export function differential(
     if (build) return { build, interpreted, compiled: [], run: null, calls: expected.length };
     const run = spawnSync(exe, [], { input: `${lines.join('\n')}\n`, encoding: 'utf8', maxBuffer: 1 << 26, timeout: 60_000 });
     if (run.status !== 0) {
-        return { build, interpreted, compiled: [], run: run.error ? `the C did not finish: ${run.error.message}` : `status ${run.status}: ${run.stderr}`, calls: expected.length };
+        // The calls kept beside the program, to run it again by hand.
+        writeFileSync(join(dir, 'input.txt'), `${lines.join('\n')}\n`);
+        const why = run.error ? `the C did not finish: ${run.error.message}` : `status ${run.status}: ${run.stderr}`;
+        return { build, interpreted, compiled: [], run: `${why} (input: ${join(dir, 'input.txt')}, ${run.stdout.split('\n').length - 1} lines answered)`, calls: expected.length };
     }
     const got = run.stdout.trim().split(/\r?\n/);
     // Every string and array the calls made, and every one they were handed, let go by the end.

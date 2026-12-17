@@ -440,3 +440,13 @@ export function prefix(a: Float64Array): number {
     for (let i = 1; i < a.length; i++) a[i] = a[i]! + a[i - 1]!;
     return a.length;
 }
+
+/**
+ * 1 / (0 - i) for a whole-number local that is 0 is +Infinity. GCC 16 folds `0.0 - (double)i` into
+ * `-(double)i`, which is -0 there, so an int64 local is read back as a double through a function.
+ */
+export function zeroMinus(n: number): number {
+    let i = 0;
+    for (let k = 0; k < (n | 0) % 3; k++) i += k;
+    return 1 / (0 - i);
+}

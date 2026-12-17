@@ -20,8 +20,9 @@ strings copied in and out by code unit, and its `number[]` arrays copied in
 and back out into your own arrays (length, holes and keys that are not
 indices included; an array passed twice is one copy, and one handed back is
 your array, not a new one), and its objects kept in arrays copied in once each
-and written back into your own objects (one returned is yours where you
-passed it in, and a field of undefined throws JS's TypeError); every other
+and written back into your own objects, what their fields hold included
+(one returned is yours where you passed it in, two objects holding one array
+still hold one, and a field of undefined throws JS's TypeError); every other
 export is the original, compiled to JS beside it (`js/`). A call whose arrays
 are not the typed arrays it was compiled for, whose arrays share bytes (two
 views of one buffer, which copying would split), whose `number[]` holds
@@ -100,19 +101,23 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   allocates every element in between, where JS keeps the array sparse. A
   caller outside C makes one with `es_list_alloc`/`es_list_data` and lets go
   of one with `es_list_drop`; a parallel loop takes no array;
-- arrays of objects (`P[]`, its fields numbers and booleans), as JS has them:
-  a shape the module keeps in an array is held by reference wherever it
-  appears, counted in C (`es_s_P *`, each field eight bytes after the count),
-  so a name for an element is the element and one object may sit in two
-  arrays. Object literals anywhere, fields read and written (`a[i].x += 1`
+- arrays of objects, and objects holding arrays and objects, as JS has them:
+  a shape the module keeps in an array, or one with a field that is an array
+  (`number[]`, `P[]`), is held by reference wherever it appears, as is every
+  shape such a shape holds and every shape holding one. Counted in C
+  (`es_s_P *`, each field eight bytes after a 16-byte head that also says how
+  to let go of what its fields hold), so a name for an element is the element,
+  one object may sit in two arrays, and two objects may hold one array. Object literals anywhere, fields read and written (`a[i].x += 1`
   takes the element once), `let` locals pointed elsewhere, `===` by identity,
   and the array operations above, with `indexOf` and `includes` by identity.
   A field of undefined (an element that is not there) throws a TypeError as
   JS does: the function sets `es_thrown` and returns, letting go of what it
   holds, and each caller does the same; a caller outside C takes it with
-  `es_take_thrown`. A field given a value that may be undefined is refused. A
-  caller outside C makes objects with `es_obj_new` and arrays of them with
-  `es_olist_alloc`/`es_olist_put`; a parallel loop takes none;
+  `es_take_thrown`. A field given a number that may be undefined is refused,
+  and so is a shape that holds itself (`Tree { kids: Tree[] }`). A caller
+  outside C makes objects with `es_obj_new` (fields holding arrays or objects
+  set with `es_obj_put_*`) and arrays of them with `es_olist_alloc`/
+  `es_olist_put`; a parallel loop takes none;
 - `x!`, `x satisfies T`, and `x as T` where `T` is already `x`'s type.
 
 Operands are taken in JS's order, left to right. C leaves most of that order
@@ -120,8 +125,8 @@ open, so where an operand calls a function that may write an array, an object
 or the module's state, the operands before it are held in temps first; a
 string is made only where JS makes it, never in a branch not taken.
 
-Not yet: arrays of strings or of arrays, objects holding arrays, strings or
-objects kept in arrays, closures, classes, allocation (`new`).
+Not yet: arrays of strings or of arrays, strings in objects, a shape that
+holds itself, closures, classes, allocation (`new`).
 
 What the range analysis proves (`src/facts.ts`) the C uses first: a local whose
 every value is a whole number within 2^53, never NaN or -0, is an `int64_t`, and
@@ -228,7 +233,7 @@ pnpm typecheck
 - `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), half of them with strings and some with arrays of numbers or of objects, every function run the three ways, no string or array left alive; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more;
 - `text.test.ts` — strings, the three ways by code unit over inputs with surrogate pairs, lone halves and CJK, with no string left alive (`-DES_REF_COUNT`), and `String(x)` digit for digit over every power of two, random doubles and the ties where printf's rounding does not read back;
 - `lists.test.ts` — `number[]`, the three ways element by element with holes and keys that are not indices, no array left alive, and the refusals;
-- `objects.test.ts` — arrays of objects, the three ways with each call's objects numbered where first seen (so an alias and a copy differ), throws compared, no object left alive (one let go is kept and marked dead, so a count one short shows), and the refusals;
+- `objects.test.ts` — arrays of objects and objects holding arrays, the three ways with each call's objects and arrays numbered where first seen (so an alias and a copy differ), throws compared, no object left alive (one let go is kept and marked dead, so a count one short shows), and the refusals;
 - `order.test.ts` — operands, arguments, object fields and a store's index and value taken in JS's order when a call writes what the others read;
 - `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does, and one starting below 0 writes nothing before its array;
 - `build.test.ts` — `estella-compile`: the C builds clean, and the wasm wrapper answers as the TypeScript for every export (`$EMCC` or emcc on `PATH`);

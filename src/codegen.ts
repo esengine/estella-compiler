@@ -34,7 +34,7 @@ import { moduleFacts, wholeRange, type FnFacts, type Speculation } from './facts
 import { GUARD_BOUND, type Range } from './ranges';
 import { STRING_DECLS, STRING_EXPORTS, refRuntime, stringRuntime } from './strings';
 import { LIST_DECLS, LIST_EXPORTS, listRuntime } from './lists';
-import { OBJECT_DECLS, OBJECT_EXPORTS, OBJECT_LIST_DECLS, OBJECT_LIST_EXPORTS, objectListRuntime, objectRuntime } from './objects';
+import { OBJECT_DECLS, objectExports, OBJECT_LIST_DECLS, OBJECT_LIST_EXPORTS, objectListRuntime, objectRuntime } from './objects';
 import {
     abiHandshake, planFor,
     type AbiHandshake, type AbiLayout, type FieldOffsets, type Leaf, type SysPlan,
@@ -359,6 +359,9 @@ static inline int es_disjoint(const void *a, size_t an, const void *b, size_t bn
 /* A length as an int64: through a function, so comparing it with a constant
    it cannot equal (a.length === -1) is no -Wtype-limits warning but false. */
 static inline int64_t es_len64(uint32_t n) { return (int64_t)n; }
+/* A whole number as a double, through a function: GCC 16 folds 0.0 - (double)i to -(double)i, which is
+   -0 where JS (and the C standard) give +0 for i == 0. A call it does not see through as one expression. */
+static inline double es_i2d(int64_t i) { return (double)i; }
 /* A speculated local's guard: a whole number within 2^52, never NaN or -0. */
 static inline int es_guard_whole(double x) {
     return x >= -4503599627370496.0 && x <= 4503599627370496.0 && (double)(int64_t)x == x && !(x == 0.0 && signbit(x));
@@ -691,22 +694,32 @@ function structTypedefs(defs: readonly StructDef[]): string[] {
         done.add(d.name);
         for (const [, t] of d.fields) if (t.k === 'struct') emit(byName.get(t.name)!);
         if (d.boxed) {
-            // Counted, each field eight bytes: a caller outside C finds a field by its place alone.
+            // Counted, each field eight bytes: a caller outside C finds a field by its place alone. An array
+            // or object a field holds is counted by it, and let go of when it is.
             const T = structC(d.name);
-            const fields = d.fields.map(([n, t]) => `    ${t.k === 'bool' ? 'int64_t' : 'double'} ${cField(n)};`);
-            const params = d.fields.map(([n, t], k) => `${t.k === 'bool' ? 'int' : 'double'} es_f${k}_${cField(n)}`);
-            out.push(`typedef struct ${T} {`, '    es_obj es_hdr;', ...fields, `} ${T};`,
-                `ES_ALLOC_FN ${T} *es_new_${d.name}(${params.join(', ') || 'void'}) {`,
-                `    ${T} *es_o = (${T} *)es_obj_alloc(sizeof(${T}));`,
-                ...d.fields.map(([n], k) => `    es_o->${cField(n)} = es_f${k}_${cField(n)};`),
+            const field = (t: EirType): string => (t.k === 'bool' ? 'int64_t' : t.k === 'f64' ? 'double' : cType(t));
+            const fields = d.fields.map(([n, t]) => `    ${field(t)} ${cField(n)}${isRef(t) ? ' __attribute__((aligned(8)))' : ''};`);
+            const params = d.fields.map(([n, t], k) => `${t.k === 'bool' ? 'int' : field(t)} es_f${k}_${cField(n)}`);
+            const refs = d.fields.filter(([, t]) => isRef(t));
+            const drop = refs.length > 0 ? `es_drop_${d.name}` : 'NULL';
+            out.push(`struct ${T} {`, '    es_obj es_hdr;', ...fields, '};');
+            if (refs.length > 0) {
+                out.push(`static void es_drop_${d.name}(void *es_p) {`, `    ${T} *es_o = (${T} *)es_p;`,
+                    ...refs.map(([n, t]) => `    ${refFns(t).release}(es_o->${cField(n)});`), '}');
+            }
+            out.push(`ES_ALLOC_FN ${T} *es_new_${d.name}(${params.join(', ') || 'void'}) {`,
+                `    ${T} *es_o = (${T} *)es_obj_alloc(sizeof(${T}), ${drop});`,
+                ...d.fields.map(([n, t], k) => `    es_o->${cField(n)} = ${isRef(t) ? `${refFns(t).retain}(es_f${k}_${cField(n)})` : `es_f${k}_${cField(n)}`};`),
                 '    return es_o;', '}', '');
             return;
         }
         const fields = d.fields.map(([n, t]) => `    ${t.k === 'struct' ? structC(t.name) : cType(t)} ${cField(n)};`);
         out.push(`typedef struct ${structC(d.name)} {`, ...fields, `} ${structC(d.name)};`, '');
     };
+    // Every shape held by reference named first: one may hold another, either way round.
+    const named = defs.filter((d) => d.boxed).map((d) => `typedef struct ${structC(d.name)} ${structC(d.name)};`);
     defs.forEach(emit);
-    return out;
+    return named.length > 0 ? [...named, '', ...out] : out;
 }
 
 /** Convert `text` from one EIR type's representation to another's. */
@@ -717,7 +730,7 @@ function coerce(text: string, from: EirType, to: EirType): string {
     if (a === 'address' || b === 'address') {
         throw new Error('codegen: a component base is an address, not a value to convert');
     }
-    if (b === 'double') return `((double)(${text}))`;
+    if (b === 'double') return `es_i2d(${text})`;
     if (b === 'int') return a === 'double' ? `((${text}) != 0.0)` : `((${text}) != 0u)`;
     return `((uint32_t)(${text}))`;
 }
@@ -1057,6 +1070,8 @@ class Emitter {
             case 'read': case 'select': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'lop': return this.listOwned(e);
             case 'object': return this.objectMade(e);
+            // An array or object a field holds, counted once more for the receiver.
+            case 'oop': return `${refFns(e.type).retain}(${this.objValue(e)})`;
             case 'call':
                 if (e.target.k !== 'fn') break;
                 return this.callOf(e);
@@ -1090,10 +1105,23 @@ class Emitter {
     /** A new object held by reference: its fields in the order written, then made. */
     private objectMade(e: Expr & { e: 'object' }): string {
         const name = (e.type as { name: string }).name;
-        const { pre, vals } = this.ordered(e.fields.map(([, v]) => v), (c, x) => coerce(c, x.type, x.type.k === 'bool' ? BOOL : F64));
+        const { pre, vals } = this.ordered(e.fields.map(([, v]) => v), (c, x) => (isRef(x.type) ? c : coerce(c, x.type, x.type.k === 'bool' ? BOOL : F64)));
         const at = new Map(e.fields.map(([f], k) => [f, vals[k]!]));
         const def = this.structDefs.get(name)!;
         return Emitter.seq(pre, `es_new_${name}(${def.fields.map(([f]) => at.get(f)!).join(', ')})`);
+    }
+
+    /** `o.f = v` of an array or object: the new one counted, then the old one let go (they may be one). */
+    private refFieldSet(e: Expr & { e: 'oop' }): string {
+        const [o, v] = [e.args[0]!, e.args[1]!];
+        const { pre, vals: [oc, vc] } = this.ordered(e.args, (c) => c);
+        const t = `es_o${this.counters++}`;
+        const val = `es_w${this.counters++}`;
+        const old = `es_w${this.counters++}`;
+        const f = refFns(v.type);
+        return Emitter.seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${cType(v.type)}${val} = ${vc}; ${cType(v.type)}${old}; `
+            + `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } `
+            + `${old} = ${t}->${cField(e.field)}; ${t}->${cField(e.field)} = ${f.retain}(${val}); ${f.release}(${old}); })`);
     }
 
     /** An object operation: a field read or written, two objects compared. */
@@ -1109,6 +1137,7 @@ class Emitter {
             return `(${this.defined(base, o.type, 1, e.field)}->${cField(e.field)})`;
         }
         const v = e.args[1]!;
+        if (isRef(v.type)) return this.refFieldSet(e);
         const want = v.type.k === 'bool' ? BOOL : F64;
         // An element written borrowed when nothing that runs before the write can let go of it.
         const borrowed = o.e === 'lop' && o.op === 'get' && !this.writes(v) && !this.writes(o);
@@ -1351,8 +1380,8 @@ class Emitter {
     private read(p: Place, type: EirType): string {
         if (p.p === 'local') {
             const held = this.heldShadow(p.id);
-            if (held) return `((double)${held})`;
-            return this.intLocal(p.id) ? `((double)${this.lname(p.id)})` : cName(this.local(p.id));
+            if (held) return `es_i2d(${held})`;
+            return this.intLocal(p.id) ? `es_i2d(${this.lname(p.id)})` : cName(this.local(p.id));
         }
         const member = this.member(p);
         // A field holding an object is read as the object: its address.
@@ -1691,7 +1720,7 @@ class Emitter {
                 return `es_ld_${a.elem}(${a.name}, ${a.name}_len, ${coerce(this.expr(e.index), e.index.type, F64)})`;
             }
             case 'len':
-                return `((double)${this.arrayOf(e.arr).name}_len)`;
+                return `es_i2d(${this.arrayOf(e.arr).name}_len)`;
             case 'object':
             {
                 const { pre, braces } = this.objectFields(e);
@@ -2672,7 +2701,9 @@ export function emitModuleC(
         // What the range analysis proves decides int64 locals and untested accesses.
         const facts = moduleFacts(fns);
         const pure = pureFunctions(fns);
-        const shown = JSON.stringify(reached);
+        // What the module holds: its functions, and the shapes held by reference, whose fields may be arrays.
+        const boxedDefs = [...structs.values()].filter((d) => d.boxed);
+        const shown = JSON.stringify([reached, boxedDefs]);
         const strings = shown.includes('"k":"string"');
         const lists = shown.includes('"k":"list","elem":{"k":"f64"}');
         const objectLists = shown.includes('"k":"list","elem":{"k":"obj"');
@@ -2725,7 +2756,10 @@ export function emitModuleC(
             ...exported.map((x) => `${x.head} ${x.body}`),
             ...(strings ? ['', STRING_EXPORTS] : []),
             ...(lists ? ['', LIST_EXPORTS] : []),
-            ...(objects ? ['', OBJECT_EXPORTS] : []),
+            ...(objects ? ['', objectExports(boxedDefs.map((d) => (d.fields.some(([, t]) => isRef(t)) ? `es_drop_${d.name}` : null)))] : []),
+            // An array put in an object's field, counted by it.
+            ...(objects && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v) { es_list **at = (es_list **)((unsigned char *)o + 16u + 8u * k); es_list *old = *at; *at = es_list_retain(v); es_list_release(old); }'] : []),
+            ...(objects && objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v) { es_olist **at = (es_olist **)((unsigned char *)o + 16u + 8u * k); es_olist *old = *at; *at = es_olist_retain(v); es_olist_release(old); }'] : []),
             ...(objectLists ? ['', OBJECT_LIST_EXPORTS] : []),
             '',
         ].join('\n');
@@ -2737,6 +2771,8 @@ export function emitModuleC(
             ...(strings ? [STRING_DECLS] : []),
             ...(lists ? [LIST_DECLS] : []),
             ...(objects ? [OBJECT_DECLS] : []),
+            ...(objects && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v);'] : []),
+            ...(objects && objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v);'] : []),
             ...(objectLists ? [OBJECT_LIST_DECLS] : []),
             ...exported.map((x) => `${x.head};`),
             '',

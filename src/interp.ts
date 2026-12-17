@@ -455,7 +455,7 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
 }
 
 /** An object of a fixed shape, as a module function takes and makes one. */
-export interface FnObject { [field: string]: number | boolean | FnObject }
+export interface FnObject { [field: string]: number | boolean | FnObject | (number | FnObject | undefined)[] | undefined }
 
 /** What a module function takes: a number, a boolean, an object or a typed array it may write. */
 export type FnArg = number | boolean | string | number[] | FnObject[] | FnObject | Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array

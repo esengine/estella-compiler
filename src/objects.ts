@@ -6,9 +6,10 @@
  *
  * @details An object a module keeps in arrays is one JS object wherever it is
  *          held: counted by reference, its fields written through any name for
- *          it. Each field is eight bytes after an eight-byte count, a number a
- *          double and a boolean an int64, so a caller outside C lays one out by
- *          its field's place alone.
+ *          it. Each field is eight bytes after a sixteen-byte head (the count,
+ *          and what lets go of the arrays and objects its fields hold): a number
+ *          a double, a boolean an int64, an array or an object its address, so a
+ *          caller outside C lays one out by its field's place alone.
  *
  *          `undefined`, what an array answers for an element it does not have,
  *          is one static object no field of which is ever read: a read or write
@@ -28,10 +29,11 @@ export function objectRuntime(): string {
 /* ---------------------------------------------------------------------------
    Objects held by reference: a count, then each field in eight bytes.
    --------------------------------------------------------------------------- */
-typedef struct es_obj { uint64_t rc; } es_obj;
+/* The head: the count, and what lets go of what the fields hold (NULL when they hold only numbers). */
+typedef struct es_obj { uint64_t rc; union { void (*drop)(void *); uint64_t pad; } d; } es_obj;
 
 /* undefined: never freed (its count starts far above any it reaches), never read. */
-static es_obj es_undef_obj = { (uint64_t)1 << 62 };
+static es_obj es_undef_obj = { (uint64_t)1 << 62, { NULL } };
 #define ES_UNDEF (&es_undef_obj)
 
 /* What was thrown, if anything: 1 a field read of undefined, 2 a field written; and which field. */
@@ -39,10 +41,11 @@ static int es_thrown = 0;
 static const char *es_thrown_field = "";
 static inline void es_throw(int kind, const char *field) { es_thrown = kind; es_thrown_field = field; }
 
-ES_ALLOC_FN void *es_obj_alloc(size_t size) {
-    es_obj *o = (es_obj *)malloc(size);
+ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *)) {
+    es_obj *o = (es_obj *)calloc(1, size);
     if (!o) abort();
     o->rc = 1;
+    o->d.drop = drop;
     ES_REF_MADE();
     return o;
 }
@@ -55,13 +58,13 @@ static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
     if (!o) return;
     if (o->rc == ES_DEAD) abort();
-    if (--o->rc == 0) { ES_REF_FREED(); o->rc = ES_DEAD; }
+    if (--o->rc == 0) { ES_REF_FREED(); o->rc = ES_DEAD; if (o->d.drop) o->d.drop(o); }
 }
 #else
 static inline void *es_obj_retain(void *p) { ((es_obj *)p)->rc++; return p; }
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
-    if (o && --o->rc == 0) { ES_REF_FREED(); free(o); }
+    if (o && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o); free(o); }
 }
 #endif
 /* A statement's own object, released if the statement made it. */
@@ -260,19 +263,31 @@ static inline es_olist *es_olist_fill(es_olist *l, es_obj *v, int hasStart, doub
 `;
 }
 
-/** The exported half: what a caller outside C makes objects and arrays of them with, and learns a throw by. */
-export const OBJECT_EXPORTS = `/* Objects for a caller: es_obj_new gives one of n fields (each 8 bytes after an
-   8-byte count, written by the caller), es_undefined the one undefined is; one a
-   function returns is the caller's, dropped with es_obj_drop. es_take_thrown says
-   whether the call just made threw (1 a read, 2 a write, of a field of undefined)
-   and forgets it; es_thrown_name names the field. */
-ES_EXPORT void *es_obj_new(uint32_t n) { return es_obj_alloc(8u + 8u * (size_t)n); }
-ES_EXPORT void *es_undefined(void) { return ES_UNDEF; }
+/**
+ * The exported half: what a caller outside C makes objects and arrays of them with, and learns a throw
+ * by. `shapes` is how many shapes the module holds by reference: es_obj_new's kind is one's place
+ * among them, which says what lets go of its fields.
+ */
+export function objectExports(drops: readonly (string | null)[]): string {
+    return `/* Objects for a caller: es_obj_new gives one of n fields of the kind-th shape (each
+   8 bytes after a 16-byte head, written by the caller; an array or object in a field
+   is put there with es_obj_put_*, which counts it), es_undefined the one undefined is;
+   one a function returns is the caller's, dropped with es_obj_drop. es_take_thrown
+   says whether the call just made threw (1 a read, 2 a write, of a field of
+   undefined) and forgets it; es_thrown_name names the field. */
+static void (*const es_obj_drops[])(void *) = { ${drops.map((d) => d ?? 'NULL').join(', ') || 'NULL'} };
+ES_EXPORT void *es_obj_new(uint32_t n, uint32_t kind) { return es_obj_alloc(16u + 8u * (size_t)n, es_obj_drops[kind]); }
+ES_EXPORT void es_obj_put_obj(void *o, uint32_t k, void *v) { void **at = (void **)((unsigned char *)o + 16u + 8u * k); void *old = *at; *at = es_obj_retain(v); es_obj_release(old); }
+${OBJECT_EXPORTS_REST}`;
+}
+
+const OBJECT_EXPORTS_REST = `ES_EXPORT void *es_undefined(void) { return ES_UNDEF; }
 ES_EXPORT void es_obj_drop(void *o) { es_obj_release(o); }
 ES_EXPORT int es_take_thrown(void) { int t = es_thrown; es_thrown = 0; return t; }
 ES_EXPORT const char *es_thrown_name(void) { return es_thrown_field; }`;
 
-export const OBJECT_DECLS = `ES_EXPORT void *es_obj_new(uint32_t n);
+export const OBJECT_DECLS = `ES_EXPORT void *es_obj_new(uint32_t n, uint32_t kind);
+ES_EXPORT void es_obj_put_obj(void *o, uint32_t k, void *v);
 ES_EXPORT void *es_undefined(void);
 ES_EXPORT void es_obj_drop(void *o);
 ES_EXPORT int es_take_thrown(void);

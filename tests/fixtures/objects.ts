@@ -190,3 +190,77 @@ export function repoint(ps: P[]): number {
     ps.push(o);
     return o.x + ps[0]!.x;
 }
+
+/** Objects holding arrays and objects: each is held by reference, as JS holds it. */
+export interface Bag { n: number; xs: number[]; pts: P[]; head: P }
+export interface Box { p: P }
+
+export function bagSum(b: Bag): number {
+    let s = b.n + b.head.x;
+    for (let i = 0; i < b.xs.length; i++) s += b.xs[i]!;
+    for (let i = 0; i < b.pts.length; i++) s += b.pts[i]!.x;
+    return s;
+}
+
+export function bagPush(b: Bag, v: number): number {
+    b.xs.push(v);
+    b.pts.push(b.head);
+    b.head.y += 1;
+    return b.pts.length + b.xs.length;
+}
+
+export function makeBag(n: number): Bag {
+    const head = { x: n, y: 0 };
+    return { n, xs: [1, 2], pts: [head, head], head };
+}
+
+/** The old object comes back; the bag holds the new one. */
+export function swapHead(b: Bag, p: P): P {
+    const old = b.head;
+    b.head = p;
+    return old;
+}
+
+/** Two bags holding one array see each other's writes. */
+export function share(a: Bag, b: Bag): number {
+    b.xs = a.xs;
+    a.xs.push(7);
+    return b.xs.length;
+}
+
+export function bagsAll(bs: Bag[]): number {
+    let s = 0;
+    for (let i = 0; i < bs.length; i++) {
+        s += bs[i]!.pts.length;
+        if (bs[i]!.pts.length > 0) bs[i]!.pts[0]!.x += 1;
+    }
+    return s;
+}
+
+export function replaceList(b: Bag): number {
+    b.pts = b.pts.slice(1);
+    b.xs.length = 1;
+    return b.pts.length;
+}
+
+/** A field given undefined holds it; a field of it then throws. */
+export function headFrom(b: Bag, ps: P[]): number {
+    b.head = ps[5]!;
+    return b.head.x;
+}
+
+function step(b: Bag): number {
+    b.pts = [{ x: 50, y: 50 }];
+    return 0;
+}
+
+/** The array, then the key, before the value, which points the field at another array. */
+export function nestedOrder(b: Bag): number {
+    b.pts[0]!.x = step(b);
+    return b.pts[0]!.x;
+}
+
+export function boxX(b: Box): number {
+    b.p.x *= 2;
+    return b.p.x;
+}

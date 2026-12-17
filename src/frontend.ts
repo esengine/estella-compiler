@@ -2537,7 +2537,11 @@ function stringLike(t: ts.Type): boolean {
 function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     const structs = new Map<string, StructDef>();
     const byKey = new Map<string, string>();
-    /** The shapes an array holds somewhere in the module, by key: each is an `obj`. */
+    /**
+     * The shapes held by reference (`obj`), by key: one an array holds, one that holds an array, one
+     * a field of such a shape is, and one holding a field of such a shape (a copy of it would split
+     * what JS keeps one).
+     */
     const boxed = new Set<string>();
     const fieldsOf = (t: ts.Type): readonly ts.Symbol[] | null => {
         if (!(t.flags & ts.TypeFlags.Object) || checker.isArrayType(t)) return null;
@@ -2545,29 +2549,89 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         const props = checker.getPropertiesOfType(t);
         return props.length === 0 || props.some((p) => (p.flags & ts.SymbolFlags.Optional) !== 0) ? null : props;
     };
+    const elemOf = (t: ts.Type): ts.Type | null => (checker.isArrayType(t) ? checker.getTypeArguments(t as ts.TypeReference)[0] ?? null : null);
+    /**
+     * A shape's key, by its structure: each field's name and what it is, a shape inside written out. Null
+     * for what no shape holds (a string, a function), and for a shape that holds itself, which has no
+     * key written out.
+     */
+    const keyOf = (t: ts.Type, stack: ts.Type[] = []): string | null => {
+        if (t.flags & ts.TypeFlags.NumberLike) return 'f64';
+        if (t.flags & ts.TypeFlags.BooleanLike) return 'bool';
+        const elem = elemOf(t);
+        if (elem) {
+            const e = keyOf(elem, stack);
+            return e && e !== 'bool' ? `${e}[]` : null;
+        }
+        if (stack.includes(t) || stack.length > 8) return null;
+        const props = fieldsOf(t);
+        if (!props) return null;
+        const parts: string[] = [];
+        for (const p of props) {
+            const k = keyOf(checker.getTypeOfSymbol(p), [...stack, t]);
+            if (!k) return null;
+            parts.push(`${p.name}:${k}`);
+        }
+        return `{${parts.sort().join(';')}}`;
+    };
+    /** Each shape seen, by key: what its fields are (a number, an array, a shape) and the shapes they hold. */
+    const seen = new Map<string, { arrays: boolean; inside: string[] }>();
+    const inArrays = new Set<string>();
+    const note = (t: ts.Type): string | null => {
+        const key = keyOf(t);
+        if (!key || !key.startsWith('{') || seen.has(key)) return key;
+        const info = { arrays: false, inside: [] as string[] };
+        seen.set(key, info);
+        for (const p of fieldsOf(t)!) {
+            let ft = checker.getTypeOfSymbol(p);
+            while (elemOf(ft)) {
+                info.arrays = true;
+                ft = elemOf(ft)!;
+                const k = note(ft);
+                if (k?.startsWith('{')) inArrays.add(k);
+            }
+            const k = note(ft);
+            if (k?.startsWith('{')) info.inside.push(k);
+        }
+        return key;
+    };
+    const settle = (): void => {
+        for (const k of inArrays) boxed.add(k);
+        for (const [k, info] of seen) if (info.arrays) boxed.add(k);
+        for (let grew = true; grew;) {
+            grew = false;
+            for (const [k, info] of seen) {
+                const add = (x: string): void => { if (!boxed.has(x)) { boxed.add(x); grew = true; } };
+                // A shape held by reference holds its shapes by reference; one holding such a shape is one.
+                if (boxed.has(k)) info.inside.forEach(add);
+                if (info.inside.some((x) => boxed.has(x))) add(k);
+            }
+        }
+    };
     const of = (t: ts.Type, depth = 0): EirType | null => {
         if (t.flags & ts.TypeFlags.NumberLike) return F64;
         if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
         if (stringLike(t)) return depth === 0 ? STRING : null;
-        if (checker.isArrayType(t)) {
-            // number[] or an array of objects: an array this layer holds, never inside an object yet.
-            const elem = checker.getTypeArguments(t as ts.TypeReference)[0];
-            if (depth !== 0 || !elem) return null;
+        const elem = elemOf(t);
+        if (elem) {
+            // number[] or an array of objects held by reference: at the top, or as a field of such an object.
             if (elem.flags & ts.TypeFlags.NumberLike) return NUMBERS;
-            const e = of(elem, 1);
+            const e = of(elem, depth + 1);
             return e && e.k === 'obj' ? { k: 'list', elem: e } : null;
         }
         if (depth > 8) return null;
         const props = fieldsOf(t);
-        if (!props) return null;
+        const key = props ? keyOf(t) : null;
+        if (!props || !key) return null;
+        const held = boxed.has(key);
         const fields: (readonly [string, EirType])[] = [];
         for (const p of props) {
             const ft = of(checker.getTypeOfSymbol(p), depth + 1);
-            // An object held by reference is not yet a field of another.
-            if (!ft || ft.k === 'obj') return null;
+            if (!ft) return null;
+            // A shape held by value holds numbers, booleans and shapes held by value; one held by reference, any of these.
+            if (held ? ft.k === 'struct' : ft.k === 'obj' || ft.k === 'list') return null;
             fields.push([p.name, ft]);
         }
-        const key = fields.map(([n, ft]) => `${n}:${typeName(ft)}`).sort().join(';');
         let name = byKey.get(key);
         if (!name) {
             const said = (t.aliasSymbol ?? t.getSymbol())?.name;
@@ -2575,33 +2639,25 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
             name = base;
             for (let n = 2; structs.has(name); n++) name = `${base}_${n}`;
             byKey.set(key, name);
-            structs.set(name, { name, fields, boxed: boxed.has(key) });
+            structs.set(name, { name, fields, boxed: held });
         }
-        return boxed.has(key) ? { k: 'obj', name } : { k: 'struct', name };
+        return held ? { k: 'obj', name } : { k: 'struct', name };
     };
-    /** The key of a shape an array may hold: numbers and booleans only, else null. */
-    const flatKey = (t: ts.Type): string | null => {
-        const props = fieldsOf(t);
-        if (!props) return null;
-        const parts: string[] = [];
-        for (const p of props) {
-            const ft = checker.getTypeOfSymbol(p);
-            if (ft.flags & ts.TypeFlags.NumberLike) parts.push(`${p.name}:f64`);
-            else if (ft.flags & ts.TypeFlags.BooleanLike) parts.push(`${p.name}:bool`);
-            else return null;
-        }
-        return parts.sort().join(';');
-    };
-    const scan = (node: ts.Node): void => {
+    const walk = (node: ts.Node): void => {
         const t = ts.isTypeNode(node) ? checker.getTypeFromTypeNode(node)
             : ts.isExpression(node) || ts.isParameter(node) || ts.isVariableDeclaration(node) ? checker.getTypeAtLocation(node) : null;
-        if (t && checker.isArrayType(t)) {
-            const elem = checker.getTypeArguments(t as ts.TypeReference)[0];
-            const key = elem ? flatKey(elem) : null;
-            if (key) boxed.add(key);
+        if (t) {
+            let base = t;
+            while (elemOf(base)) {
+                base = elemOf(base)!;
+                const k = note(base);
+                if (k?.startsWith('{')) inArrays.add(k);
+            }
+            note(base);
         }
-        ts.forEachChild(node, scan);
+        ts.forEachChild(node, walk);
     };
+    const scan = (node: ts.Node): void => { walk(node); settle(); };
     return { checker, structs, of: (t) => of(t), scan };
 }
 

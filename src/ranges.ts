@@ -543,7 +543,7 @@ export function undefinedList(f: SsaFn, r: Ranges): string | null {
         // A field of an object held by reference holds a number, and is read from where no analysis follows it.
         if ((inst.op === 'object' && inst.type.k === 'obj' && inst.args.some((a) => r.of(a).undef))
             || (inst.op === 'oop' && inst.fn === 'set' && r.of(inst.args[1]!).undef)) {
-            return 'stores a value that may be undefined in a field of an object kept in arrays';
+            return 'stores a value that may be undefined in a field of an object held by reference';
         }
         if (inst.op !== 'lop') continue;
         const at = (k: number) => (inst.args[k] === undefined ? null : r.of(inst.args[k]!));

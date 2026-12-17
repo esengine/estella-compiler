@@ -223,8 +223,9 @@ static inline es_str *es_num_str(double x) {
     return es_ascii(out, o);
 }
 
-/* String.fromCharCode: each ToUint16. */
-static inline es_str *es_from_codes(const double *v, uint32_t n) {
+/* String.fromCharCode: each ToUint16. Out of line: inlined, a compiler follows v (a statement's own
+   array) into the allocation and warns of a dangling pointer. */
+ES_ALLOC_FN es_str *es_from_codes(const double *v, uint32_t n) {
     es_str *s = es_str_alloc(n);
     uint16_t *u = es_units(s);
     uint32_t i;
