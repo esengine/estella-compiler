@@ -22,11 +22,15 @@ const FIXTURE = resolve(fileURLToPath(new URL('./fixtures/helpers.ts', import.me
 const CC = findHostCC();
 const lowered = lowerProgram([FIXTURE], builtinShapes());
 
-function turn(): EirSystem {
-    const sys = lowered.module.systems.find((s) => s.name === 'FixtureTurn');
+function system(name: string): EirSystem {
+    const sys = lowered.module.systems.find((s) => s.name === name);
     if (!sys) throw new Error(JSON.stringify(lowered.diagnostics));
     expect(verifySystem(sys, lowered.module.comps, lowered.module.fns)).toEqual([]);
     return inlineSystem(sys, lowered.module.fns);
+}
+
+function turn(): EirSystem {
+    return system('FixtureTurn');
 }
 
 function world(): AbiMemory {
@@ -44,10 +48,20 @@ describe('a helper of statements in a system', () => {
         expect(source).toContain('es_fn_depth(');
     });
 
-    it('is refused where it needs a heap, and says why', () => {
-        expect(lowered.module.systems.map((s) => s.name)).not.toContain('FixtureHeapHelper');
-        const d = lowered.diagnostics.find((x) => x.system === 'FixtureHeapHelper');
-        expect(d?.message).toMatch(/sumOf.*an array.*no allocator/);
+    it('holds strings and arrays of numbers, with the language runtime in the unit', () => {
+        expect(lowered.diagnostics.filter((d) => d.system === 'FixtureHeapHelper')).toEqual([]);
+        const source = emitC(lowered.module, packLayout(lowered.module.comps), [system('FixtureHeapHelper')]);
+        expect(source.source).toContain('es_list_push');
+        expect(source.source).toContain('ES_EXPORT void es_state_init(void)');
+        expect(source.symbols).toEqual(expect.arrayContaining(['es_state_bytes', 'es_state_init', 'emscripten_stack_set_limits']));
+        // No helper that holds none: no runtime, no state.
+        expect(emitC(lowered.module, packLayout(lowered.module.comps), [turn()]).symbols).not.toContain('es_state_init');
+    });
+
+    it('is refused where it holds what throws, and says why', () => {
+        expect(lowered.module.systems.map((s) => s.name)).not.toContain('FixtureThrowHelper');
+        const d = lowered.diagnostics.find((x) => x.system === 'FixtureThrowHelper');
+        expect(d?.message).toMatch(/firstPin.*an object kept in an array.*TypeError/);
     });
 
     it('is refused where it draws Math.random: only a system holds random state', () => {
@@ -57,17 +71,19 @@ describe('a helper of statements in a system', () => {
 });
 
 describe.skipIf(!CC)('a helper of statements in the emitted C', () => {
-    it('writes what the interpreter writes: the whole image agrees', () => {
-        const sys = turn();
-        const layout = packLayout(lowered.module.comps);
-        const exe = build(mkdtempSync(join(tmpdir(), 'estella-aot-helpers-')), emitC(lowered.module, layout, [sys]), cSymbol(sys.name));
-        const byInterp = world();
-        const byC = world();
-        for (let f = 0; f < 12; f++) {
-            runOnAbi(sys, byInterp, layout, lowered.module.fns);
-            frameOfC(exe, byC, sys);
-        }
-        expect(Buffer.from(byC.buffer).equals(Buffer.from(byInterp.buffer))).toBe(true);
-        expect(Buffer.from(byC.buffer).equals(Buffer.from(world().buffer))).toBe(false);
-    });
+    for (const name of ['FixtureTurn', 'FixtureHeapHelper']) {
+        it(`${name} writes what the interpreter writes: the whole image agrees`, () => {
+            const sys = system(name);
+            const layout = packLayout(lowered.module.comps);
+            const exe = build(mkdtempSync(join(tmpdir(), 'estella-aot-helpers-')), emitC(lowered.module, layout, [sys]), cSymbol(sys.name));
+            const byInterp = world();
+            const byC = world();
+            for (let f = 0; f < 12; f++) {
+                runOnAbi(sys, byInterp, layout, lowered.module.fns);
+                frameOfC(exe, byC, sys);
+            }
+            expect(Buffer.from(byC.buffer).equals(Buffer.from(byInterp.buffer))).toBe(true);
+            expect(Buffer.from(byC.buffer).equals(Buffer.from(world().buffer))).toBe(false);
+        });
+    }
 });

@@ -32,21 +32,16 @@ export function objectRuntime(): string {
 /* The head: the count, and what lets go of what the fields hold (NULL when they hold only numbers). */
 typedef struct es_obj { uint64_t rc; union { void (*drop)(void *); uint64_t pad; } d; } es_obj;
 
-/* undefined: never freed (its count starts far above any it reaches), never read. */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((unused))
-#endif
-static es_obj es_undef_obj = { (uint64_t)1 << 62, { NULL } };
-#define ES_UNDEF (&es_undef_obj)
+/* undefined: an address no allocation gives (in the null page), compared and never read, written, counted or freed.
+   Not an object of the module's: a module sharing the engine's memory holds none. */
+#define ES_UNDEF ((es_obj *)(uintptr_t)16u)
 
-/* What was thrown, if anything: 1 a field read of undefined, 2 a field written; and which field. */
-static int es_thrown = 0;
-static const char *es_thrown_field = "";
+/* What was thrown, if anything (es_thrown, in the module's state): 1 a field read of undefined, 2 a field written; and which field. */
 static inline void es_throw(int kind, const char *field) { es_thrown = kind; es_thrown_field = field; }
 
 ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *)) {
-    es_obj *o = (es_obj *)calloc(1, size);
-    if (!o) abort();
+    es_obj *o = (es_obj *)es_alloc(size);
+    memset(o, 0, size);
     o->rc = 1;
     o->d.drop = drop;
     ES_REF_MADE();
@@ -56,18 +51,23 @@ ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *)) {
    then shows as a dead object touched (abort, or a test reading it), not as memory that still looks right. */
 #ifdef ES_REF_COUNT
 #define ES_DEAD ((uint64_t)0xDEADDEADDEADDEADull)
-static inline void *es_obj_retain(void *p) { if (((es_obj *)p)->rc == ES_DEAD) abort(); ((es_obj *)p)->rc++; return p; }
+static inline void *es_obj_retain(void *p) {
+    if (p == (void *)ES_UNDEF) return p;
+    if (((es_obj *)p)->rc == ES_DEAD) abort();
+    ((es_obj *)p)->rc++;
+    return p;
+}
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
-    if (!o) return;
+    if (!o || o == ES_UNDEF) return;
     if (o->rc == ES_DEAD) abort();
     if (--o->rc == 0) { ES_REF_FREED(); o->rc = ES_DEAD; if (o->d.drop) o->d.drop(o); }
 }
 #else
-static inline void *es_obj_retain(void *p) { ((es_obj *)p)->rc++; return p; }
+static inline void *es_obj_retain(void *p) { if (p != (void *)ES_UNDEF) ((es_obj *)p)->rc++; return p; }
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
-    if (o && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o); free(o); }
+    if (o && o != ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o); ES_FREE(o); }
 }
 #endif
 /* A statement's own object, released if the statement made it. */
@@ -120,15 +120,13 @@ typedef struct ${L} {
 } ${L};
 
 ES_ALLOC_FN ${L} *${L}_new(uint32_t cap) {
-    ${L} *l = (${L} *)malloc(sizeof(${L}));
-    if (!l) abort();
+    ${L} *l = (${L} *)es_alloc(sizeof(${L}));
     l->rc = 1;
     l->len = 0;
     l->cap = cap;
     l->nprops = 0;
     l->capprops = 0;
-    l->data = cap > 0 ? (${E} **)malloc((size_t)cap * sizeof(${E} *)) : NULL;
-    if (cap > 0 && !l->data) abort();
+    l->data = cap > 0 ? (${E} **)es_alloc((size_t)cap * sizeof(${E} *)) : NULL;
     l->props = NULL;
     ES_REF_MADE();
     return l;
@@ -140,9 +138,9 @@ ES_ALLOC_FN void ${L}_free(${L} *l) {
     for (i = 0; i < l->len; i++) ${D}(l->data[i]);
     for (i = 0; i < l->nprops; i++) ${D}(l->props[i].value);
     ES_REF_FREED();
-    free(l->data);
-    free(l->props);
-    free(l);
+    if (l->data) ES_FREE(l->data);
+    if (l->props) ES_FREE(l->props);
+    ES_FREE(l);
 }
 static inline void ${L}_release(${L} *l) { if (l && --l->rc == 0) ${L}_free(l); }
 static inline void ${L}_release_made(${L} *l) { ${L}_release(l); }
@@ -156,8 +154,7 @@ static inline void ${L}_grow(${L} *l, uint32_t n) {
         if (c < n) c = n;
         if (c < 4u) c = 4u;
         if (c > 4294967295u) c = 4294967295u;
-        d = (${E} **)realloc(l->data, (size_t)c * sizeof(${E} *));
-        if (!d) abort();
+        d = (${E} **)es_regrow(l->data, (size_t)l->cap * sizeof(${E} *), (size_t)c * sizeof(${E} *));
         l->data = d;
         l->cap = (uint32_t)c;
     }
@@ -201,8 +198,7 @@ static inline void ${L}_set(${L} *l, double k, ${E} *v) {
     if (p) { old = p->value; p->value = v; ${D}(old); return; }
     if (l->nprops == l->capprops) {
         uint32_t c = l->capprops ? l->capprops * 2u : 4u;
-        ${L}_kv *q = (${L}_kv *)realloc(l->props, (size_t)c * sizeof(${L}_kv));
-        if (!q) abort();
+        ${L}_kv *q = (${L}_kv *)es_regrow(l->props, (size_t)l->capprops * sizeof(${L}_kv), (size_t)c * sizeof(${L}_kv));
         l->props = q;
         l->capprops = c;
     }

@@ -66,7 +66,16 @@ export const CFLAGS: readonly string[] = [
 export const WASM_LINK_FLAGS: readonly string[] = [
     '--no-entry', '-sSTANDALONE_WASM', '-sIMPORTED_MEMORY',
     '-sALLOW_MEMORY_GROWTH=1', '-sERROR_ON_UNDEFINED_SYMBOLS=1',
+    // Its memory from the engine's allocator, and its runtime's state in a block its loader gives it: the
+    // memory is the engine's, so the module may own no part of it (see the language runtime's es_alloc and es_state).
+    '-DES_ENGINE_HEAP',
+    // Where its linker would place statics and its stack, said rather than defaulted: the stack pointer starts at
+    // their sum exactly when the module has no statics, which is what a build checks after linking.
+    `-sGLOBAL_BASE=${1024}`, `-sSTACK_SIZE=${65536}`,
 ];
+
+/** What the stack pointer of a module linked with WASM_LINK_FLAGS starts at when it holds no static of its own. */
+export const WASM_EMPTY_STACK_POINTER = 1024 + 65536;
 
 /** Import a shared engine heap without linking in a second pthread runtime. */
 export const WASM_SHARED_MEMORY_FLAGS: readonly string[] = ['-matomics', '-mbulk-memory', '-Wl,--shared-memory'];
@@ -98,6 +107,7 @@ export interface CModule {
      * compile this.
      */
     readonly decls: string;
+
     /**
      * For a host that links the module into the app (iOS): a third unit that
      * hands the declaration table and handshake to `es_aot_register_linked`
@@ -850,7 +860,7 @@ function hasEmit(stmts: readonly Stmt[], only?: (s: Extract<Stmt, { s: 'emit' }>
 }
 
 function zeroOf(t: EirType): string {
-    if (t.k === 'string') return 'ES_STR_STATIC(es_str_empty)';
+    if (t.k === 'string') return 'ES_STR_EMPTY';
     if (t.k === 'list') return 'NULL';
     switch (repr(t)) {
         case 'double': return '0.0';
@@ -970,10 +980,10 @@ class Emitter {
 
     /** A literal's static object. */
     private lit(value: string): string {
-        if (value === '') return 'ES_STR_STATIC(es_str_empty)';
+        if (value === '') return 'ES_STR_EMPTY';
         let name = this.literals.get(value);
         if (!name) { name = `es_lit${this.literals.size}`; this.literals.set(value, name); }
-        return `ES_STR_STATIC(${name})`;
+        return `ES_LIT(${name})`;
     }
 
     /**
@@ -1094,7 +1104,7 @@ class Emitter {
                         case 'fromNumber': return `es_num_str(${a[0]})`;
                         case 'fromBool': return `es_bool_str(${a[0]})`;
                         case 'show': return `es_retain(es_str_real(${a[0]}))`;
-                        case 'fromCharCode': return n === 0 ? 'ES_STR_STATIC(es_str_empty)' : `es_from_codes((const double[]){ ${a.join(', ')} }, ${n}u)`;
+                        case 'fromCharCode': return n === 0 ? 'ES_STR_EMPTY' : `es_from_codes((const double[]){ ${a.join(', ')} }, ${n}u)`;
                         case 'charAt': return `es_char_at(${a[0]}, ${a[1]})`;
                         case 'slice': case 'substring': return `es_${e.op}(${a[0]}, ${a[1]}, ${n > 2 ? 1 : 0}, ${n > 2 ? a[2] : '0.0'})`;
                         default: return null;
@@ -2292,11 +2302,25 @@ export function emitC(
     } catch (e) {
         if (!(e instanceof Error) || !e.message.startsWith('ssa: ')) throw e;
     }
+    // Strings and arrays a helper holds run on the language runtime, written into this unit with the literals.
+    const counted = /"k":"(string|list|obj)"/.test(shown);
+    const literals = new Map<string, string>();
+    const helpers: string[] = [];
     for (const name of called) {
         const e = new Emitter(layout, offsets, null);
+        e.literals = literals;
+        e.structDefs = module.structs ?? new Map();
         e.fn(module.fns.get(name)!, facts.get(name) ?? null);
-        bodies.push(e.text);
+        helpers.push(e.text);
     }
+    if (counted) {
+        bodies.unshift(refRuntime(), ...(shown.includes('"k":"string"') ? [stringRuntime()] : []),
+            ...(shown.includes('"k":"list","elem":{"k":"f64"}') ? [listRuntime()] : []), '#ifdef ES_REF_COUNT', 'long es_ref_live = 0;', '#endif',
+            ...moduleState(literals), '');
+    }
+    bodies.push(...helpers);
+    // The state's size and its writer, and where the loader sets the stack's limits, whose base the state is.
+    const moduleExports = counted ? ['es_state_bytes', 'es_state_init', 'emscripten_stack_set_limits'] : [];
     systems.forEach((sys, i) => {
         const e = new Emitter(layout, offsets, plans[i]!);
         e.system(sys);
@@ -2370,7 +2394,8 @@ export function emitC(
         source,
         decls,
         link: LINK_UNIT,
-        symbols: [...systems.map((s) => cSymbol(s.name)), ...contractWords.map(([name]) => name)],
+        // With the state's two functions where a helper holds strings or arrays (see moduleState).
+        symbols: [...systems.map((s) => cSymbol(s.name)), ...contractWords.map(([name]) => name), ...moduleExports],
         strings,
         calls,
         handshake,
@@ -2680,6 +2705,39 @@ ${refs.objects || refs.objectLists || refs.stringLists ? objectRuntime() : ''}${
 `;
 }
 
+/**
+ * The module's literals, and its state's two functions. Natively each literal is a static of its own. A module
+ * sharing the engine's memory (ES_ENGINE_HEAP) holds no data: its literals are part of the state block its loader
+ * puts above its stack, after the runtime's `es_state`, sized by es_state_bytes and written by es_state_init.
+ */
+function moduleState(literals: ReadonlyMap<string, string>): string[] {
+    const units = (text: string): string[] => Array.from({ length: text.length }, (_, i) => String(text.charCodeAt(i)));
+    const fields = [...literals].map(([text, name]) => `    es_str ${name}; uint16_t ${name}_u[${text.length}];`);
+    const init = [...literals].flatMap(([text, name]) => [
+        `    l->${name}.rc = ES_STR_IMMORTAL; l->${name}.len = ${text.length}u; l->${name}.u = l->${name}_u;`,
+        // Each unit as an immediate: a table of them would be data.
+        ...units(text).map((u, k) => `    l->${name}_u[${k}] = ${u};`),
+    ]);
+    return [
+        '#ifdef ES_ENGINE_HEAP',
+        'typedef struct es_lits {', ...fields, '    char es_none;', '} es_lits;',
+        '#define ES_LITS ((es_lits *)(ES_STATE + 1))',
+        '#define ES_LIT(n) (&ES_LITS->n)',
+        'ES_EXPORT uint32_t es_state_bytes(void) { return (uint32_t)(sizeof(es_state) + sizeof(es_lits)); }',
+        'ES_EXPORT void es_state_init(void) {',
+        '    es_lits *l = ES_LITS;',
+        '    (void)l;',
+        '    es_state_runtime_init();',
+        ...init,
+        '}',
+        '#else',
+        ...[...literals].flatMap(([text, name]) => [`static const uint16_t ${name}_u[${text.length}] = { ${units(text).join(', ')} };`,
+            `static const es_str ${name} = { ES_STR_IMMORTAL, ${text.length}u, ${name}_u };`]),
+        '#define ES_LIT(n) ES_STR_STATIC(n)',
+        '#endif',
+    ];
+}
+
 /** The functions that may throw: a field of an object read or written, or a call to one that may. */
 function throwingFunctions(fns: ReadonlyMap<string, EirFn>, undefStrings: boolean): Set<string> {
     const own = (f: EirFn): { fields: boolean; calls: string[] } => {
@@ -2784,11 +2842,7 @@ export function emitModuleC(
         });
         const typedefs = structTypedefs([...structs.values()]);
         // Literals are statics whose count is never touched: no data a module owns changes.
-        const statics = [...literals].flatMap(([text, name]) => {
-            const units = Array.from({ length: text.length }, (_, i) => String(text.charCodeAt(i)));
-            return [`static const uint16_t ${name}_u[${units.length}] = { ${units.join(', ')} };`,
-                `static const es_str ${name} = { ES_STR_IMMORTAL, ${units.length}u, ${name}_u };`];
-        });
+        const statics = moduleState(literals);
         const source = [
             '/* GENERATED by @estella/compiler — do not edit. */',
             '#include "estella_lang.h"',

@@ -69,19 +69,47 @@ export const turnSystem = defineSystem(
     { name: 'FixtureTurn' },
 );
 
-/** A helper that makes an array: refused, and the system calling it with it. */
+/** A helper that makes an array, on the engine's heap where the module shares its memory. */
 function sumOf(n: number): number {
     const xs: number[] = [];
-    for (let i = 0; i < n; i++) xs.push(i);
-    return xs.length;
+    for (let i = 0; i < Math.floor(Math.abs(n)) % 40; i++) xs.push(i * 0.5);
+    let s = 0;
+    for (let i = 0; i < xs.length; i++) s += xs[i]!;
+    return s + xs.length;
+}
+
+/** A helper that makes strings: literals, numbers written out, joined and measured. */
+function label(n: number): number {
+    let t = 'step ';
+    for (let i = 0; i < 3; i++) t += String(n + i) + (i < 2 ? ', ' : '');
+    return t.length + t.indexOf('1') + (t.startsWith('step') ? 100 : 0);
 }
 
 export const heapSystem = defineSystem(
     [Query(Mut(Body))],
     (query) => {
-        for (const [, b] of query) b.hits = sumOf(3);
+        for (const [, b] of query) {
+            b.hits = sumOf(b.steps);
+            b.angle = label(b.hits * 0.25);
+        }
     },
     { name: 'FixtureHeapHelper' },
+);
+
+interface Pin { at: number }
+
+/** A helper holding an object kept in an array: its undefined throws, which a system does not pass on yet. */
+function firstPin(n: number): number {
+    const pins: Pin[] = [{ at: n }];
+    return pins[0]!.at;
+}
+
+export const throwSystem = defineSystem(
+    [Query(Mut(Body))],
+    (query) => {
+        for (const [, b] of query) b.hits = firstPin(2);
+    },
+    { name: 'FixtureThrowHelper' },
 );
 
 /** A helper that draws: refused, as a one-return one is, since only a system has random state. */

@@ -2439,6 +2439,12 @@ export function lowerProgram(
     // that needs a heap: a compiled module shares the engine's memory, and has no allocator or data of its own.
     const checker = program.getTypeChecker();
     const types = moduleTypes(checker);
+    // The shapes the helpers keep in arrays first, as lowerModule notes them: each is an object held by reference.
+    for (const sf of sources) {
+        walkTop(sf, (node, binding) => {
+            if ((ts.isFunctionDeclaration(node) && node.body) || (binding && ts.isArrowFunction(node))) types.scan(node);
+        });
+    }
     for (let progress = true; progress;) {
         progress = false;
         for (const sf of sources) {
@@ -2480,11 +2486,14 @@ export function lowerProgram(
                     const f = lowerer.lowerBody(name, decl.parameters, body, ret);
                     const odd = f.params.find((p) => p.type.k !== 'f64' && p.type.k !== 'bool');
                     if (odd) throw new NotInSubset(decl, `parameter '${odd.name}' is a ${typeName(odd.type)}: a system passes numbers and booleans`);
-                    const heap = /"k":"(string|list|obj)"/.exec(JSON.stringify(f));
-                    if (heap) {
-                        const what = { string: 'a string', list: 'an array', obj: 'an object kept in an array' }[heap[1] as 'string' | 'list' | 'obj'];
-                        throw new NotInSubset(decl, `it makes ${what}, which a compiled system cannot hold yet: `
-                            + 'a compiled module shares the engine\'s memory and has no allocator of its own');
+                    // Strings and arrays of numbers it may hold (on the engine's heap); an object kept in an array, or an
+                    // array of strings, it may not yet: their undefined throws, and a system passes no throw on.
+                    const shown = JSON.stringify(f);
+                    const throws = shown.includes('"k":"obj"') ? 'an object kept in an array'
+                        : shown.includes('"k":"list","elem":{"k":"string"}') ? 'an array of strings' : null;
+                    if (throws) {
+                        throw new NotInSubset(decl, `it holds ${throws}, whose undefined throws a TypeError, `
+                            + 'and a compiled system does not pass a throw on yet');
                     }
                     fns.set(name, f);
                     fnFailures.delete(name);
@@ -2497,6 +2506,9 @@ export function lowerProgram(
             });
         }
     }
+
+    // Where undefined and NaN part ways in a helper compiled whole, it is left out, as a module function is.
+    refuseUndefinedInHelpers(fns, fnFailures);
 
     for (const sf of sources) {
         walkTop(sf, (node, binding, marked) => {
@@ -2574,6 +2586,35 @@ function calleesOf(fn: EirFn): Set<string> {
         return v;
     });
     return out;
+}
+
+/**
+ * refuseUndefinedComparisons for the helpers a system's program compiled whole (statements, not one return), and
+ * what they call: the one-return helpers the inliner substitutes are expressions of a system, checked as it is.
+ * A helper calling one the SSA does not take (an engine's string) is left out too, as it cannot be checked.
+ */
+function refuseUndefinedInHelpers(fns: Map<string, EirFn>, failures: Map<string, string>): void {
+    const whole = [...fns.values()].filter((f) => f.body.length > 1 || f.body[0]?.s !== 'return').map((f) => f.name);
+    if (whole.length === 0) return;
+    const reach = new Map<string, EirFn>();
+    const visit = (name: string): void => {
+        const f = fns.get(name);
+        if (!f || reach.has(name)) return;
+        reach.set(name, f);
+        for (const c of calleesOf(f)) visit(c);
+    };
+    whole.forEach(visit);
+    const checked = new Map(reach);
+    try {
+        refuseUndefinedComparisons(checked, failures);
+    } catch (e) {
+        if (!(e instanceof Error) || !e.message.startsWith('ssa: ')) throw e;
+        for (const name of whole) {
+            failures.set(name, 'it calls a helper holding an engine\'s string, which the analysis compiling it whole does not take');
+            checked.delete(name);
+        }
+    }
+    for (const name of reach.keys()) if (!checked.has(name)) fns.delete(name);
 }
 
 /**

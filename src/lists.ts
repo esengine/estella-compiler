@@ -50,15 +50,13 @@ static inline int es_is_hole(double v) {
 static inline double es_elem(double v) { return v != v ? (double)NAN : v; }
 
 ES_ALLOC_FN es_list *es_list_new(uint32_t cap) {
-    es_list *l = (es_list *)malloc(sizeof(es_list));
-    if (!l) abort();
+    es_list *l = (es_list *)es_alloc(sizeof(es_list));
     l->rc = 1;
     l->len = 0;
     l->cap = cap;
     l->nprops = 0;
     l->capprops = 0;
-    l->data = cap > 0 ? (double *)malloc((size_t)cap * sizeof(double)) : NULL;
-    if (cap > 0 && !l->data) abort();
+    l->data = cap > 0 ? (double *)es_alloc((size_t)cap * sizeof(double)) : NULL;
     l->props = NULL;
     ES_REF_MADE();
     return l;
@@ -66,7 +64,7 @@ ES_ALLOC_FN es_list *es_list_new(uint32_t cap) {
 
 static inline es_list *es_list_retain(es_list *l) { l->rc++; return l; }
 static inline void es_list_release(es_list *l) {
-    if (l && --l->rc == 0) { ES_REF_FREED(); free(l->data); free(l->props); free(l); }
+    if (l && --l->rc == 0) { ES_REF_FREED(); if (l->data) ES_FREE(l->data); if (l->props) ES_FREE(l->props); ES_FREE(l); }
 }
 /* A statement's own array, released if the statement made it. */
 static inline void es_list_release_made(es_list *l) { es_list_release(l); }
@@ -80,8 +78,7 @@ static inline void es_list_grow(es_list *l, uint32_t n) {
         if (c < n) c = n;
         if (c < 4u) c = 4u;
         if (c > 4294967295u) c = 4294967295u;
-        d = (double *)realloc(l->data, (size_t)c * sizeof(double));
-        if (!d) abort();
+        d = (double *)es_regrow(l->data, (size_t)l->cap * sizeof(double), (size_t)c * sizeof(double));
         l->data = d;
         l->cap = (uint32_t)c;
     }
@@ -121,8 +118,7 @@ static inline void es_list_set(es_list *l, double k, double v) {
     if (p) { p->value = v; return; }
     if (l->nprops == l->capprops) {
         uint32_t c = l->capprops ? l->capprops * 2u : 4u;
-        es_prop *q = (es_prop *)realloc(l->props, (size_t)c * sizeof(es_prop));
-        if (!q) abort();
+        es_prop *q = (es_prop *)es_regrow(l->props, (size_t)l->capprops * sizeof(es_prop), (size_t)c * sizeof(es_prop));
         l->props = q;
         l->capprops = c;
     }
@@ -143,7 +139,7 @@ static inline double es_list_push(es_list *l, double v) {
     l->data[l->len - 1u] = es_elem(v);
     return (double)l->len;
 }
-/* Out of line: inlined, a compiler follows v into the realloc a push may make and warns of a dangling pointer. */
+/* Out of line: inlined, a compiler follows v into the reallocation a push may make and warns of a dangling pointer. */
 ES_ALLOC_FN double es_list_push_n(es_list *l, const double *v, uint32_t n) {
     uint32_t i;
     for (i = 0; i < n; i++) es_list_push(l, v[i]);

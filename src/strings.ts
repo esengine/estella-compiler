@@ -37,11 +37,108 @@ extern long es_ref_live;
    cannot always see each part written before it is read, and warns. */
 #if defined(__GNUC__) || defined(__clang__)
 #define ES_ALLOC_FN __attribute__((noinline, unused)) static
+#define ES_MAYBE_UNUSED __attribute__((unused))
 #elif defined(_MSC_VER)
 #define ES_ALLOC_FN __declspec(noinline) static
+#define ES_MAYBE_UNUSED
 #else
 #define ES_ALLOC_FN static
+#define ES_MAYBE_UNUSED
 #endif
+
+/* Where memory comes from. A module sharing the engine's WebAssembly memory (ES_ENGINE_HEAP) takes it from
+   the engine's allocator, which its loader hands it: an allocator of its own would manage the same bytes. */
+#ifdef ES_ENGINE_HEAP
+__attribute__((import_module("env"), import_name("es_heap_alloc"))) void *es_heap_alloc(size_t n);
+__attribute__((import_module("env"), import_name("es_heap_free"))) void es_heap_free(void *p);
+#define ES_FREE(p) es_heap_free(p)
+#define ES_OUT_OF_MEMORY() __builtin_trap()
+static inline void *es_alloc(size_t n) { void *p = es_heap_alloc(n); if (!p) ES_OUT_OF_MEMORY(); return p; }
+/* n bytes for the old's, the first of them kept: the engine's allocator is not asked to resize. */
+static inline void *es_regrow(void *p, size_t old, size_t n) {
+    void *q = es_alloc(n);
+    if (p) { memcpy(q, p, old < n ? old : n); es_heap_free(p); }
+    return q;
+}
+#else
+#define ES_FREE(p) free(p)
+#define ES_OUT_OF_MEMORY() abort()
+static inline void *es_alloc(size_t n) { void *p = malloc(n); if (!p) ES_OUT_OF_MEMORY(); return p; }
+static inline void *es_regrow(void *p, size_t old, size_t n) {
+    void *q = realloc(p, n);
+    (void)old;
+    if (!q) ES_OUT_OF_MEMORY();
+    return q;
+}
+#endif
+
+/* A string's head; stringRuntime holds what is done with one. */
+typedef struct es_str {
+    uint32_t rc;
+    uint32_t len;
+    const uint16_t *u;
+} es_str;
+
+/* A literal's count: never raised, never lowered, never freed. */
+#define ES_STR_IMMORTAL 0xFFFFFFFFu
+
+/* What a module keeps beside its functions: what was thrown, and the strings any module may name.
+   A module sharing the engine's memory holds no data of its own (its data would sit at an address the
+   engine owns): its state is the block its loader puts above its stack, written by es_state_init. */
+typedef struct es_state {
+    int thrown;
+    const char *thrown_field;
+    es_str empty, t, f, undef, undefined_text;
+    uint16_t units[18];
+} es_state;
+#ifdef ES_ENGINE_HEAP
+uintptr_t emscripten_stack_get_base(void);
+#define ES_STATE ((es_state *)emscripten_stack_get_base())
+static inline void es_state_runtime_init(void) {
+    es_state *st = ES_STATE;
+    uint16_t *u = st->units;
+    /* Each unit stored as an immediate: a table of them would be data. */
+    u[0] = 't'; u[1] = 'r'; u[2] = 'u'; u[3] = 'e';
+    u[4] = 'f'; u[5] = 'a'; u[6] = 'l'; u[7] = 's'; u[8] = 'e';
+    u[9] = 'u'; u[10] = 'n'; u[11] = 'd'; u[12] = 'e'; u[13] = 'f'; u[14] = 'i'; u[15] = 'n'; u[16] = 'e'; u[17] = 'd';
+    st->thrown = 0;
+    st->thrown_field = 0;
+    st->empty.rc = st->t.rc = st->f.rc = st->undef.rc = st->undefined_text.rc = ES_STR_IMMORTAL;
+    st->empty.len = 0; st->empty.u = st->units;
+    st->t.len = 4; st->t.u = st->units;
+    st->f.len = 5; st->f.u = st->units + 4;
+    st->undef.len = 9; st->undef.u = st->units + 9;
+    st->undefined_text.len = 9; st->undefined_text.u = st->units + 9;
+}
+#define es_thrown (ES_STATE->thrown)
+#define es_thrown_field (ES_STATE->thrown_field)
+#define ES_STR_EMPTY (&ES_STATE->empty)
+#define ES_STR_TRUE (&ES_STATE->t)
+#define ES_STR_FALSE (&ES_STATE->f)
+#define ES_STR_UNDEF (&ES_STATE->undef)
+#define ES_STR_UNDEFINED_TEXT (&ES_STATE->undefined_text)
+#else
+/* Natively each is a static of its own. The strings are const: a compiler that sees their count is immortal
+   drops the free a release of one would otherwise hold (and does not warn of it). */
+static ES_MAYBE_UNUSED const uint16_t es_static_units[18] = { 't', 'r', 'u', 'e', 'f', 'a', 'l', 's', 'e', 'u', 'n', 'd', 'e', 'f', 'i', 'n', 'e', 'd' };
+static ES_MAYBE_UNUSED const es_str es_str_empty_v = { ES_STR_IMMORTAL, 0, es_static_units };
+static ES_MAYBE_UNUSED const es_str es_str_true_v = { ES_STR_IMMORTAL, 4, es_static_units };
+static ES_MAYBE_UNUSED const es_str es_str_false_v = { ES_STR_IMMORTAL, 5, es_static_units + 4 };
+static ES_MAYBE_UNUSED const es_str es_str_undef_v = { ES_STR_IMMORTAL, 9, es_static_units + 9 };
+static ES_MAYBE_UNUSED const es_str es_str_undefined_text_v = { ES_STR_IMMORTAL, 9, es_static_units + 9 };
+static ES_MAYBE_UNUSED int es_thrown_v = 0;
+static ES_MAYBE_UNUSED const char *es_thrown_field_v = "";
+#define es_thrown es_thrown_v
+#define es_thrown_field es_thrown_field_v
+#define ES_STR_EMPTY ((es_str *)(uintptr_t)&es_str_empty_v)
+#define ES_STR_TRUE ((es_str *)(uintptr_t)&es_str_true_v)
+#define ES_STR_FALSE ((es_str *)(uintptr_t)&es_str_false_v)
+#define ES_STR_UNDEF ((es_str *)(uintptr_t)&es_str_undef_v)
+#define ES_STR_UNDEFINED_TEXT ((es_str *)(uintptr_t)&es_str_undefined_text_v)
+#endif
+/* ES_STR_UNDEF is undefined as a string value holds it (an array's element that is not there). Its units are
+   "undefined", what JS makes of it wherever it becomes a string, so a join or a search for it needs
+   nothing more; compared it is itself only, and its fields throw where the module tests for it. */
 
 /* ToIntegerOrInfinity: NaN is 0, a fraction truncates, -0 is 0. */
 static inline double es_to_int(double x) {
@@ -73,40 +170,16 @@ export function stringRuntime(): string {
    Strings. A JS string is UTF-16 code units; so is this. Immutable.
    --------------------------------------------------------------------------- */
 
-typedef struct es_str {
-    uint32_t rc;
-    uint32_t len;
-    const uint16_t *u;
-} es_str;
-
-/* A literal's count: never raised, never lowered, never freed. */
-#define ES_STR_IMMORTAL 0xFFFFFFFFu
-
-
-/* Static strings are const: never written, and a compiler that sees their
-   count is immortal drops the free a release of one would otherwise hold. */
-static const uint16_t es_no_units[1] = { 0 };
-static const es_str es_str_empty = { ES_STR_IMMORTAL, 0, es_no_units };
-static const uint16_t es_true_units[4] = { 't', 'r', 'u', 'e' };
-static const es_str es_str_true = { ES_STR_IMMORTAL, 4, es_true_units };
-static const uint16_t es_false_units[5] = { 'f', 'a', 'l', 's', 'e' };
-static const es_str es_str_false = { ES_STR_IMMORTAL, 5, es_false_units };
+/* A literal of the module's, wherever its state is: a static of its own, or a part of its state block. */
 #define ES_STR_STATIC(s) ((es_str *)(uintptr_t)&(s))
 
-/* undefined, as a string value holds it (an array's element that is not there). Its units are
-   "undefined", what JS makes of it wherever it becomes a string, so a join or a search for it needs
-   nothing more; compared it is itself only, and its fields throw where the module tests for it. */
-static const uint16_t es_undef_units[9] = { 'u', 'n', 'd', 'e', 'f', 'i', 'n', 'e', 'd' };
-static const es_str es_str_undef = { ES_STR_IMMORTAL, 9, es_undef_units };
-static const es_str es_str_undefined_text = { ES_STR_IMMORTAL, 9, es_undef_units };
-#define ES_STR_UNDEF ES_STR_STATIC(es_str_undef)
 /* String(s): undefined as the string "undefined". */
-static inline es_str *es_str_real(es_str *s) { return s == ES_STR_UNDEF ? ES_STR_STATIC(es_str_undefined_text) : s; }
+static inline es_str *es_str_real(es_str *s) { return s == ES_STR_UNDEF ? ES_STR_UNDEFINED_TEXT : s; }
 
 static inline es_str *es_retain(es_str *s) { if (s->rc != ES_STR_IMMORTAL) s->rc++; return s; }
 static inline void es_release(es_str *s) {
     /* NULL is a field of an object not yet given its string. */
-    if (s && s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_REF_FREED(); free(s); }
+    if (s && s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_REF_FREED(); ES_FREE(s); }
 }
 
 /* A statement's own string, released if the statement made it. */
@@ -114,8 +187,7 @@ static inline void es_release_made(es_str *s) { if (s) es_release(s); }
 
 /* A new string of len units, its count 1, its units to be written once. */
 ES_ALLOC_FN es_str *es_str_alloc(uint32_t len) {
-    es_str *s = (es_str *)malloc(sizeof(es_str) + (size_t)len * 2u + 2u);
-    if (!s) abort();
+    es_str *s = (es_str *)es_alloc(sizeof(es_str) + (size_t)len * 2u + 2u);
     s->rc = 1;
     s->len = len;
     s->u = (const uint16_t *)(s + 1);
@@ -148,15 +220,21 @@ ES_ALLOC_FN es_str *es_sub(es_str *s, uint32_t from, uint32_t to) {
     es_str *r;
     /* Callers clamp to len already; said again here, the compiler sees no copy past the end. */
     if (to > s->len) to = s->len;
-    if (from >= to) return ES_STR_STATIC(es_str_empty);
+    if (from >= to) return ES_STR_EMPTY;
     if (from == 0 && to == s->len) return es_retain(s);
     r = es_str_alloc(to - from);
     memcpy(es_units(r), s->u + from, (size_t)(to - from) * 2u);
     return r;
 }
 
-static inline es_str *es_bool_str(int b) { return b ? ES_STR_STATIC(es_str_true) : ES_STR_STATIC(es_str_false); }
+static inline es_str *es_bool_str(int b) { return b ? ES_STR_TRUE : ES_STR_FALSE; }
 
+#ifdef ES_ENGINE_HEAP
+/* Number::toString by the engine's JS (String(x)), written onto the engine's heap as a string of count 1: printf
+   and strtod, and the text NaN and Infinity, are data a module sharing the engine's memory may not hold. */
+__attribute__((import_module("env"), import_name("es_heap_num_str"))) es_str *es_heap_num_str(double x);
+static inline es_str *es_num_str(double x) { es_str *s = es_heap_num_str(x); ES_REF_MADE(); return s; }
+#else
 /* Number::toString: the fewest digits that read back as x, the nearest of
    them; then JS's plain, fraction or exponent form. At each precision printf
    gives the nearest digits. When those do not read back, one step up or down
@@ -234,6 +312,7 @@ static inline es_str *es_num_str(double x) {
     }
     return es_ascii(out, o);
 }
+#endif
 
 /* String.fromCharCode: each ToUint16. Out of line: inlined, a compiler follows v (a statement's own
    array) into the allocation and warns of a dangling pointer. */
@@ -254,7 +333,7 @@ static inline double es_char_code_at(es_str *s, double pos) {
 }
 static inline es_str *es_char_at(es_str *s, double pos) {
     double p = es_to_int(pos);
-    if (p < 0.0 || p >= (double)s->len) return ES_STR_STATIC(es_str_empty);
+    if (p < 0.0 || p >= (double)s->len) return ES_STR_EMPTY;
     return es_sub(s, (uint32_t)p, (uint32_t)p + 1u);
 }
 
