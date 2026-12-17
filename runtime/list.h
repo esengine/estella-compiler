@@ -1,28 +1,25 @@
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
-/**
- * @file    lists.ts
- * @brief   The C a module function's arrays of numbers run on.
- *
- * @details A JS array, as JS keeps one: a length, the elements below it (a
- *          hole where nothing was written), and beside them the keys that are
- *          not indices (`a[-1]`, `a[1.5]`, `a[2 ** 32]`), in the order they
- *          were first written. Counted by reference, and written through
- *          whichever name holds it. A hole is one NaN bit pattern no number
- *          stored here has: a stored NaN is made the canonical one first.
- */
+/* SPDX-License-Identifier: Apache-2.0
+   SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
+   runtime/list.h: Arrays of numbers: a length, the elements below it, holes, and the keys that are not indices.
+   Written into the C the compiler emits as it is, but for this comment (src/runtime.generated.ts, by
+   tools/embed-runtime.mjs).
 
-/** A hole's bits, high and low words: what the wrapper writes for one and reads back. */
-export const HOLE_HI = 0x7ff80000;
-export const HOLE_LO = 0x00000bad;
+   A JS array, as JS keeps one: a length, the elements below it (a
+   hole where nothing was written), and beside them the keys that are
+   not indices (`a[-1]`, `a[1.5]`, `a[2 ** 32]`), in the order they
+   were first written. Counted by reference, and written through
+   whichever name holds it. A hole is one NaN bit pattern no number
+   stored here has: a stored NaN is made the canonical one first. */
 
-/** The array runtime, written into the header of a module that uses arrays. */
-export function listRuntime(): string {
-    return `
 /* ---------------------------------------------------------------------------
    Arrays of numbers: a length, the elements below it, holes, and the keys
    that are not indices beside them.
    --------------------------------------------------------------------------- */
+/* A hole's bits, high and low words: one NaN pattern no stored number has (es_elem makes every NaN the canonical
+   one). The wrapper writes and reads the same two words (runtime.ts HOLE_HI, HOLE_LO; a test holds them equal). */
+#define ES_HOLE_HI 0x7ff80000u
+#define ES_HOLE_LO 0x00000badu
+
 typedef struct es_prop { double key; double value; } es_prop;
 
 typedef struct es_list {
@@ -36,7 +33,7 @@ typedef struct es_list {
 } es_list;
 
 static inline double es_hole(void) {
-    uint64_t u = ((uint64_t)${HOLE_HI}u << 32) | ${HOLE_LO}u;
+    uint64_t u = ((uint64_t)ES_HOLE_HI << 32) | ES_HOLE_LO;
     double d;
     memcpy(&d, &u, 8);
     return d;
@@ -44,7 +41,7 @@ static inline double es_hole(void) {
 static inline int es_is_hole(double v) {
     uint64_t u;
     memcpy(&u, &v, 8);
-    return u == (((uint64_t)${HOLE_HI}u << 32) | ${HOLE_LO}u);
+    return u == (((uint64_t)ES_HOLE_HI << 32) | ES_HOLE_LO);
 }
 /* A number as stored: any NaN the canonical one, so none is taken for a hole. */
 static inline double es_elem(double v) { return v != v ? (double)NAN : v; }
@@ -198,25 +195,3 @@ static inline es_list *es_list_fill(es_list *l, double v, int hasStart, double s
     for (; a < b; a++) l->data[a] = e;
     return l;
 }
-`;
-}
-
-/** The exported half: what a caller outside C makes, reads and drops an array with. */
-export const LIST_EXPORTS = `/* An array for a caller: made with es_list_alloc (n elements to write through
-   es_list_data, a hole as es_hole's bits), its keys beside read through
-   es_list_prop_key / _value; one a function returns is the caller's, dropped with es_list_drop. */
-ES_EXPORT es_list *es_list_alloc(uint32_t n) { es_list *l = es_list_new(n); es_list_grow(l, n); return l; }
-ES_EXPORT double *es_list_data(es_list *l) { return l->data; }
-ES_EXPORT uint32_t es_list_size(es_list *l) { return l->len; }
-ES_EXPORT uint32_t es_list_props(es_list *l) { return l->nprops; }
-ES_EXPORT double es_list_prop_key(es_list *l, uint32_t j) { return l->props[j].key; }
-ES_EXPORT double es_list_prop_value(es_list *l, uint32_t j) { return l->props[j].value; }
-ES_EXPORT void es_list_drop(es_list *l) { es_list_release(l); }`;
-
-export const LIST_DECLS = `ES_EXPORT es_list *es_list_alloc(uint32_t n);
-ES_EXPORT double *es_list_data(es_list *l);
-ES_EXPORT uint32_t es_list_size(es_list *l);
-ES_EXPORT uint32_t es_list_props(es_list *l);
-ES_EXPORT double es_list_prop_key(es_list *l, uint32_t j);
-ES_EXPORT double es_list_prop_value(es_list *l, uint32_t j);
-ES_EXPORT void es_list_drop(es_list *l);`;

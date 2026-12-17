@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
+/**
+ * @file    runtime.ts
+ * @brief   The language runtime's C, as it is written into what the compiler emits.
+ *
+ * @details The C itself lives in runtime/*.h, a file per part, embedded by tools/embed-runtime.mjs (a bundled
+ *          compiler cannot read files beside itself). This is where the parts are put together: what a part
+ *          takes from the compiler (an engine's trigonometry coefficients) is defined before it as macros, and
+ *          the template for arrays of counted elements is written in once per kind of element.
+ *
+ *          The prototypes a caller includes (the *_DECLS) are here as text, plainly readable in the header a
+ *          caller reads; the definitions are in the runtime files.
+ */
+import type { EngineExactCoefficients } from './engine';
+import { RUNTIME } from './runtime.generated';
+
+/**
+ * A double literal C parses back to the same bits. Two traps: an integer-valued
+ * constant printed bare makes `(5 / 3)` INTEGER division in C, and `-0`
+ * stringifies as "0" in JS while being a different bit pattern in the image.
+ */
+export function num(v: number): string {
+    if (Number.isNaN(v)) return '((double)NAN)';
+    if (!Number.isFinite(v)) return v > 0 ? '((double)INFINITY)' : '(-(double)INFINITY)';
+    if (Object.is(v, -0)) return '(-0.0)';
+    // toString gives the shortest decimal that round-trips, and strtod is
+    // correctly rounded, so the bits survive the trip through the source file.
+    const s = v.toString();
+    return /[.eE]/.test(s) ? s : `${s}.0`;
+}
+
+/** A hole's bits, high and low words: what the wrapper writes for one and reads back (list.h ES_HOLE_HI, ES_HOLE_LO). */
+export const HOLE_HI = 0x7ff80000;
+export const HOLE_LO = 0x00000bad;
+
+/** The includes and the floating-point pragma every emitted header opens with. */
+export const PRELUDE = RUNTIME['prelude.h'];
+/** ES_EXPORT: what makes a symbol loadable by name on every platform. */
+export const EXPORT_MACRO = RUNTIME['export.h'];
+
+/** Where math.h takes the exact trigonometry, when there is one. */
+const TRIG_AT = '/* ES_EXACT_TRIG: the exact trigonometry (trig.h) goes here, where an engine supplies its coefficients. */\n';
+
+/** The Math operations ECMAScript specifies exactly, and the exact trigonometry with an engine's coefficients. */
+export function mathRuntime(exact: EngineExactCoefficients | null): string {
+    const math = RUNTIME['math.h'];
+    if (!math.includes(TRIG_AT)) throw new Error('runtime: math.h has lost its place for the trigonometry');
+    if (!exact) return math.replace(TRIG_AT, '');
+    const coefficients = [
+        ['ES_PIO2_HI', exact.PIO2_HI], ['ES_PIO2_LO', exact.PIO2_LO], ['ES_TWO_OVER_PI', exact.TWO_OVER_PI],
+        ...[exact.S1, exact.S2, exact.S3, exact.S4, exact.S5, exact.S6].map((v, i) => [`ES_EXACT_S${i + 1}`, v] as const),
+        ...[exact.C1, exact.C2, exact.C3, exact.C4, exact.C5, exact.C6].map((v, i) => [`ES_EXACT_C${i + 1}`, v] as const),
+    ] as const;
+    const defines = coefficients.map(([name, v]) => `#define ${name} ${num(v)}\n`).join('');
+    return math.replace(TRIG_AT, `${defines}${RUNTIME['trig.h']}`);
+}
+
+/** What strings, arrays and objects share: where memory comes from, a string's head, the module's state, index rules. */
+export const refRuntime = (): string => RUNTIME['ref.h'];
+export const stringRuntime = (): string => RUNTIME['string.h'];
+export const listRuntime = (): string => RUNTIME['list.h'];
+export const objectRuntime = (): string => RUNTIME['object.h'];
+
+/** One kind of counted element an array may hold: the macros reflist.h and reflist_exports.h are written in with. */
+interface CountedKind {
+    readonly list: string;
+    readonly elem: string;
+    readonly retain: string;
+    readonly release: string;
+    readonly undef: string;
+    readonly eq: string;
+}
+
+const OBJECTS: CountedKind = {
+    list: 'es_olist', elem: 'es_obj', retain: '((es_obj *)es_obj_retain(x))', release: 'es_obj_release(x)',
+    undef: 'ES_UNDEF', eq: '((a) == (b))',
+};
+const STRINGS: CountedKind = {
+    list: 'es_slist', elem: 'es_str', retain: 'es_retain(x)', release: 'es_release(x)',
+    undef: 'ES_STR_UNDEF', eq: 'es_str_eq((a), (b))',
+};
+
+/** `file`, a template of reflist's, written in for `k`: its macros defined before it, as it undefines them after. */
+function writtenFor(k: CountedKind, file: 'reflist.h' | 'reflist_exports.h'): string {
+    return [
+        `#define ES_RL ${k.list}`,
+        `#define ES_RL_ELEM ${k.elem}`,
+        `#define ES_RL_RETAIN(x) ${k.retain}`,
+        `#define ES_RL_RELEASE(x) ${k.release}`,
+        ...(file === 'reflist.h' ? [`#define ES_RL_UNDEF ${k.undef}`, `#define ES_RL_EQ(a, b) ${k.eq}`] : []),
+        RUNTIME[file],
+    ].join('\n');
+}
+
+/** Arrays of objects held by reference, and of strings: reflist.h for each. */
+export const objectListRuntime = (): string => writtenFor(OBJECTS, 'reflist.h');
+export const stringListRuntime = (): string => writtenFor(STRINGS, 'reflist.h');
+
+export const STRING_EXPORTS = RUNTIME['string_exports.h'];
+export const LIST_EXPORTS = RUNTIME['list_exports.h'];
+export const OBJECT_LIST_EXPORTS = writtenFor(OBJECTS, 'reflist_exports.h');
+export const STRING_LIST_EXPORTS = writtenFor(STRINGS, 'reflist_exports.h');
+
+/**
+ * The exported half of objects: `drops` is what lets go of each shape's fields, by its place among the shapes
+ * held by reference (es_obj_new's kind), null for one holding only numbers.
+ */
+export function objectExports(drops: readonly (string | null)[]): string {
+    return `static void (*const es_obj_drops[])(void *) = { ${drops.map((d) => d ?? 'NULL').join(', ') || 'NULL'} };\n${RUNTIME['object_exports.h']}`;
+}
+
+export const STRING_DECLS = `ES_EXPORT es_str *es_str_make(uint32_t len);
+ES_EXPORT es_str *es_str_undefined(void);
+ES_EXPORT uint16_t *es_str_data(es_str *s);
+ES_EXPORT uint32_t es_str_length(es_str *s);
+ES_EXPORT void es_str_drop(es_str *s);`;
+
+export const LIST_DECLS = `ES_EXPORT es_list *es_list_alloc(uint32_t n);
+ES_EXPORT double *es_list_data(es_list *l);
+ES_EXPORT uint32_t es_list_size(es_list *l);
+ES_EXPORT uint32_t es_list_props(es_list *l);
+ES_EXPORT double es_list_prop_key(es_list *l, uint32_t j);
+ES_EXPORT double es_list_prop_value(es_list *l, uint32_t j);
+ES_EXPORT void es_list_drop(es_list *l);`;
+
+export const OBJECT_DECLS = `ES_EXPORT void *es_obj_new(uint32_t n, uint32_t kind);
+ES_EXPORT void es_obj_put_obj(void *o, uint32_t k, void *v);
+ES_EXPORT void *es_undefined(void);
+ES_EXPORT void es_obj_drop(void *o);
+ES_EXPORT int es_take_thrown(void);
+ES_EXPORT const char *es_thrown_name(void);`;
+
+/** The prototypes of an array of counted elements' exports, for a caller to include. */
+function countedDecls(L: string, E: string): string {
+    return `ES_EXPORT ${L} *${L}_alloc(uint32_t n);
+ES_EXPORT void ${L}_put(${L} *l, uint32_t i, ${E} *v);
+ES_EXPORT ${E} **${L}_data(${L} *l);
+ES_EXPORT uint32_t ${L}_size(${L} *l);
+ES_EXPORT uint32_t ${L}_props(${L} *l);
+ES_EXPORT double ${L}_prop_key(${L} *l, uint32_t j);
+ES_EXPORT ${E} *${L}_prop_value(${L} *l, uint32_t j);
+ES_EXPORT void ${L}_drop(${L} *l);`;
+}
+
+export const OBJECT_LIST_DECLS = countedDecls(OBJECTS.list, OBJECTS.elem);
+export const STRING_LIST_DECLS = countedDecls(STRINGS.list, STRINGS.elem);

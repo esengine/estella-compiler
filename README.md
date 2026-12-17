@@ -202,7 +202,9 @@ interpreter and C emitter.
 | `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare |
 | `ranges.ts` | range analysis over the SSA: each value's interval, whether it may be a fraction, NaN, -0 or a read from outside an array, and bounds against array lengths |
 | `facts.ts` | what the analysis proves, as the emitter asks it: locals held as int64, accesses that need no test |
-| `codegen.ts` | `emitModuleC` (language) and `emitC` (ECS) share one emitter and one math runtime |
+| `codegen.ts` | `emitModuleC` (language) and `emitC` (ECS) share one emitter and one runtime |
+| `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask |
+| `runtime/*.h`, `runtime.ts` | the runtime the emitted C runs on (Math, strings, arrays, objects), as C files; `runtime.ts` puts the parts a module needs together, from the copy `node tools/embed-runtime.mjs` writes into `src/runtime.generated.ts` |
 | `engine.ts`, `abi.ts`, `builtins.ts`, `moduleState.ts` | ECS dialect only |
 
 ## The ECS dialect
@@ -250,4 +252,5 @@ pnpm typecheck
 - `order.test.ts` — operands, arguments, object fields and a store's index and value taken in JS's order when a call writes what the others read;
 - `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does, and one starting below 0 writes nothing before its array;
 - `build.test.ts` — `estella-compile`: the C builds clean, and the wasm wrapper answers as the TypeScript for every export (`$EMCC` or emcc on `PATH`);
+- `runtime.test.ts` — the embedded runtime is the files as they are, and every header a module can get compiles alone with `-Wall -Wextra -Werror`, natively, counting what is alive and on the engine's heap;
 - `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.

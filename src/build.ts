@@ -22,7 +22,7 @@ import ts from 'typescript';
 import { CFLAGS, emitModuleC } from './codegen';
 import type { EirFn, EirType, StructDef } from './eir';
 import { lowerModule } from './frontend';
-import { HOLE_HI, HOLE_LO } from './lists';
+import { HOLE_HI, HOLE_LO } from './runtime';
 
 export type BuildTarget = 'c' | 'wasm';
 
