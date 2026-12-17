@@ -47,17 +47,20 @@ ES_ALLOC_FN ES_RL *ES_RL_F(new)(uint32_t cap) {
     return l;
 }
 
-static inline ES_RL *ES_RL_F(retain)(ES_RL *l) { l->rc++; return l; }
+static inline ES_RL *ES_RL_F(retain)(ES_RL *l) { ES_LIVE(l->rc); l->rc++; return l; }
 ES_ALLOC_FN void ES_RL_F(free)(ES_RL *l) {
     uint32_t i;
     for (i = 0; i < l->len; i++) ES_RL_RELEASE(l->data[i]);
     for (i = 0; i < l->nprops; i++) ES_RL_RELEASE(l->props[i].value);
     ES_REF_FREED();
-    if (l->data) ES_FREE(l->data);
-    if (l->props) ES_FREE(l->props);
-    ES_FREE(l);
+    if (l->data) ES_DISCARD(l->data, (size_t)l->cap * sizeof(ES_RL_ELEM *));
+    if (l->props) ES_DISCARD(l->props, (size_t)l->capprops * sizeof(ES_RL_F(kv)));
+    ES_DISCARD(l, sizeof(ES_RL));
+#ifdef ES_REF_COUNT
+    l->rc = ES_DEAD;
+#endif
 }
-static inline void ES_RL_F(release)(ES_RL *l) { if (l && --l->rc == 0) ES_RL_F(free)(l); }
+static inline void ES_RL_F(release)(ES_RL *l) { if (l) ES_LIVE(l->rc); if (l && --l->rc == 0) ES_RL_F(free)(l); }
 static inline void ES_RL_F(release_made)(ES_RL *l) { ES_RL_F(release)(l); }
 
 /* Room for n elements, holes from the old length up to n. */

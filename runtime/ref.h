@@ -22,6 +22,19 @@ extern long es_ref_live;
 #define ES_REF_FREED() ((void)0)
 #endif
 
+/* What is let go of. Under ES_REF_COUNT (the tests) it is kept, not freed, every byte made 0xFF and its count
+   ES_DEAD: read after it was let go of, a number is a NaN, a length is 2^32-1 and an address points nowhere, never
+   what it held, and a count raised or lowered again aborts. A borrow the analysis got wrong (ownership.ts) is then
+   a wrong answer or a crash, not memory that still looks right. */
+#ifdef ES_REF_COUNT
+#define ES_DEAD 0xDEADDEADu
+#define ES_DISCARD(p, n) memset((p), 0xFF, (n))
+#define ES_LIVE(rc) do { if ((rc) == ES_DEAD) abort(); } while (0)
+#else
+#define ES_DISCARD(p, n) ES_FREE(p)
+#define ES_LIVE(rc) ((void)0)
+#endif
+
 /* Out of line: a compiler that follows a fresh block into every caller
    cannot always see each part written before it is read, and warns. */
 #if defined(__GNUC__) || defined(__clang__)

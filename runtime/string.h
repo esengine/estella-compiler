@@ -21,7 +21,17 @@
 /* String(s): undefined as the string "undefined". */
 static inline es_str *es_str_real(es_str *s) { return s == ES_STR_UNDEF ? ES_STR_UNDEFINED_TEXT : s; }
 
-static inline es_str *es_retain(es_str *s) { if (s->rc != ES_STR_IMMORTAL) s->rc++; return s; }
+/* A string let go of: freed, or under ES_REF_COUNT kept as ES_DISCARD has it, its head and its units. That one out
+   of line, as the free below: inlined where s is a static string, GCC sees the write no static ever reaches. */
+#ifdef ES_REF_COUNT
+ES_ALLOC_FN void es_str_discard(es_str *s) {
+    ES_DISCARD(s, sizeof(es_str) + (size_t)s->len * 2u + 2u);
+    s->rc = ES_DEAD;
+}
+#else
+#define es_str_discard(s) ES_FREE(s)
+#endif
+static inline es_str *es_retain(es_str *s) { ES_LIVE(s->rc); if (s->rc != ES_STR_IMMORTAL) s->rc++; return s; }
 /* GCC, inlining this where s is one of the static strings, may not see that their count is immortal, and
    warns of the free that test keeps it from: a free no static ever reaches. */
 #if defined(__GNUC__) && !defined(__clang__)
@@ -30,7 +40,8 @@ static inline es_str *es_retain(es_str *s) { if (s->rc != ES_STR_IMMORTAL) s->rc
 #endif
 static inline void es_release(es_str *s) {
     /* NULL is a field of an object not yet given its string. */
-    if (s && s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_REF_FREED(); ES_FREE(s); }
+    if (s) ES_LIVE(s->rc);
+    if (s && s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_REF_FREED(); es_str_discard(s); }
 }
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop

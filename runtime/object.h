@@ -65,10 +65,8 @@ static inline void es_obj_free(es_obj *o) {
     }
     ES_FREE(o);
 }
-/* Under ES_REF_COUNT an object let go is kept, marked dead, and never freed: a count wrong by one
-   then shows as a dead object touched (abort, or a test reading it), not as memory that still looks right. */
+/* Under ES_REF_COUNT an object let go is kept, its fields made 0xFF and its count ES_DEAD (ref.h ES_DISCARD). */
 #ifdef ES_REF_COUNT
-#define ES_DEAD 0xDEADDEADu
 static inline void *es_obj_retain(void *p) {
     if (p == (void *)ES_UNDEF) return p;
     if (((es_obj *)p)->rc == ES_DEAD) abort();
@@ -79,7 +77,12 @@ static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
     if (!o || o == ES_UNDEF) return;
     if (o->rc == ES_DEAD) abort();
-    if (--o->rc == 0) { ES_REF_FREED(); o->rc = ES_DEAD; if (o->d.drop) o->d.drop(o); }
+    if (--o->rc == 0) {
+        ES_REF_FREED();
+        o->rc = ES_DEAD;
+        if (o->d.drop) o->d.drop(o);
+        memset((unsigned char *)o + 16u, 0xFF, o->size - 16u);
+    }
 }
 #else
 static inline void *es_obj_retain(void *p) { if (p != (void *)ES_UNDEF) ((es_obj *)p)->rc++; return p; }

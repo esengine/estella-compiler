@@ -59,9 +59,18 @@ ES_ALLOC_FN es_list *es_list_new(uint32_t cap) {
     return l;
 }
 
-static inline es_list *es_list_retain(es_list *l) { l->rc++; return l; }
+static inline es_list *es_list_retain(es_list *l) { ES_LIVE(l->rc); l->rc++; return l; }
 static inline void es_list_release(es_list *l) {
-    if (l && --l->rc == 0) { ES_REF_FREED(); if (l->data) ES_FREE(l->data); if (l->props) ES_FREE(l->props); ES_FREE(l); }
+    if (l) ES_LIVE(l->rc);
+    if (l && --l->rc == 0) {
+        ES_REF_FREED();
+        if (l->data) ES_DISCARD(l->data, (size_t)l->cap * sizeof(double));
+        if (l->props) ES_DISCARD(l->props, (size_t)l->capprops * sizeof(es_prop));
+        ES_DISCARD(l, sizeof(es_list));
+#ifdef ES_REF_COUNT
+        l->rc = ES_DEAD;
+#endif
+    }
 }
 /* A statement's own array, released if the statement made it. */
 static inline void es_list_release_made(es_list *l) { es_list_release(l); }
