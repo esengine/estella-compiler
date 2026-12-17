@@ -85,3 +85,24 @@ export function bookLines(b: Book): number {
 export function makeBook(ws: string[]): Book {
     return { title: ws.length > 0 ? ws[0]! : '', lines: ws.slice(0) };
 }
+
+function touch(ws: string[]): number {
+    ws[0] = 'touched';
+    return 1;
+}
+
+/** A method of undefined throws when it is read: the argument that would write the array is never taken. */
+export function receiverFirst(ws: string[]): number {
+    const t: string = ws[9]!.substring(touch(ws));
+    return t.length + ws[1]!.indexOf('a', touch(ws));
+}
+
+function head(w: string): number {
+    return w.slice(0, 2).length;
+}
+
+/** A loop calling a function that may throw (a method of a string, in a module with arrays of strings): on one thread. */
+export function headsInLoop(ws: string[], out: Float64Array): number {
+    for (let i = 0; i < out.length; i++) out[i] = head('abc') + i;
+    return ws.length;
+}

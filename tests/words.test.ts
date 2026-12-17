@@ -36,10 +36,14 @@ describe('arrays of strings', () => {
         expect(r.compiled.slice(0, 5)).toEqual([]);
     });
 
+    it('runs no loop on threads that calls a function which may throw', () => {
+        expect(emitModuleC(lowered.fns, ['headsInLoop'], lowered.structs).source).not.toContain('omp parallel');
+    });
+
     it('tests a string for undefined only in a module with arrays of strings', () => {
-        expect(emitModuleC(lowered.fns, ['lengths'], lowered.structs).source).toContain('== ES_STR_UNDEF)');
+        expect(emitModuleC(lowered.fns, ['lengths'], lowered.structs).source).toContain('== ES_STR_UNDEF ?');
         const text = lowerModule([resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/text.ts')]);
-        expect(emitModuleC(text.fns, text.exports, text.structs).source).not.toContain('== ES_STR_UNDEF)');
+        expect(emitModuleC(text.fns, text.exports, text.structs).source).not.toContain('== ES_STR_UNDEF ?');
     });
 
     it('refuses a + that JS may add as numbers: a string that may be undefined against no string', () => {

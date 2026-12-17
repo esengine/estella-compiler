@@ -85,11 +85,17 @@ typedef struct es_str {
 /* What a module keeps beside its functions: what was thrown, and the strings any module may name.
    A module sharing the engine's memory holds no data of its own (its data would sit at an address the
    engine owns): its state is the block its loader puts above its stack, written by es_state_init. */
+/* Objects held by reference let go of are kept for the next of their size, up to ES_POOL_KEEP of each:
+   most a program lets go of it makes again (see objectRuntime). In 16-byte steps up to 256 bytes. */
+#define ES_POOL_CLASSES 16u
+#define ES_POOL_KEEP 1024u
 typedef struct es_state {
     int thrown;
     const char *thrown_field;
     es_str empty, t, f, undef, undefined_text;
     uint16_t units[18];
+    void *pool[ES_POOL_CLASSES];
+    uint32_t pooled[ES_POOL_CLASSES];
 } es_state;
 #ifdef ES_ENGINE_HEAP
 uintptr_t emscripten_stack_get_base(void);
@@ -97,12 +103,14 @@ uintptr_t emscripten_stack_get_base(void);
 static inline void es_state_runtime_init(void) {
     es_state *st = ES_STATE;
     uint16_t *u = st->units;
+    uint32_t i;
     /* Each unit stored as an immediate: a table of them would be data. */
     u[0] = 't'; u[1] = 'r'; u[2] = 'u'; u[3] = 'e';
     u[4] = 'f'; u[5] = 'a'; u[6] = 'l'; u[7] = 's'; u[8] = 'e';
     u[9] = 'u'; u[10] = 'n'; u[11] = 'd'; u[12] = 'e'; u[13] = 'f'; u[14] = 'i'; u[15] = 'n'; u[16] = 'e'; u[17] = 'd';
     st->thrown = 0;
     st->thrown_field = 0;
+    for (i = 0; i < ES_POOL_CLASSES; i++) { st->pool[i] = 0; st->pooled[i] = 0; }
     st->empty.rc = st->t.rc = st->f.rc = st->undef.rc = st->undefined_text.rc = ES_STR_IMMORTAL;
     st->empty.len = 0; st->empty.u = st->units;
     st->t.len = 4; st->t.u = st->units;
@@ -112,6 +120,8 @@ static inline void es_state_runtime_init(void) {
 }
 #define es_thrown (ES_STATE->thrown)
 #define es_thrown_field (ES_STATE->thrown_field)
+#define es_pool (ES_STATE->pool)
+#define es_pooled (ES_STATE->pooled)
 #define ES_STR_EMPTY (&ES_STATE->empty)
 #define ES_STR_TRUE (&ES_STATE->t)
 #define ES_STR_FALSE (&ES_STATE->f)
@@ -128,8 +138,12 @@ static ES_MAYBE_UNUSED const es_str es_str_undef_v = { ES_STR_IMMORTAL, 9, es_st
 static ES_MAYBE_UNUSED const es_str es_str_undefined_text_v = { ES_STR_IMMORTAL, 9, es_static_units + 9 };
 static ES_MAYBE_UNUSED int es_thrown_v = 0;
 static ES_MAYBE_UNUSED const char *es_thrown_field_v = "";
+static ES_MAYBE_UNUSED void *es_pool_v[ES_POOL_CLASSES];
+static ES_MAYBE_UNUSED uint32_t es_pooled_v[ES_POOL_CLASSES];
 #define es_thrown es_thrown_v
 #define es_thrown_field es_thrown_field_v
+#define es_pool es_pool_v
+#define es_pooled es_pooled_v
 #define ES_STR_EMPTY ((es_str *)(uintptr_t)&es_str_empty_v)
 #define ES_STR_TRUE ((es_str *)(uintptr_t)&es_str_true_v)
 #define ES_STR_FALSE ((es_str *)(uintptr_t)&es_str_false_v)
@@ -177,10 +191,19 @@ export function stringRuntime(): string {
 static inline es_str *es_str_real(es_str *s) { return s == ES_STR_UNDEF ? ES_STR_UNDEFINED_TEXT : s; }
 
 static inline es_str *es_retain(es_str *s) { if (s->rc != ES_STR_IMMORTAL) s->rc++; return s; }
+/* GCC, inlining this where s is one of the static strings, may not see that their count is immortal, and
+   warns of the free that test keeps it from: a free no static ever reaches. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wfree-nonheap-object"
+#endif
 static inline void es_release(es_str *s) {
     /* NULL is a field of an object not yet given its string. */
     if (s && s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_REF_FREED(); ES_FREE(s); }
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 /* A statement's own string, released if the statement made it. */
 static inline void es_release_made(es_str *s) { if (s) es_release(s); }
@@ -253,6 +276,21 @@ static inline es_str *es_num_str(double x) {
     if (x != x) return es_ascii("NaN", 3);
     if (x == 0.0) return es_ascii("0", 1);
     if (isinf(x)) return x > 0 ? es_ascii("Infinity", 8) : es_ascii("-Infinity", 9);
+    /* A whole number below 2^53 is written as its digits: JS takes no exponent below 1e21, and every one of
+       those digits is needed to read it back. No search for the fewest. */
+    if (x == trunc(x) && x > -9007199254740992.0 && x < 9007199254740992.0) {
+        uint64_t v = x < 0 ? (uint64_t)(-x) : (uint64_t)x, w;
+        uint32_t nd = 0, len, j;
+        es_str *s;
+        uint16_t *u;
+        for (w = v; w > 0; w /= 10u) nd++;
+        len = nd + (x < 0 ? 1u : 0u);
+        s = es_str_alloc(len);
+        u = es_units(s);
+        if (x < 0) u[0] = '-';
+        for (j = len; nd > 0; nd--, v /= 10u) u[--j] = (uint16_t)('0' + (unsigned)(v % 10u));
+        return s;
+    }
     m = x < 0 ? -x : x;
     for (p = 1; p <= 17; p++) {
         unsigned long long d = 0, lo = 1;

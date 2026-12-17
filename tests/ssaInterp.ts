@@ -114,6 +114,10 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                         ? { value: NaN, undef: true } : { value: v as number, undef: false });
                     break;
                 }
+                case 'defined':
+                    // A method of undefined throws when it is read, before the other arguments are taken.
+                    if (get(a[0]!).value === undefined) throw new TypeError(`Cannot read properties of undefined (reading '${inst.method}')`);
+                    break;
                 case 'oop': {
                     const o = get(a[0]!).value as unknown as Record<string, number>;
                     // JS's own TypeError for a field of undefined, a value written evaluated first.

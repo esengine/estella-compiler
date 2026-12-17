@@ -29,8 +29,9 @@ export function objectRuntime(): string {
 /* ---------------------------------------------------------------------------
    Objects held by reference: a count, then each field in eight bytes.
    --------------------------------------------------------------------------- */
-/* The head: the count, and what lets go of what the fields hold (NULL when they hold only numbers). */
-typedef struct es_obj { uint64_t rc; union { void (*drop)(void *); uint64_t pad; } d; } es_obj;
+/* The head: the count, the bytes the object takes (which pool it goes back to), and what lets go of what the
+   fields hold (NULL when they hold only numbers); while pooled, the next object of its size. */
+typedef struct es_obj { uint32_t rc; uint32_t size; union { void (*drop)(void *); void *next; uint64_t pad; } d; } es_obj;
 
 /* undefined: an address no allocation gives (in the null page), compared and never read, written, counted or freed.
    Not an object of the module's: a module sharing the engine's memory holds none. */
@@ -39,18 +40,39 @@ typedef struct es_obj { uint64_t rc; union { void (*drop)(void *); uint64_t pad;
 /* What was thrown, if anything (es_thrown, in the module's state): 1 a field read of undefined, 2 a field written; and which field. */
 static inline void es_throw(int kind, const char *field) { es_thrown = kind; es_thrown_field = field; }
 
+/* A new object of size bytes, zeroed, its count 1: one of its size let go of before, when one is kept. */
 ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *)) {
-    es_obj *o = (es_obj *)es_alloc(size);
+    uint32_t k = (uint32_t)((size + 15u) >> 4);
+    es_obj *o;
+    if (k >= 1u && k <= ES_POOL_CLASSES && es_pooled[k - 1u] > 0u) {
+        o = (es_obj *)es_pool[k - 1u];
+        es_pool[k - 1u] = o->d.next;
+        es_pooled[k - 1u]--;
+    } else {
+        o = (es_obj *)es_alloc(k <= ES_POOL_CLASSES ? (size_t)k << 4 : size);
+    }
     memset(o, 0, size);
     o->rc = 1;
+    o->size = (uint32_t)size;
     o->d.drop = drop;
     ES_REF_MADE();
     return o;
 }
+/* An object nothing holds: kept for the next of its size, or freed when as many are kept already. */
+static inline void es_obj_free(es_obj *o) {
+    uint32_t k = (o->size + 15u) >> 4;
+    if (k >= 1u && k <= ES_POOL_CLASSES && es_pooled[k - 1u] < ES_POOL_KEEP) {
+        o->d.next = es_pool[k - 1u];
+        es_pool[k - 1u] = o;
+        es_pooled[k - 1u]++;
+        return;
+    }
+    ES_FREE(o);
+}
 /* Under ES_REF_COUNT an object let go is kept, marked dead, and never freed: a count wrong by one
    then shows as a dead object touched (abort, or a test reading it), not as memory that still looks right. */
 #ifdef ES_REF_COUNT
-#define ES_DEAD ((uint64_t)0xDEADDEADDEADDEADull)
+#define ES_DEAD 0xDEADDEADu
 static inline void *es_obj_retain(void *p) {
     if (p == (void *)ES_UNDEF) return p;
     if (((es_obj *)p)->rc == ES_DEAD) abort();
@@ -67,7 +89,7 @@ static inline void es_obj_release(void *p) {
 static inline void *es_obj_retain(void *p) { if (p != (void *)ES_UNDEF) ((es_obj *)p)->rc++; return p; }
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
-    if (o && o != ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o); ES_FREE(o); }
+    if (o && o != ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o); es_obj_free(o); }
 }
 #endif
 /* A statement's own object, released if the statement made it. */

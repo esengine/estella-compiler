@@ -131,45 +131,6 @@ export function parallelLoop(
     return { v, op: c.op, bound: c.r, writes, reads, privates: new Set([v, ...lets]), nested };
 }
 
-/**
- * The functions that write nothing a caller could see — no array element, no
- * field of an object they were given — and call only such functions.
- */
-export function pureFunctions(fns: ReadonlyMap<string, { readonly body: readonly Stmt[] }>): Set<string> {
-    const writes = (list: readonly Stmt[]): boolean => list.some((st) => st.s === 'store'
-        || (st.s === 'assign' && st.target.p === 'field')
-        || (st.s === 'if' && (writes(st.then) || writes(st.otherwise)))
-        || ((st.s === 'while' || st.s === 'rowLoop') && writes(st.body)));
-    const callees = (f: { readonly body: readonly Stmt[] }): string[] => {
-        const out: string[] = [];
-        JSON.stringify(f.body, (_k, v: unknown) => {
-            const c = v as { e?: string; target?: { k: string; name?: string } } | null;
-            if (c && c.e === 'call' && c.target?.k === 'fn') out.push(c.target.name!);
-            return v;
-        });
-        return out;
-    };
-    // An array changed in place is a write too: `xs.push(v)`, as a statement or inside a value; and a field of
-    // an object read or written, which may throw: no thread may throw.
-    const changesArray = (f: { readonly body: readonly Stmt[] }): boolean => {
-        let found = false;
-        JSON.stringify(f.body, (_k, v: unknown) => {
-            const c = v as { e?: string; op?: string } | null;
-            if (c && ((c.e === 'lop' && ['set', 'setLength', 'push', 'pop', 'fill'].includes(c.op!)) || (c.e === 'oop' && c.op !== 'same' && c.op !== 'isUndefined'))) found = true;
-            return v;
-        });
-        return found;
-    };
-    const pure = new Set([...fns].filter(([, f]) => !writes(f.body) && !changesArray(f)).map(([n]) => n));
-    for (let changed = true; changed;) {
-        changed = false;
-        for (const n of [...pure]) {
-            if (callees(fns.get(n)!).some((c) => !pure.has(c))) { pure.delete(n); changed = true; }
-        }
-    }
-    return pure;
-}
-
 /** A row loop whose rows are independent, and what its body needs carried in. */
 export interface ParallelRows {
     /** The locals each row has its own of: every one declared in the body. */

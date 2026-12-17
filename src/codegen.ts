@@ -29,7 +29,8 @@
  */
 import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
 import { countedLoop, movedLocals, offsetOf, shadowLoop, stepOf } from './loops';
-import { parallelLoop, parallelRows, pureFunctions, type ParallelLoop } from './parallel';
+import { parallelLoop, parallelRows, type ParallelLoop } from './parallel';
+import { moduleEffects } from './effects';
 import { moduleFacts, wholeRange, type FnFacts, type Speculation } from './facts';
 import { GUARD_BOUND, type Range } from './ranges';
 import { STRING_DECLS, STRING_EXPORTS, refRuntime, stringRuntime } from './strings';
@@ -43,7 +44,7 @@ import {
     type AbiHandshake, type AbiLayout, type FieldOffsets, type Leaf, type SysPlan,
 } from './abi';
 import {
-    BOOL, F64, type CallSite,
+    BOOL, F64, STR_RECEIVER_OPS, type CallSite,
     type CompShape, type EirFn, type EirModule, type EirSystem, type EirType, type Expr, type Local,
     type ArrayElem, type BitOp, type ListOp, type LeafEnc, type StructDef, type MathFn, type Place, type Stmt, type StrOp,
 } from './eir';
@@ -302,7 +303,9 @@ static inline double es_rem(double a, double b) {
    the definition, and turned signed by arithmetic rather than by a cast.
    --------------------------------------------------------------------------- */
 static inline uint32_t es_u32(double x) {
-    if (x >= 0.0 && x < 4294967296.0) return (uint32_t)x;
+    /* Below 2^63 either way, the int64 truncation's low 32 bits are ToUint32's answer, negatives included:
+       two's complement is the same arithmetic modulo 2^32. One instruction where fmod was a call. */
+    if (x > -9223372036854775808.0 && x < 9223372036854775808.0) return (uint32_t)(uint64_t)(int64_t)x;
     if (!isfinite(x)) return 0u;
     double m = fmod(trunc(x), 4294967296.0);
     if (m < 0.0) m += 4294967296.0;
@@ -658,8 +661,6 @@ function repr(t: EirType): Repr {
 }
 
 /** The string operations on a receiver, `s.length`, `s.slice(…)`: of undefined each throws. */
-const RECEIVES: ReadonlySet<StrOp> = new Set<StrOp>(['length', 'charCodeAt', 'charAt', 'slice', 'substring', 'indexOf', 'lastIndexOf',
-    'includes', 'startsWith', 'endsWith']);
 
 /** The array operations that change the array they are given. */
 const MUTATES: ReadonlySet<ListOp> = new Set<ListOp>(['set', 'setLength', 'push', 'pop', 'fill']);
@@ -1231,13 +1232,16 @@ class Emitter {
 
     /** A string operation's arguments in order: strings borrowed, numbers as doubles, booleans as ints. */
     private strArgs(e: Expr & { e: 'strop' }): { pre: string[]; vals: string[] } {
-        const r = this.ordered(e.args, (c, x) => (x.type.k === 'string' ? c : x.type.k === 'bool' ? coerce(c, x.type, BOOL) : coerce(c, x.type, F64)));
-        // A method of undefined (an array's element that is not there) throws, where the module has such elements.
-        if (this.undefStrings && RECEIVES.has(e.op)) {
-            const v = `es_u${this.counters++}`;
-            r.vals[0] = `({ es_str *${v} = ${r.vals[0]}; if (${v} == ES_STR_UNDEF) { es_throw(1, ${JSON.stringify(e.op)}); goto ${this.throwTo()}; } ${v}; })`;
-        }
-        return r;
+        const show = (c: string, x: Expr): string => (x.type.k === 'string' ? c : x.type.k === 'bool' ? coerce(c, x.type, BOOL) : coerce(c, x.type, F64));
+        // A method of undefined (an array's element that is not there) throws when it is read, before any argument
+        // is taken (STR_RECEIVER_OPS), where the module has such elements: the receiver is held and tested first,
+        // the rest taken after it by C's comma.
+        if (!this.undefStrings || !STR_RECEIVER_OPS.has(e.op)) return this.ordered(e.args, show);
+        const v = `es_u${this.counters++}`;
+        this.decls.push(`es_str *${v} = NULL;`);
+        const test = `(void)(${v} = ${this.expr(e.args[0]!)}, ${v} == ES_STR_UNDEF ? (es_throw(1, ${JSON.stringify(e.op)}), ({ goto ${this.throwTo()}; 0; })) : 0)`;
+        const rest = this.ordered(e.args.slice(1), show);
+        return { pre: [test, ...rest.pre], vals: [v, ...rest.vals] };
     }
 
     /** A string operation that answers a number or a boolean. */
@@ -2738,29 +2742,6 @@ function moduleState(literals: ReadonlyMap<string, string>): string[] {
     ];
 }
 
-/** The functions that may throw: a field of an object read or written, or a call to one that may. */
-function throwingFunctions(fns: ReadonlyMap<string, EirFn>, undefStrings: boolean): Set<string> {
-    const own = (f: EirFn): { fields: boolean; calls: string[] } => {
-        let fields = false;
-        const calls: string[] = [];
-        JSON.stringify(f.body, (_k, v: unknown) => {
-            const c = v as { e?: string; op?: string; target?: { k: string; name?: string } } | null;
-            if (c && c.e === 'oop' && c.op !== 'same' && c.op !== 'isUndefined') fields = true;
-            if (c && undefStrings && c.e === 'strop' && RECEIVES.has(c.op as StrOp)) fields = true;
-            if (c && c.e === 'call' && c.target?.k === 'fn') calls.push(c.target.name!);
-            return v;
-        });
-        return { fields, calls };
-    };
-    const of = new Map([...fns].map(([n, f]) => [n, own(f)]));
-    const out = new Set([...of].filter(([, o]) => o.fields).map(([n]) => n));
-    for (let grew = true; grew;) {
-        grew = false;
-        for (const [n, o] of of) if (!out.has(n) && o.calls.some((c) => out.has(c))) { out.add(n); grew = true; }
-    }
-    return out;
-}
-
 /** The functions `roots` call, transitively, the roots included, in a stable order. */
 function reachableFns(fns: ReadonlyMap<string, EirFn>, roots: readonly string[]): EirFn[] {
     const seen = new Set<string>();
@@ -2802,7 +2783,6 @@ export function emitModuleC(
         const offsets = new Map<string, number>();
         // What the range analysis proves decides int64 locals and untested accesses.
         const facts = moduleFacts(fns);
-        const pure = pureFunctions(fns);
         // What the module holds: its functions, and the shapes held by reference, whose fields may be arrays.
         const boxedDefs = [...structs.values()].filter((d) => d.boxed);
         const shown = JSON.stringify([reached, boxedDefs]);
@@ -2812,7 +2792,10 @@ export function emitModuleC(
         const stringLists = shown.includes('"k":"list","elem":{"k":"string"');
         const objects = objectLists || shown.includes('"k":"obj"');
         const counted = strings || lists || objects;
-        const throwers = throwingFunctions(fns, stringLists);
+        // What each function may write or throw (effects.ts): the order of operands, the tests after calls, threads.
+        const effects = moduleEffects(fns, stringLists);
+        const pure = effects.pure;
+        const throwers = effects.throws;
         const literals = new Map<string, string>();
         const bodies = reached.map((f) => {
             const e = new Emitter(layout, offsets, null);
@@ -2858,10 +2841,10 @@ export function emitModuleC(
             ...(lists ? ['', LIST_EXPORTS] : []),
             ...(objects || stringLists ? ['', objectExports(boxedDefs.map((d) => (d.fields.some(([, t]) => isRef(t)) ? `es_drop_${d.name}` : null)))] : []),
             // An array put in an object's field, counted by it.
-            ...(objects && strings ? ['ES_EXPORT void es_obj_put_str(void *o, uint32_t k, es_str *v) { es_str **at = (es_str **)((unsigned char *)o + 16u + 8u * k); es_str *old = *at; *at = es_retain(v); es_release(old); }'] : []),
-            ...(objects && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v) { es_list **at = (es_list **)((unsigned char *)o + 16u + 8u * k); es_list *old = *at; *at = es_list_retain(v); es_list_release(old); }'] : []),
-            ...(objects && stringLists ? ['ES_EXPORT void es_obj_put_slist(void *o, uint32_t k, es_slist *v) { es_slist **at = (es_slist **)((unsigned char *)o + 16u + 8u * k); es_slist *old = *at; *at = es_slist_retain(v); es_slist_release(old); }'] : []),
-            ...(objects && objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v) { es_olist **at = (es_olist **)((unsigned char *)o + 16u + 8u * k); es_olist *old = *at; *at = es_olist_retain(v); es_olist_release(old); }'] : []),
+            ...((objects || stringLists) && strings ? ['ES_EXPORT void es_obj_put_str(void *o, uint32_t k, es_str *v) { es_str **at = (es_str **)((unsigned char *)o + 16u + 8u * k); es_str *old = *at; *at = es_retain(v); es_release(old); }'] : []),
+            ...((objects || stringLists) && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v) { es_list **at = (es_list **)((unsigned char *)o + 16u + 8u * k); es_list *old = *at; *at = es_list_retain(v); es_list_release(old); }'] : []),
+            ...(stringLists ? ['ES_EXPORT void es_obj_put_slist(void *o, uint32_t k, es_slist *v) { es_slist **at = (es_slist **)((unsigned char *)o + 16u + 8u * k); es_slist *old = *at; *at = es_slist_retain(v); es_slist_release(old); }'] : []),
+            ...(objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v) { es_olist **at = (es_olist **)((unsigned char *)o + 16u + 8u * k); es_olist *old = *at; *at = es_olist_retain(v); es_olist_release(old); }'] : []),
             ...(objectLists ? ['', OBJECT_LIST_EXPORTS] : []),
             ...(stringLists ? ['', STRING_LIST_EXPORTS] : []),
             '',
@@ -2875,10 +2858,10 @@ export function emitModuleC(
             ...(lists ? [LIST_DECLS] : []),
             ...(objects || stringLists ? [OBJECT_DECLS] : []),
             ...(stringLists ? [STRING_LIST_DECLS] : []),
-            ...(objects && strings ? ['ES_EXPORT void es_obj_put_str(void *o, uint32_t k, es_str *v);'] : []),
-            ...(objects && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v);'] : []),
-            ...(objects && stringLists ? ['ES_EXPORT void es_obj_put_slist(void *o, uint32_t k, es_slist *v);'] : []),
-            ...(objects && objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v);'] : []),
+            ...((objects || stringLists) && strings ? ['ES_EXPORT void es_obj_put_str(void *o, uint32_t k, es_str *v);'] : []),
+            ...((objects || stringLists) && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v);'] : []),
+            ...(stringLists ? ['ES_EXPORT void es_obj_put_slist(void *o, uint32_t k, es_slist *v);'] : []),
+            ...(objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v);'] : []),
             ...(objectLists ? [OBJECT_LIST_DECLS] : []),
             ...exported.map((x) => `${x.head};`),
             '',

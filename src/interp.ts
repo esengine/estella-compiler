@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { STR_RECEIVER_OPS, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -133,7 +133,14 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         }
         case 'len': return (readPlace(e.arr, frame, host, owners) as ArrayLike<number>).length;
         case 'text': return e.value as unknown as number;
-        case 'strop': return textOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as number;
+        case 'strop': {
+            if (!STR_RECEIVER_OPS.has(e.op)) return textOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as number;
+            // A method of undefined throws when it is read: after the receiver, before the other arguments.
+            const receiver = evalExpr(e.args[0]!, frame, fns, host, owners) as unknown;
+            if (receiver === undefined && STR_RECEIVER_OPS.has(e.op)) throw new TypeError(`Cannot read properties of undefined (reading '${e.op}')`);
+            const rest = e.args.slice(1).map((a) => evalExpr(a, frame, fns, host, owners) as unknown);
+            return textOp(e.op, [receiver, ...rest]) as number;
+        }
         case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64') as number;
         case 'oop': {
             const a = e.args.map((x) => evalExpr(x, frame, fns, host, owners) as unknown);

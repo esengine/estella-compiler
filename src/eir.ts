@@ -205,6 +205,15 @@ export type StrOp =
     /** (string) -> boolean: `s === undefined`, an array's element that was not there */
     | 'isUndefined';
 
+/**
+ * The string operations that are a method of their first argument (`s.slice(…)`, `s.length`). Of undefined (an
+ * array's element that was not there) each throws a TypeError, and does so as JS does: when the method is read, so
+ * after the receiver and before any other argument is evaluated. Every backend takes this order from here.
+ */
+export const STR_RECEIVER_OPS: ReadonlySet<StrOp> = new Set<StrOp>([
+    'length', 'charCodeAt', 'charAt', 'slice', 'substring', 'indexOf', 'lastIndexOf', 'includes', 'startsWith', 'endsWith',
+]);
+
 /** One component a query asks for, and whether the system may write it. */
 export interface QueryArg {
     readonly comp: string;

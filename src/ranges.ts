@@ -409,7 +409,7 @@ export function analyzeRanges(
             case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
             // A field of an object kept in arrays is a number or a boolean: undefined is never stored in one (undefinedList).
             case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : i.fn === 'get' && i.type.k === 'string' ? { ...NONE, undef: strings } : NONE;
-            case 'store': case 'setField': return NONE;
+            case 'store': case 'setField': case 'defined': return NONE;
             case 'pi': {
                 const c = f.values[i.cond]!;
                 if (c.op !== 'bin') return a[0]!;

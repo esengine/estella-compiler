@@ -14,7 +14,8 @@
  *
  *          The analyses read this; the C is still emitted from the EIR.
  */
-import type { ArrayElem, BinOp, EirFn, EirType, Expr, MathFn, Place, Stmt, StrOp, ListOp, ObjOp } from './eir';
+import { STR_RECEIVER_OPS, type ArrayElem, type BinOp, type EirFn, type EirType, type Expr, type MathFn, type Place, type Stmt,
+    type StrOp, type ListOp, type ObjOp } from './eir';
 
 export type ValueId = number;
 
@@ -37,7 +38,9 @@ export type SsaOp =
     | { readonly op: 'text'; readonly value: string; readonly args: readonly ValueId[] }
     | { readonly op: 'strop'; readonly fn: StrOp; readonly args: readonly ValueId[] }
     | { readonly op: 'lop'; readonly fn: ListOp; readonly args: readonly ValueId[] }
-    | { readonly op: 'oop'; readonly fn: ObjOp; readonly field: string; readonly args: readonly ValueId[] };
+    | { readonly op: 'oop'; readonly fn: ObjOp; readonly field: string; readonly args: readonly ValueId[] }
+    /** args[0], the receiver of a method named `method`, read: undefined throws here, before the other arguments. */
+    | { readonly op: 'defined'; readonly method: string; readonly args: readonly ValueId[] };
 
 export type SsaInst = SsaOp & { readonly id: ValueId; readonly type: EirType; readonly block: number };
 
@@ -79,6 +82,7 @@ function note<K>(m: Map<K, ValueId[]>, k: K, v: ValueId): void {
 }
 
 const BOOL: EirType = { k: 'bool' };
+const VOID: EirType = { k: 'void' };
 const F64: EirType = { k: 'f64' };
 const COMPARISONS: ReadonlySet<BinOp> = new Set<BinOp>(['<', '<=', '>', '>=', '==', '!=']);
 
@@ -275,8 +279,12 @@ class Builder {
             case 'len': return this.emit({ op: 'len', args: [this.place(e.arr)] }, e.type);
             case 'text': return this.emit({ op: 'text', value: e.value, args: [] }, e.type);
             case 'strop': {
-                // Every argument, in order: none of them is skipped, as JS skips none.
-                const args = e.args.map((a) => this.expr(a));
+                // Every argument, in order: none of them is skipped, as JS skips none. A method's receiver is tested
+                // as it is read, before the rest are taken (STR_RECEIVER_OPS).
+                if (!STR_RECEIVER_OPS.has(e.op)) return this.emit({ op: 'strop', fn: e.op, args: e.args.map((a) => this.expr(a)) }, e.type);
+                const receiver = this.expr(e.args[0]!);
+                this.emit({ op: 'defined', method: e.op, args: [receiver] }, VOID);
+                const args = [receiver, ...e.args.slice(1).map((a) => this.expr(a))];
                 return this.emit({ op: 'strop', fn: e.op, args }, e.type);
             }
             case 'lop': {

@@ -68,9 +68,13 @@ export function findHostCC(): string | null {
  * What GCC needs beyond CFLAGS: its range reasoning (GCC 16.1, MinGW-w64) bounds
  * a factor on the false side of `x * y > c` as if a NaN factor could not make
  * the product NaN, and folds later code wrongly. tests/gcc-ranges.test.ts shows it.
+ * At CFLAGS' -O2 (and -O3) the pass that does it is VRP; at -O1, which nothing
+ * here builds at, the dominator pass does the same, and -fno-tree-dominator-opts
+ * would be needed too. That pass is worth keeping: without it, code over objects
+ * held by reference ran half again as long.
  */
 export const GCC_FLAGS: readonly string[] = [
-    '-fno-tree-vrp', '-fno-tree-dominator-opts',
+    '-fno-tree-vrp',
     // GCC's -O2 vectorises only loops needing no runtime test; clang's -O2, as
     // this, any that pays. Lane by lane, each element is the same number.
     '-fvect-cost-model=dynamic',

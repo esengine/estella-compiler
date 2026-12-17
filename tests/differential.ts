@@ -498,7 +498,7 @@ export function codec(
     static int pend_ob[1024], pend_field[1024], pend_to[1024];
     static char pend_kind[1024];
     static int npend;
-    static void mktable(char *s) {
+    static __attribute__((unused)) void mktable(char *s) {
         char *p = strchr(s, ',');
         int count = atoi(p + 1), i, j;
         nob = 0;
@@ -534,7 +534,7 @@ ${refs.strings ? `                else if (p[1] == 't') {
     static void *arr[256];
     static char arrkind[256];
     static int narr;
-    static void mkarrays(char *s) {
+    static __attribute__((unused)) void mkarrays(char *s) {
         char *p = strchr(s, ',');
         int count = atoi(p + 1), i;
         narr = 0;
@@ -578,7 +578,7 @@ ${refs.lists ? `            else if (arrkind[pend_to[i]] == 'n') es_obj_put_list
 ` : ''}${refs.stringLists ? `            else if (arrkind[pend_to[i]] == 's') es_obj_put_slist(o, (uint32_t)pend_field[i], (es_slist *)arr[pend_to[i]]);
 ` : ''}        }
     }
-    static void droptables(void) {
+    static __attribute__((unused)) void droptables(void) {
         int j;
         for (j = 0; j < narr; j++) {
 ${refs.lists ? `            if (arrkind[j] == 'n') es_list_drop((es_list *)arr[j]);
@@ -607,7 +607,7 @@ ${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(
 ` : ''}`).join('')}${boxed.map((def) => `    static void show_${def.name}(es_s_${def.name} *o) {
         int k;
         if ((void *)o == es_undefined()) { printf("u"); return; }
-        if (((es_obj *)o)->rc == 0xDEADDEADDEADDEADull) { printf("dead"); return; }
+        if (((es_obj *)o)->rc == 0xDEADDEADu) { printf("dead"); return; }
         k = seen_in(seen, &nseen, o);
         if (k >= 0) { printf("#%d", k); return; }
         printf("#%d{", -1 - k);
