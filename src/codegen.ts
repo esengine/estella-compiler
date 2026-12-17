@@ -31,7 +31,8 @@ import { engine, withAnyEngine, type EngineExactCoefficients } from './engine';
 import { countedLoop, movedLocals, offsetOf, shadowLoop, stepOf } from './loops';
 import { parallelLoop, parallelRows, type ParallelLoop } from './parallel';
 import { moduleEffects } from './effects';
-import { moduleFacts, wholeRange, type FnFacts, type Speculation } from './facts';
+import { C_TYPE, Reprs, wholeConst, type Repr as NumRepr } from './reprs';
+import { moduleFacts, type FnFacts, type Speculation } from './facts';
 import { GUARD_BOUND, type Range } from './ranges';
 import {
     EXPORT_MACRO, LIST_DECLS, LIST_EXPORTS, listRuntime, mathRuntime, num, OBJECT_DECLS, objectExports, OBJECT_LIST_DECLS,
@@ -637,38 +638,91 @@ class Emitter {
         return this.spec?.speculated.has(id) && this.intLocal(id) ? `${cName(l)}_s` : cName(l);
     }
 
-    /**
-     * `e` as an int64 expression, or null. Whole-number constants, int64 locals,
-     * and + - * of those whose result the analysis keeps a whole number within
-     * 2^53, never -0: there the int64 and the double are the same number.
-     */
+    /** Each numeric expression's representation (reprs.ts), as this copy holds its locals; made again when that changes. */
+    private reprsFor: { view: unknown; moved: unknown; spec: unknown; reprs: Reprs } | null = null;
+    private get reprs(): Reprs {
+        const at = this.reprsFor;
+        if (at && at.view === this.view && at.moved === this.moved && at.spec === this.spec) return at.reprs;
+        const reprs = new Reprs({
+            range: (e) => this.view?.range(e) ?? null,
+            local: (id) => (this.intLocal(id) ? 'i64' : 'f64'),
+            effects: (e) => this.writes(e),
+        });
+        this.reprsFor = { view: this.view, moved: this.moved, spec: this.spec, reprs };
+        return reprs;
+    }
+
+    /** `e` as an int64, when it is computed as an integer (reprs.ts); null for a double. */
     private intExpr(e: Expr): string | null {
-        if (e.e === 'const') {
-            const v = e.value;
-            return typeof v === 'number' && Number.isInteger(v) && Math.abs(v) <= 2 ** 53 && !Object.is(v, -0) ? `${v}LL` : null;
-        }
-        if (e.e === 'read') return e.place.p === 'local' && this.intLocal(e.place.id) ? this.lname(e.place.id) : null;
-        if (e.e === 'len') return `es_len64(${this.arrayOf(e.arr).name}_len)`;
-        const r = this.view?.range(e);
-        if (!r || !wholeRange(r)) return null;
-        if (e.e === 'neg') {
-            const v = this.intExpr(e.v);
-            return v ? `(-${v})` : null;
-        }
-        if (e.e === 'bin' && (e.op === '+' || e.op === '-' || e.op === '*')) {
-            // A product's range may be one a guard assumed: its factors must bound it.
-            if (e.op === '*') {
-                const small = (x: Expr): boolean => {
-                    const xr = this.view?.range(x);
-                    return !!xr && xr.lo >= -(2 ** 26) && xr.hi <= 2 ** 26;
-                };
-                if (!small(e.l) || !small(e.r)) return null;
+        return this.reprs.int(e) ? this.as(e, 'i64') : null;
+    }
+
+    /** `e` in representation `to`, from its own: exact, so `to` must hold every value it has (reprs.ts says which do). */
+    private as(e: Expr, to: NumRepr): string {
+        const r = this.reprs.of(e);
+        if (to === 'f64') return coerce(this.expr(e), e.type, F64);
+        if (r === 'f64') return `((${C_TYPE[to]})${coerce(this.expr(e), e.type, F64)})`;
+        if (e.e === 'const') return to === 'i64' ? `${e.value as number}LL` : `${e.value as number}`;
+        const c = this.intC(e, r);
+        if (r === to) return c;
+        // Widening only (reprs.ts never asks an int64 for 32 bits exactly), through es_w64: see there.
+        if (to !== 'i64') throw new Error(`codegen: ${r} asked for as ${to}`);
+        return `es_w64(${c})`;
+    }
+
+    /** `e`'s 32 bits, as ToUint32 takes them: a cast of an integer, es_u32 of a double. */
+    private u32(e: Expr): string {
+        if (e.e === 'const' && typeof e.value === 'number' && wholeConst(e.value)) return `${e.value >>> 0}u`;
+        const r = this.reprs.of(e);
+        return r === 'f64' ? `es_u32(${coerce(this.expr(e), e.type, F64)})` : r === 'u32' ? this.intC(e, r) : `((uint32_t)${this.intC(e, r)})`;
+    }
+
+    /** `e`, computed as an integer in `r`, its own representation. */
+    private intC(e: Expr, r: NumRepr): string {
+        switch (e.e) {
+            case 'const': return `${e.value as number}LL`;
+            case 'read': {
+                const id = (e.place as Place & { p: 'local' }).id;
+                return this.heldShadow(id) ?? this.lname(id);
             }
-            const l = this.intExpr(e.l);
-            const rr = l ? this.intExpr(e.r) : null;
-            return l && rr ? `(${l} ${e.op} ${rr})` : null;
+            case 'len': return `es_len64(${this.arrayOf(e.arr).name}_len)`;
+            case 'neg': return `(-${this.as(e.v, 'i64')})`;
+            case 'bin': {
+                const bit = BIT_C[e.op as BitOp];
+                if (!bit) return `(${this.as(e.l, 'i64')} ${e.op} ${this.as(e.r, 'i64')})`;
+                if (this.writes(e.l) || this.writes(e.r)) {
+                    const { pre, vals: [l, rr] } = this.ordered([e.l, e.r], (c, x) => `es_u32(${coerce(c, x.type, F64)})`);
+                    return Emitter.seq(pre, `${bit}(${l}, ${rr})`);
+                }
+                return `${bit}(${this.u32(e.l)}, ${this.u32(e.r)})`;
+            }
+            case 'call': {
+                if (e.target.k !== 'math') break;
+                const fn = MATH_C[e.target.fn];
+                if (e.args.some((x) => this.writes(x))) {
+                    const { pre, vals } = this.ordered(e.args, (c, x) => `es_u32(${coerce(c, x.type, F64)})`);
+                    return Emitter.seq(pre, `${fn}(${vals.join(', ')})`);
+                }
+                return `${fn}(${e.args.map((x) => this.u32(x)).join(', ')})`;
+            }
+            default: break;
         }
-        return null;
+        throw new Error(`codegen: '${e.e}' is computed as ${r}, which nothing here writes`);
+    }
+
+    /** An integer `e` as the double JS has: a whole-number literal as itself. */
+    private intToDouble(e: Expr, r: NumRepr): string {
+        if (e.e === 'const') return num(e.value as number);
+        const c = this.intC(e, r);
+        return r === 'i64' ? `es_i2d(${c})` : `((double)${c})`;
+    }
+
+    /**
+     * A temp's C name: `es`, a letter for its kind, a number. Apart from the runtime's names, which all start
+     * `es_`, and from a local's, which all end `_` and its id: a temp `es_u32` once called es_u32() away.
+     */
+    private temp(kind: string): string {
+        return `es${kind}${this.counters++}`;
     }
 
     /** A literal's static object. */
@@ -685,7 +739,7 @@ class Emitter {
      * not taken) and in JS's order; NULL until then, and released if made.
      */
     private tempOwned(owned: string, type: EirType): string {
-        const t = `es_s${this.counters++}`;
+        const t = this.temp('s');
         this.decls.push(`${cType(type)}${t} = NULL;`);
         this.temps.push([t, refFns(type).made]);
         this.scopeTemps.push([t, refFns(type).made]);
@@ -702,7 +756,7 @@ class Emitter {
 
     /** `o`, an object of type `t`, tested first: undefined throws (`kind` 1 a read, 2 a write of `field`). */
     private defined(o: string, t: EirType, kind: 1 | 2, field: string): string {
-        const v = `es_o${this.counters++}`;
+        const v = this.temp('o');
         return `({ ${cType(t)}${v} = ${o}; if ((void *)${v} == (void *)ES_UNDEF) { es_throw(${kind}, ${JSON.stringify(field)}); goto ${this.throwTo()}; } ${v}; })`;
     }
 
@@ -710,7 +764,7 @@ class Emitter {
     private thrown(c: string, name: string, ret: EirType): string {
         if (!this.throwers.has(name)) return c;
         if (ret.k === 'void' || ret.k === 'struct') return `({ ${c}; if (es_thrown) goto ${this.throwTo()}; })`;
-        const r = `es_r${this.counters++}`;
+        const r = this.temp('r');
         return `({ ${decl(cType(ret), r)} = ${c}; if (es_thrown) goto ${this.throwTo()}; ${r}; })`;
     }
 
@@ -753,7 +807,7 @@ class Emitter {
         if (!parts.some((p) => this.writes(p))) return { pre, vals: parts.map((p, k) => show(this.expr(p), p, k)) };
         const vals = parts.map((p, k) => {
             if (k === parts.length - 1 || this.stable(p) || p.type.k === 'array' || p.type.k === 'struct') return show(this.expr(p), p, k);
-            const h = `es_h${this.counters++}`;
+            const h = this.temp('h');
             this.decls.push(isRef(p.type) ? `${cType(p.type)}${h} = NULL;` : `${decl(cType(p.type), h)} = 0;`);
             pre.push(`${h} = ${this.expr(p)}`);
             return show(h, p, k);
@@ -829,9 +883,9 @@ class Emitter {
     private refFieldSet(e: Expr & { e: 'oop' }): string {
         const [o, v] = [e.args[0]!, e.args[1]!];
         const { pre, vals: [oc, vc] } = this.ordered(e.args, (c) => c);
-        const t = `es_o${this.counters++}`;
-        const val = `es_w${this.counters++}`;
-        const old = `es_w${this.counters++}`;
+        const t = this.temp('o');
+        const val = this.temp('w');
+        const old = this.temp('w');
         const f = refFns(v.type);
         return Emitter.seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${cType(v.type)}${val} = ${vc}; ${cType(v.type)}${old}; `
             + `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } `
@@ -860,8 +914,8 @@ class Emitter {
             ? { pre: [], vals: [`((${cType(o.type)})${this.listValue(o)})`, coerce(this.expr(v), v.type, want)] }
             : this.ordered(e.args, (c, x) => (x === v ? coerce(c, x.type, want) : c));
         // The value first, as JS takes it before it finds no object to write it to.
-        const t = `es_o${this.counters++}`;
-        const val = `es_w${this.counters++}`;
+        const t = this.temp('o');
+        const val = this.temp('w');
         return Emitter.seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${decl(cType(want), val)} = ${vc}; `
             + `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } ${t}->${cField(e.field)} = ${val}; })`);
     }
@@ -906,7 +960,7 @@ class Emitter {
                     if (a.length === 2) return `${L('push')}(${a[0]}, ${a[1]})`;
                     if (a.length === 1) return `${L('length')}(${a[0]})`;
                     // Every value taken before any is pushed, as JS takes them, into the statement's own array.
-                    const v = `es_v${this.counters++}`;
+                    const v = this.temp('v');
                     const k = e.args[1]!.type.k;
                     this.decls.push(`${k === 'obj' ? 'es_obj *' : k === 'string' ? 'es_str *' : 'double '}${v}[${a.length - 1}] = { 0 };`);
                     return `(${a.slice(1).map((x, k) => `${v}[${k}] = ${x}`).join(', ')}, ${L('push_n')}(${a[0]}, ${v}, ${a.length - 1}u))`;
@@ -929,7 +983,7 @@ class Emitter {
         // is taken (STR_RECEIVER_OPS), where the module has such elements: the receiver is held and tested first,
         // the rest taken after it by C's comma.
         if (!this.undefStrings || !STR_RECEIVER_OPS.has(e.op)) return this.ordered(e.args, show);
-        const v = `es_u${this.counters++}`;
+        const v = this.temp('u');
         this.decls.push(`es_str *${v} = NULL;`);
         const test = `(void)(${v} = ${this.expr(e.args[0]!)}, ${v} == ES_STR_UNDEF ? (es_throw(1, ${JSON.stringify(e.op)}), ({ goto ${this.throwTo()}; 0; })) : 0)`;
         const rest = this.ordered(e.args.slice(1), show);
@@ -982,7 +1036,7 @@ class Emitter {
         // written another) leaves temps nothing reads.
         const body = this.lines.slice(mark).join('\n');
         const uses = (name: string): boolean => new RegExp(`\\b${name}\\b`).test(body);
-        const used = this.decls.filter((d) => uses(/(es_[a-z]\d+)(?:\[\d+\])? =/.exec(d)![1]!));
+        const used = this.decls.filter((d) => uses(/(es[a-z]+\d+)(?:\[\d+\])? =/.exec(d)![1]!));
         // A throw in the lines lets go of what they made, then of what the function holds.
         if (this.throwLabel && body.includes(`goto ${this.throwLabel};`)) {
             const release = this.scopeTemps.filter(([t]) => uses(t)).map(([t, made]) => `${made}(${t});`);
@@ -1007,7 +1061,7 @@ class Emitter {
     private writeLocal(l: Local, value: Expr, st: Stmt, indent: number): void {
         if (isRef(l.type)) {
             // The new value first (it may be made of the old, or be the old), then the old one let go.
-            const t = `es_s${this.counters++}`;
+            const t = this.temp('s');
             this.line(indent, `{ ${cType(l.type)}${t} = ${this.strOwned(value)}; ${refFns(l.type).release}(${cName(l)}); ${cName(l)} = ${t}; }`);
             return;
         }
@@ -1015,7 +1069,7 @@ class Emitter {
             this.line(indent, `${this.lname(l.id)} = ${this.localValue(l, value)};`);
             return;
         }
-        const t = `es_t${this.counters++}`;
+        const t = this.temp('t');
         // A value that changes memory (a call that writes, an array pushed) is
         // taken once, as a double: run again in the plain copy, it would change
         // memory twice. Taken as a double it is exact, so a failed guard keeps it
@@ -1126,7 +1180,7 @@ class Emitter {
         if (/"k":"(string|list|obj)"/.test(JSON.stringify(s.cond))) {
             // A test that makes strings is taken inside the loop, each pass,
             // its strings released before the body can break or return.
-            const c = `es_c${this.counters++}`;
+            const c = this.temp('c');
             this.line(indent, 'while (1) {');
             this.line(indent + 1, `int ${c};`);
             this.scoped(indent + 1, () => this.line(indent + 1, `${c} = ${coerce(this.expr(s.cond), s.cond.type, BOOL)};`));
@@ -1320,7 +1374,7 @@ class Emitter {
     private parallelFor(s: Stmt & { s: 'while' }, par: ParallelLoop, hi: string, indent: number): void {
         const n = this.counters++;
         const v = this.lname(par.v);
-        const [lo, top, i] = [`es_lo${n}`, `es_hi${n}`, `es_i${n}`];
+        const [lo, top, i] = [`eslo${n}`, `eshi${n}`, `esi${n}`];
         const arrays = (id: number): string => cName(this.local(id));
         const disjoint: string[] = [];
         for (const w of par.writes.keys()) {
@@ -1419,6 +1473,8 @@ class Emitter {
 
     /** An expression, parenthesised so composition never needs precedence rules. */
     expr(e: Expr): string {
+        const r = this.reprs.of(e);
+        if (r !== 'f64') return this.intToDouble(e, r);
         // A string value is borrowed for the statement; an operation on one answers a number or a boolean.
         if (isRef(e.type)) return this.strBorrow(e);
         if (e.e === 'strop') return this.strValue(e);
@@ -1473,8 +1529,7 @@ class Emitter {
             case 'bin': {
                 if (this.writes(e.l) || this.writes(e.r)) {
                     const { pre, vals: [l, r] } = this.ordered([e.l, e.r], (c, x) => coerce(c, x.type, F64));
-                    const bit = BIT_C[e.op as BitOp];
-                    return Emitter.seq(pre, e.op === '%' ? `es_rem(${l}, ${r})` : bit ? `${bit}(${l}, ${r})` : `(${l} ${e.op} ${r})`);
+                    return Emitter.seq(pre, e.op === '%' ? `es_rem(${l}, ${r})` : `(${l} ${e.op} ${r})`);
                 }
                 if (['<', '<=', '>', '>=', '==', '!='].includes(e.op)) {
                     const il = this.intExpr(e.l);
@@ -1495,8 +1550,6 @@ class Emitter {
                 const r = coerce(this.expr(e.r), e.r.type, F64);
                 // `%` is a call because C's % is integer-only; JS's is fmod.
                 if (e.op === '%') return `es_rem(${l}, ${r})`;
-                const bit = BIT_C[e.op as BitOp];
-                if (bit) return `${bit}(${l}, ${r})`;
                 return `(${l} ${e.op} ${r})`;
             }
             case 'call': {
@@ -1565,7 +1618,7 @@ class Emitter {
                 // The answer first (the strings it makes are made by now), then every string this function holds let go.
                 const value = !s.value ? null : isRef(s.value.type) ? this.strOwned(s.value) : this.expr(s.value);
                 if (this.refLocals.length > 0 || this.temps.length > 0) {
-                    const r = `es_r${this.counters++}`;
+                    const r = this.temp('r');
                     if (s.value) this.line(indent, `${decl(cType(s.value.type), r)} = ${value};`);
                     this.releaseTemps(indent);
                     for (const l of this.refLocals) this.line(indent, `${refFns(l.type).release}(${cName(l)});`);
@@ -1652,7 +1705,7 @@ class Emitter {
                 let cond = coerce(this.expr(s.cond), s.cond.type, BOOL);
                 if (this.temps.length > 0) {
                     // Its strings released before a branch can leave by return or break.
-                    const c = `es_c${this.counters++}`;
+                    const c = this.temp('c');
                     this.line(indent, `int ${c} = ${cond};`);
                     this.releaseTemps(indent);
                     cond = c;

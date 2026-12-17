@@ -14,6 +14,7 @@
  */
 import type { EirFn, Expr, Stmt } from './eir';
 import { analyzeModule, insideArray, join, type Range, type Ranges } from './ranges';
+import { wholeRange } from './reprs';
 import { buildSsa, type SsaFn, type ValueId } from './ssa';
 
 export interface FnFacts {
@@ -87,11 +88,6 @@ function factsOf(fn: EirFn, f: SsaFn, r: Ranges): { range(e: Expr): Range | null
         })) insideIndex.add(index);
     }
     return { range, intLocals, insideIndex };
-}
-
-/** A whole number within 2^53, never NaN, -0 or an outside read: an int64 holds it exactly. */
-export function wholeRange(r: Range): boolean {
-    return !r.frac && !r.nan && !r.negz && !r.undef && r.lo >= -(2 ** 53) && r.hi <= 2 ** 53;
 }
 
 /** The facts of every function in a module, with each one's speculation. */
