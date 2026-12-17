@@ -90,3 +90,23 @@ export function speculatedElement(a: Int32Array, n: number): number {
     for (let i = 0; i < n && i < 1100; i++) x = x + x + 1;
     return x;
 }
+
+/** Remainders of integers: a negative dividend (whose exact division is -0), a divisor that may be 0, and ones neither. */
+export function remainders(a: number, b: number): number {
+    const i = a | 0;
+    const j = (b | 0) & 15;
+    let s = 0;
+    for (let k = 0; k < 40; k++) s = s + (k % 7) + (k % (j + 1));
+    for (let k = -20; k < 20; k++) s = s + (k % 4 === 0 ? 1 / (k % 4) : k % 4) + (i % (k | 1));
+    return s + (i % 5) + (j % ((i & 3) - 1)) + (1 / (i % 2));
+}
+
+/** A remainder written to a speculated local, its divisor 0 on the first pass: NaN, never C's trap. */
+export function speculatedRemainder(n: number): number {
+    let v = 256;
+    for (let i = 0; i < 4 && i < n; i++) {
+        v %= i;
+        if (v > 1000) break;
+    }
+    return v;
+}

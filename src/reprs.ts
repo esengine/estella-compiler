@@ -12,8 +12,8 @@
  *                 an integer array the analysis proves is there
  *            u32  a uint32_t: what `>>>` gives
  *            i64  an int64_t: a whole number within 2^53, never NaN or -0, where it and the double are the same
- *                 number (an int64 local, a length, a sum or product of integers the range analysis keeps
- *                 whole)
+ *                 number (an int64 local, a length, a sum, product or remainder of integers the range analysis
+ *                 keeps whole)
  *            f64  a double: everything else
  *
  *          Every representation but f64 holds its value exactly, so the double JS has is a conversion away and
@@ -111,7 +111,7 @@ export class Reprs {
             case 'bin':
                 if (SIGNED32.has(e.op)) return 'i32';
                 if (e.op === '>>>') return 'u32';
-                if (e.op === '+' || e.op === '-' || e.op === '*') return this.arithmetic(e, e.l, e.r);
+                if (e.op === '+' || e.op === '-' || e.op === '*' || e.op === '%') return this.arithmetic(e, e.l, e.r);
                 return 'f64';
             case 'neg': return this.arithmetic(e, e.v, null);
             case 'call':
@@ -122,21 +122,28 @@ export class Reprs {
     }
 
     /**
-     * `+`, `-`, `*` and negation of integers, in int64, where the range analysis keeps the result whole within
-     * 2^53 and never -0: there the int64 sum is the double one. A product's range may be one a speculation's
-     * guard assumed (facts.ts), not one its factors give: its factors must bound it, so int64 cannot overflow.
+     * `+`, `-`, `*`, `%` and negation of integers, in int64, where the range analysis keeps the result whole within
+     * 2^53 and never -0: there the int64 sum is the double one. A result's range may be one a speculation's guard
+     * assumed (facts.ts), which a guard checks only after it is computed: what could trap or overflow on the way
+     * is ruled out by the operands' ranges (C's `%` is JS's for a divisor not 0 and a dividend not negative).
      */
     private arithmetic(e: Expr, l: Expr, r: Expr | null): Repr {
         const range = this.inputs.range(e);
         if (!range || !wholeRange(range)) return 'f64';
         if (!this.int(l) || (r && !this.int(r))) return 'f64';
         if (r && (this.inputs.effects(l) || this.inputs.effects(r))) return 'f64';
+        // The operands' own ranges, never the result's alone, which may be assumed: a product's factors keep it
+        // inside int64, and a remainder's divisor is not 0 (C traps) and its dividend not negative (JS's -0).
         if (e.e === 'bin' && e.op === '*') {
             const small = (x: Expr): boolean => {
                 const xr = this.inputs.range(x);
                 return !!xr && xr.lo >= -(2 ** 26) && xr.hi <= 2 ** 26;
             };
             if (!small(l) || !small(r!)) return 'f64';
+        }
+        if (e.e === 'bin' && e.op === '%') {
+            const [dividend, divisor] = [this.inputs.range(l), this.inputs.range(r!)];
+            if (!dividend || !divisor || dividend.lo < 0 || divisor.nan || (divisor.lo <= 0 && divisor.hi >= 0)) return 'f64';
         }
         return 'i64';
     }
