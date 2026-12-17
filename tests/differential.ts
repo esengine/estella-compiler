@@ -105,7 +105,7 @@ export function codec(
                 : (next() - 0.5) * 10 ** Math.floor(next() * 12 - 4));
             const object = (t: EirType): FnObject => Object.fromEntries(lowered.structs.get((t as { name: string }).name)!
                 .fields.map(([n, ft]) => [n, ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5
-                    : ft.k === 'obj' ? (next() < 0.1 ? undefined : held(ft)) : ft.k === 'list' ? listOf(ft) : number()]));
+                    : ft.k === 'obj' ? (next() < 0.1 ? undefined : held(ft)) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number()]));
             // Up to 8 numbers or objects, now and then a hole, or an element that is undefined, among them.
             const listOf = (t: EirType & { k: 'list' }): (number | FnObject | undefined)[] => {
                 const xs: (number | FnObject | undefined)[] = [];
@@ -217,6 +217,8 @@ export function codec(
                 if (ft.k === 'bool') return v ? 'Y' : 'N';
                 if (ft.k === 'obj') return v === undefined ? 'u' : `o${ref(v, ft)}`;
                 if (ft.k === 'list') return `l${array(v as unknown[], ft)}`;
+                // A string by its code units, each in hex: t41.42 is "AB", t alone is "".
+                if (ft.k === 'string') return `t${Array.from({ length: (v as string).length }, (_, i) => (v as string).charCodeAt(i).toString(16)).join('.')}`;
                 return hexOf(v as number);
             })];
         });
@@ -277,7 +279,8 @@ export function codec(
                 if (k !== undefined) return `#${k}`;
                 seen.set(o, seen.size);
                 const at = seen.size - 1;
-                return `#${at}{${lowered.structs.get(t.name)!.fields.map(([n, ft]) => (ft.k === 'obj' || ft.k === 'list' ? typed(o[n], ft) : bits(Number(o[n])))).join(',')}}`;
+                return `#${at}{${lowered.structs.get(t.name)!.fields.map(([n, ft]) => (ft.k === 'obj' || ft.k === 'list' ? typed(o[n], ft)
+                    : ft.k === 'string' ? shown(o[n] as never) : bits(Number(o[n])))).join(',')}}`;
             }
             if (t.k === 'list') {
                 const k = seenLists.get(v);
@@ -442,6 +445,19 @@ export function codec(
             p = strchr(p + 1, ',');
             for (j = 0; j < k && p; j++) {
                 if (p[1] == 'Y' || p[1] == 'N') { int64_t b = p[1] == 'Y'; memcpy(o + 16 + 8 * j, &b, 8); }
+${refs.strings ? `                else if (p[1] == 't') {
+                    /* t41.42: the code units in hex, put in the field (which counts it), then let go of here. */
+                    uint16_t units[256];
+                    uint32_t n = 0, i;
+                    char *q = p + 2;
+                    es_str *str;
+                    while (*q && *q != ',' && *q != ' ' && *q != '\\n' && n < 256u) { units[n++] = (uint16_t)strtoul(q, &q, 16); if (*q == '.') q++; }
+                    str = es_str_make(n);
+                    for (i = 0; i < n; i++) es_str_data(str)[i] = units[i];
+                    es_obj_put_str(o, (uint32_t)j, str);
+                    es_str_drop(str);
+                }
+` : ''}
                 else if (p[1] == 'o' || p[1] == 'u' || p[1] == 'l') {
                     pend_ob[npend] = nob; pend_field[npend] = j; pend_kind[npend] = p[1];
                     pend_to[npend++] = p[1] == 'u' ? -1 : atoi(p + 2);
@@ -524,6 +540,7 @@ ${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(
         if (k >= 0) { printf("#%d", k); return; }
         printf("#%d{", -1 - k);
         ${def.fields.map(([n, ft], j) => `${j ? 'printf(","); ' : ''}${ft.k === 'obj' ? `show_${ft.name}(o->${n});`
+            : ft.k === 'string' ? `{ uint32_t u; printf("s:"); for (u = 0; u < es_str_length(o->${n}); u++) printf("%04x", (unsigned)es_str_data(o->${n})[u]); }`
             : ft.k === 'list' ? (ft.elem.k === 'obj' ? `showl_${(ft.elem as { name: string }).name}(o->${n});` : `showlist(o->${n});`)
                 : `hex((double)o->${n});`}`).join(' ')}
         printf("}");

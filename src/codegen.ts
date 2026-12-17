@@ -2617,6 +2617,16 @@ const C_RESERVED = new Set([
     'fma', 'fmax', 'fmin', 'fmod', 'frexp', 'hypot', 'ldexp', 'log', 'log10', 'log1p', 'log2', 'lround', 'modf',
     'nan', 'pow', 'remainder', 'round', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc', 'memcpy', 'memset',
     'strlen', 'main',
+    // stdio.h, stdlib.h and string.h, which the runtime of strings, arrays and objects includes.
+    'printf', 'fprintf', 'sprintf', 'snprintf', 'vprintf', 'vfprintf', 'vsprintf', 'vsnprintf', 'scanf', 'fscanf', 'sscanf',
+    'puts', 'fputs', 'gets', 'fgets', 'putchar', 'putc', 'fputc', 'getchar', 'getc', 'fgetc', 'ungetc', 'fopen', 'freopen',
+    'fclose', 'fflush', 'fread', 'fwrite', 'fseek', 'ftell', 'rewind', 'fgetpos', 'fsetpos', 'feof', 'ferror', 'clearerr',
+    'perror', 'remove', 'rename', 'tmpfile', 'tmpnam', 'setbuf', 'setvbuf',
+    'malloc', 'calloc', 'realloc', 'free', 'abort', 'exit', 'atexit', 'quick_exit', 'at_quick_exit', 'getenv', 'system',
+    'atoi', 'atol', 'atoll', 'atof', 'strtod', 'strtof', 'strtold', 'strtol', 'strtoll', 'strtoul', 'strtoull', 'rand',
+    'srand', 'qsort', 'bsearch', 'labs', 'llabs', 'div', 'ldiv', 'lldiv', 'mblen', 'mbtowc', 'wctomb', 'mbstowcs',
+    'wcstombs', 'aligned_alloc', 'strcpy', 'strncpy', 'strcat', 'strncat', 'strcmp', 'strncmp', 'strchr', 'strrchr',
+    'strstr', 'strtok', 'strspn', 'strcspn', 'strpbrk', 'strerror', 'strcoll', 'strxfrm', 'memmove', 'memcmp', 'memchr',
 ]);
 
 /** The header a function module includes: the language runtime and no engine. */
@@ -2758,6 +2768,7 @@ export function emitModuleC(
             ...(lists ? ['', LIST_EXPORTS] : []),
             ...(objects ? ['', objectExports(boxedDefs.map((d) => (d.fields.some(([, t]) => isRef(t)) ? `es_drop_${d.name}` : null)))] : []),
             // An array put in an object's field, counted by it.
+            ...(objects && strings ? ['ES_EXPORT void es_obj_put_str(void *o, uint32_t k, es_str *v) { es_str **at = (es_str **)((unsigned char *)o + 16u + 8u * k); es_str *old = *at; *at = es_retain(v); es_release(old); }'] : []),
             ...(objects && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v) { es_list **at = (es_list **)((unsigned char *)o + 16u + 8u * k); es_list *old = *at; *at = es_list_retain(v); es_list_release(old); }'] : []),
             ...(objects && objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v) { es_olist **at = (es_olist **)((unsigned char *)o + 16u + 8u * k); es_olist *old = *at; *at = es_olist_retain(v); es_olist_release(old); }'] : []),
             ...(objectLists ? ['', OBJECT_LIST_EXPORTS] : []),
@@ -2771,6 +2782,7 @@ export function emitModuleC(
             ...(strings ? [STRING_DECLS] : []),
             ...(lists ? [LIST_DECLS] : []),
             ...(objects ? [OBJECT_DECLS] : []),
+            ...(objects && strings ? ['ES_EXPORT void es_obj_put_str(void *o, uint32_t k, es_str *v);'] : []),
             ...(objects && lists ? ['ES_EXPORT void es_obj_put_list(void *o, uint32_t k, es_list *v);'] : []),
             ...(objects && objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v);'] : []),
             ...(objectLists ? [OBJECT_LIST_DECLS] : []),

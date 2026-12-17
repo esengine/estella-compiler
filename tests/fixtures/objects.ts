@@ -264,3 +264,47 @@ export function boxX(b: Box): number {
     b.p.x *= 2;
     return b.p.x;
 }
+
+/** Objects holding strings: counted as the field holds them, joined and compared as JS does. */
+export interface Tag { name: string; n: number }
+export interface Shelf { title: string; tags: Tag[] }
+
+export function label(t: Tag): string {
+    t.name += `#${t.n}`;
+    return t.name;
+}
+
+export function renameAll(ts: Tag[], to: string): number {
+    let k = 0;
+    for (let i = 0; i < ts.length; i++) {
+        if (ts[i]!.name === to) k++;
+        ts[i]!.name = to.slice(0, i + 1);
+    }
+    return k;
+}
+
+export function makeShelf(title: string, n: number): Shelf {
+    const tags: Tag[] = [];
+    for (let i = 0; i < (n | 0) % 5; i++) tags.push({ name: title + String(i), n: i });
+    return { title, tags };
+}
+
+export function longest(s: Shelf): string {
+    let best = s.title;
+    for (let i = 0; i < s.tags.length; i++) if (s.tags[i]!.name.length > best.length) best = s.tags[i]!.name;
+    s.title = best;
+    return best.charAt(0) + s.title.length;
+}
+
+/** The same string in two fields, one of them then joined to: the other keeps it. */
+export function twoFields(a: Tag, b: Tag): string {
+    b.name = a.name;
+    a.name += '!';
+    return a.name + '|' + b.name;
+}
+
+/** A field of undefined read for its string throws, after the write before it. */
+export function tagAt(ts: Tag[], s: Shelf): string {
+    s.title = 'seen';
+    return ts[7]!.name;
+}

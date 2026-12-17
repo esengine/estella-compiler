@@ -135,7 +135,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
         return o && o.k === 'obj' ? `__estella_shapes.${o.name}` : null;
     };
     // Each shape held by reference: its place among them (es_obj_new's kind), and each field's kind.
-    const fieldKind = (t: EirType): unknown => (t.k === 'bool' ? 'b' : t.k === 'f64' ? 'n'
+    const fieldKind = (t: EirType): unknown => (t.k === 'bool' ? 'b' : t.k === 'f64' ? 'n' : t.k === 'string' ? 's'
         : t.k === 'obj' ? { o: t.name } : t.k === 'list' && t.elem.k === 'obj' ? { L: t.elem.name } : 'l');
     const shapes = Object.fromEntries(boxed.map((d, kind) => [d.name, { kind, fields: d.fields.map(([n, t]) => [n, fieldKind(t)]) }]));
     const functions = fns.map((f) => {
@@ -240,12 +240,18 @@ function __estella_text_in(s) {
     return at;
 }
 
-/** A string a function returned, read back by code unit and let go. */
-function __estella_text_out(at) {
+/** A string in wasm memory, read by code unit. */
+function __estella_text_read(at) {
     const n = __estella_wasm.es_str_length(at);
     const units = new Uint16Array(__estella_wasm.memory.buffer, __estella_wasm.es_str_data(at), n);
     let out = '';
     for (let i = 0; i < n; i += 4096) out += String.fromCharCode.apply(null, units.subarray(i, Math.min(n, i + 4096)));
+    return out;
+}
+
+/** A string a function returned, read back by code unit and let go. */
+function __estella_text_out(at) {
+    const out = __estella_text_read(at);
     __estella_wasm.es_str_drop(at);
     return out;
 }
@@ -330,6 +336,7 @@ const OBJECT_HELPERS = `/** Whether v is what a field of kind k may hold: a numb
 function __estella_fits(v, k, seen) {
     if (k === 'n') return typeof v === 'number';
     if (k === 'b') return typeof v === 'boolean';
+    if (k === 's') return typeof v === 'string';
     if (k === 'l') return __estella_plain(v);
     if (k.o) return __estella_shaped(v, __estella_shapes[k.o], seen);
     return __estella_shaped_list(v, __estella_shapes[k.L], seen);
@@ -381,6 +388,7 @@ function __estella_obj_in(o, shape, held) {
         const slot = at + 16 + 8 * j;
         if (k === 'n') new Float64Array(__estella_wasm.memory.buffer, slot, 1)[0] = v;
         else if (k === 'b') { const w = new Int32Array(__estella_wasm.memory.buffer, slot, 2); w[0] = v ? 1 : 0; w[1] = 0; }
+        else if (k === 's') { const str = __estella_text_in(v); __estella_wasm.es_obj_put_str(at, j, str); __estella_wasm.es_str_drop(str); }
         else if (k === 'l') __estella_wasm.es_obj_put_list(at, j, __estella_nlist_in(v, held));
         else if (k.o) __estella_wasm.es_obj_put_obj(at, j, __estella_obj_in(v, __estella_shapes[k.o], held));
         else __estella_wasm.es_obj_put_olist(at, j, __estella_olist_in(v, __estella_shapes[k.L], held));
@@ -396,7 +404,7 @@ function __estella_obj_read(o, at, shape, held) {
         else if (k === 'b') { const w = new Int32Array(__estella_wasm.memory.buffer, slot, 2); o[n] = (w[0] | w[1]) !== 0; }
         else {
             const p = new Uint32Array(__estella_wasm.memory.buffer, slot, 1)[0];
-            o[n] = k === 'l' ? __estella_nlist_of(p, held) : k.o ? __estella_obj_of(p, __estella_shapes[k.o], held)
+            o[n] = k === 's' ? __estella_text_read(p) : k === 'l' ? __estella_nlist_of(p, held) : k.o ? __estella_obj_of(p, __estella_shapes[k.o], held)
                 : __estella_olist_of(p, __estella_shapes[k.L], held);
         }
     });
@@ -548,6 +556,7 @@ export function build(options: BuildOptions): BuildReport {
         ...(lists ? ['_es_list_alloc', '_es_list_data', '_es_list_size', '_es_list_props', '_es_list_prop_key', '_es_list_prop_value', '_es_list_drop'] : []),
         ...(objects ? ['_es_obj_new', '_es_obj_put_obj', '_es_undefined', '_es_obj_drop', '_es_take_thrown', '_es_thrown_name'] : []),
         ...(objects && lists ? ['_es_obj_put_list'] : []),
+        ...(objects && strings ? ['_es_obj_put_str'] : []),
         ...(objects && objectLists ? ['_es_obj_put_olist'] : []),
         ...(objectLists ? ['_es_olist_alloc', '_es_olist_put', '_es_olist_data', '_es_olist_size', '_es_olist_props', '_es_olist_prop_key',
             '_es_olist_prop_value', '_es_olist_drop'] : []),

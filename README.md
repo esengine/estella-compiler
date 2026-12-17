@@ -103,20 +103,22 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   of one with `es_list_drop`; a parallel loop takes no array;
 - arrays of objects, and objects holding arrays and objects, as JS has them:
   a shape the module keeps in an array, or one with a field that is an array
-  (`number[]`, `P[]`), is held by reference wherever it appears, as is every
+  (`number[]`, `P[]`) or a string, is held by reference wherever it appears, as is every
   shape such a shape holds and every shape holding one. Counted in C
   (`es_s_P *`, each field eight bytes after a 16-byte head that also says how
   to let go of what its fields hold), so a name for an element is the element,
   one object may sit in two arrays, and two objects may hold one array. Object literals anywhere, fields read and written (`a[i].x += 1`
   takes the element once), `let` locals pointed elsewhere, `===` by identity,
   and the array operations above, with `indexOf` and `includes` by identity.
+  A string field is counted as the field holds it, and joined (`o.s += x`)
+  as JS joins: the field read first, then the value.
   A field of undefined (an element that is not there) throws a TypeError as
   JS does: the function sets `es_thrown` and returns, letting go of what it
   holds, and each caller does the same; a caller outside C takes it with
   `es_take_thrown`. A field given a number that may be undefined is refused,
   and so is a shape that holds itself (`Tree { kids: Tree[] }`). A caller
-  outside C makes objects with `es_obj_new` (fields holding arrays or objects
-  set with `es_obj_put_*`) and arrays of them with `es_olist_alloc`/
+  outside C makes objects with `es_obj_new` (fields holding strings, arrays
+  or objects set with `es_obj_put_*`) and arrays of them with `es_olist_alloc`/
   `es_olist_put`; a parallel loop takes none;
 - `x!`, `x satisfies T`, and `x as T` where `T` is already `x`'s type.
 
@@ -125,8 +127,8 @@ open, so where an operand calls a function that may write an array, an object
 or the module's state, the operands before it are held in temps first; a
 string is made only where JS makes it, never in a branch not taken.
 
-Not yet: arrays of strings or of arrays, strings in objects, a shape that
-holds itself, closures, classes, allocation (`new`).
+Not yet: arrays of strings or of arrays, a shape that holds itself,
+closures, classes, allocation (`new`).
 
 What the range analysis proves (`src/facts.ts`) the C uses first: a local whose
 every value is a whole number within 2^53, never NaN or -0, is an `int64_t`, and

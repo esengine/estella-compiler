@@ -49,7 +49,7 @@ type Ret = 'number' | 'string' | 'number[]' | 'Pt' | 'Pt[]';
 /** The one shape a generated module keeps in arrays. */
 // The function keeps Pt in an array, so the module holds it by reference wherever it appears.
 export const SHAPE = 'interface Pt { x: number; y: number; on: boolean }\nfunction ptKeep(ps: Pt[]): Pt[] { return ps; }\n'
-    + 'interface Bag { n: number; xs: number[]; pts: Pt[]; head: Pt }';
+    + 'interface Bag { n: number; xs: number[]; pts: Pt[]; head: Pt; tag: string }';
 
 interface Fn {
     readonly name: string;
@@ -129,12 +129,13 @@ class Generator {
         sc.lists.push(`${b}.xs`);
         sc.objs.push(`${b}.pts`);
         sc.items.push(`${b}.head`);
+        sc.texts.push(`${b}.tag`);
     }
 
     /** A bag expression: one in scope, or a new one. */
     bag(sc: Scope, depth: number): string {
         if (sc.bags.length > 0 && (depth >= 2 || this.chance(0.6))) return this.pick(sc.bags);
-        return `{ n: ${this.expr(sc, depth + 1)}, xs: ${this.list(sc, Math.max(depth + 1, 2))}, pts: ${this.objList(sc, Math.max(depth + 1, 2))}, head: ${this.item(sc, Math.max(depth + 1, 2))} }`;
+        return `{ n: ${this.expr(sc, depth + 1)}, xs: ${this.list(sc, Math.max(depth + 1, 2))}, pts: ${this.objList(sc, Math.max(depth + 1, 2))}, head: ${this.item(sc, Math.max(depth + 1, 2))}, tag: ${this.text(sc, 2)} }`;
     }
 
     /** A number objects answer. */
@@ -165,7 +166,10 @@ class Generator {
         }
         if (sc.bags.length > 0 && this.chance(0.25)) {
             const b = this.pick(sc.bags);
-            switch (this.pick(['head', 'pts', 'xs', 'n', 'repoint'])) {
+            switch (this.pick(['head', 'pts', 'xs', 'n', 'tag', 'repoint'])) {
+                // In a loop a tag grows by a short piece or is cut, as a string local is.
+                case 'tag': return [sc.loop ? (this.chance(0.5) ? `${b}.tag += ${this.lit()};` : `${b}.tag = ${this.text(sc, 1)}.slice(0, 12);`)
+                    : `${b}.tag ${this.pick(['=', '+='])} ${this.text(sc, 1)};`];
                 case 'head': return [`${b}.head = ${this.item(sc, 1)};`];
                 case 'pts': return [`${b}.pts = ${sc.loop ? `${this.objList(sc, 1, true)}.slice(0, 16)` : this.objList(sc, 1)};`];
                 case 'xs': return [`${b}.xs = ${sc.loop ? `${this.list(sc, 1)}.slice(0, 16)` : this.list(sc, 1)};`];

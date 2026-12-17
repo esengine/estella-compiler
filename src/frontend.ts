@@ -1298,6 +1298,10 @@ class SystemLowerer {
         let value: Expr;
         if (type.k === 'f64') {
             value = this.writtenValue(node, unary, { e: 'oop', op: 'get', args: [obj], field: name, type }, `field '${name}'`);
+        } else if (type.k === 'string' && !unary && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) {
+            // The field read first (a field of undefined throws before the value is taken), then joined.
+            const current: Expr = { e: 'oop', op: 'get', args: [obj], field: name, type };
+            value = concat(current, this.toText(node.right, this.expr(node.right)));
         } else {
             if (reads || !ts.isBinaryExpression(node)) throw new NotInSubset(node, `field '${name}' is a ${typeName(type)}, only assigned`);
             value = this.listValue(node.right, type, `field '${name}'`);
@@ -2558,10 +2562,11 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     const keyOf = (t: ts.Type, stack: ts.Type[] = []): string | null => {
         if (t.flags & ts.TypeFlags.NumberLike) return 'f64';
         if (t.flags & ts.TypeFlags.BooleanLike) return 'bool';
+        if (stringLike(t)) return 'string';
         const elem = elemOf(t);
         if (elem) {
             const e = keyOf(elem, stack);
-            return e && e !== 'bool' ? `${e}[]` : null;
+            return e && e !== 'bool' && e !== 'string' ? `${e}[]` : null;
         }
         if (stack.includes(t) || stack.length > 8) return null;
         const props = fieldsOf(t);
@@ -2584,6 +2589,8 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         seen.set(key, info);
         for (const p of fieldsOf(t)!) {
             let ft = checker.getTypeOfSymbol(p);
+            // A string is counted, as an array is: a shape holding one is held by reference.
+            if (stringLike(ft)) info.arrays = true;
             while (elemOf(ft)) {
                 info.arrays = true;
                 ft = elemOf(ft)!;
@@ -2611,7 +2618,7 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     const of = (t: ts.Type, depth = 0): EirType | null => {
         if (t.flags & ts.TypeFlags.NumberLike) return F64;
         if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
-        if (stringLike(t)) return depth === 0 ? STRING : null;
+        if (stringLike(t)) return STRING;
         const elem = elemOf(t);
         if (elem) {
             // number[] or an array of objects held by reference: at the top, or as a field of such an object.
@@ -2629,7 +2636,7 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
             const ft = of(checker.getTypeOfSymbol(p), depth + 1);
             if (!ft) return null;
             // A shape held by value holds numbers, booleans and shapes held by value; one held by reference, any of these.
-            if (held ? ft.k === 'struct' : ft.k === 'obj' || ft.k === 'list') return null;
+            if (held ? ft.k === 'struct' : ft.k === 'obj' || ft.k === 'list' || ft.k === 'string') return null;
             fields.push([p.name, ft]);
         }
         let name = byKey.get(key);

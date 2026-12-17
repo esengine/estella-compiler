@@ -95,7 +95,8 @@ static const es_str es_str_false = { ES_STR_IMMORTAL, 5, es_false_units };
 
 static inline es_str *es_retain(es_str *s) { if (s->rc != ES_STR_IMMORTAL) s->rc++; return s; }
 static inline void es_release(es_str *s) {
-    if (s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_REF_FREED(); free(s); }
+    /* NULL is a field of an object not yet given its string. */
+    if (s && s->rc != ES_STR_IMMORTAL && --s->rc == 0) { ES_REF_FREED(); free(s); }
 }
 
 /* A statement's own string, released if the statement made it. */
@@ -132,7 +133,8 @@ static inline es_str *es_concat(es_str *a, es_str *b) {
 }
 
 /* Units [from, to) of s, a new string unless it is all of s or none. */
-static inline es_str *es_sub(es_str *s, uint32_t from, uint32_t to) {
+/* Out of line: inlined into charAt of a literal, GCC follows a path no call takes and warns of a read past it. */
+ES_ALLOC_FN es_str *es_sub(es_str *s, uint32_t from, uint32_t to) {
     es_str *r;
     /* Callers clamp to len already; said again here, the compiler sees no copy past the end. */
     if (to > s->len) to = s->len;
