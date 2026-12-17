@@ -201,7 +201,7 @@ interpreter and C emitter.
 |---|---|
 | `eir.ts`, `verify.ts`, `interp.ts`, `inline.ts` | the IR and its checks; systems use the same statements and expressions |
 | `frontend.ts` | `lowerModule` (language) and `lowerProgram` (ECS) share one lowerer |
-| `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare |
+| `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare, and `defined` ones where a field or a method has checked its object or string |
 | `ranges.ts` | range analysis over the SSA: each value's interval, whether it may be a fraction, NaN, -0 or a read from outside an array, and bounds against array lengths |
 | `facts.ts` | what the analysis proves, as the emitter asks it: locals held as integers, accesses that need no test, and the loops worth speculating in (a fast copy holding numbers that come in whole as int64, guarded, the loop as written behind it) |
 | `reprs.ts` | representation inference: whether each number is computed as an int32, a uint32, an int64 or a double, and how each local is held; the emitter converts only at the edges |
@@ -256,6 +256,7 @@ pnpm typecheck
 - `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does, and one starting below 0 writes nothing before its array;
 - `build.test.ts` — `estella-compile`: the C builds clean, and the wasm wrapper answers as the TypeScript for every export (`$EMCC` or emcc on `PATH`);
 - `bits.test.ts` — numbers computed as integers: bitwise operators, `>>>` past 2^31, imul, clz32, sums and indices of them, the three ways, and the C taking a bitwise operand of an integer by a cast;
+- `defined.test.ts` — objects and strings known not to be undefined: a field or a method checks its object or string once, a later statement reads on without, and within one expression (whose order C does not keep) or after a check on one path each still checks; the three ways;
 - `regions.test.ts` — loops speculated in, the three ways: whole or fractional at the entry and partway through, left by break and return, two in one function, one in a function that calls itself;
 - `runtime.test.ts` — the embedded runtime is the files as they are, and every header a module can get compiles alone with `-Wall -Wextra -Werror`, natively, counting what is alive and on the engine's heap;
 - `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.

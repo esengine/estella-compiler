@@ -39,8 +39,11 @@ export type SsaOp =
     | { readonly op: 'strop'; readonly fn: StrOp; readonly args: readonly ValueId[] }
     | { readonly op: 'lop'; readonly fn: ListOp; readonly args: readonly ValueId[] }
     | { readonly op: 'oop'; readonly fn: ObjOp; readonly field: string; readonly args: readonly ValueId[] }
-    /** args[0], the receiver of a method named `method`, read: undefined throws here, before the other arguments. */
-    | { readonly op: 'defined'; readonly method: string; readonly args: readonly ValueId[] };
+    /**
+     * args[0], read as the receiver of a method or a field named `method`: undefined throws here (a method's before
+     * its other arguments are taken, a field write's once its value is). The value is args[0], not undefined.
+     */
+    | { readonly op: 'defined'; readonly method: string; readonly write: boolean; readonly args: readonly ValueId[] };
 
 export type SsaInst = SsaOp & { readonly id: ValueId; readonly type: EirType; readonly block: number };
 
@@ -282,8 +285,7 @@ class Builder {
                 // Every argument, in order: none of them is skipped, as JS skips none. A method's receiver is tested
                 // as it is read, before the rest are taken (STR_RECEIVER_OPS).
                 if (!STR_RECEIVER_OPS.has(e.op)) return this.emit({ op: 'strop', fn: e.op, args: e.args.map((a) => this.expr(a)) }, e.type);
-                const receiver = this.expr(e.args[0]!);
-                this.emit({ op: 'defined', method: e.op, args: [receiver] }, VOID);
+                const receiver = this.checked(e.args[0]!, this.expr(e.args[0]!), e.op);
                 const args = [receiver, ...e.args.slice(1).map((a) => this.expr(a))];
                 return this.emit({ op: 'strop', fn: e.op, args }, e.type);
             }
@@ -292,6 +294,18 @@ class Builder {
                 return this.emit({ op: 'lop', fn: e.op, args }, e.type);
             }
             case 'oop': {
+                // A field of undefined throws: a read as the object is read, a write once its value is taken (JS's
+                // order). Either way the object is not undefined after it.
+                if (e.op === 'get') {
+                    const o = this.checked(e.args[0]!, this.expr(e.args[0]!), e.field);
+                    return this.emit({ op: 'oop', fn: e.op, field: e.field, args: [o] }, e.type);
+                }
+                if (e.op === 'set') {
+                    const o = this.expr(e.args[0]!);
+                    const v = this.expr(e.args[1]!);
+                    this.checked(e.args[0]!, o, e.field, true);
+                    return this.emit({ op: 'oop', fn: e.op, field: e.field, args: [o, v] }, e.type);
+                }
                 const args = e.args.map((a) => this.expr(a));
                 return this.emit({ op: 'oop', fn: e.op, field: e.field, args }, e.type);
             }
@@ -300,6 +314,31 @@ class Builder {
                 return this.emit({ op: 'object', names: e.fields.map(([n]) => n), args }, e.type);
             }
         }
+    }
+
+    /**
+     * `value`, the receiver `e` gave, read as a method's or a field's: a `defined`, which throws for undefined. A
+     * local read so is the defined value once the expression ends (`settle`), so a later read knows it is not
+     * undefined.
+     */
+    private checked(e: Expr, value: ValueId, method: string, write = false): ValueId {
+        const v = this.emit({ op: 'defined', method, write, args: [value] }, this.values[value]!.type);
+        if (e.e === 'read' && e.place.p === 'local' && !this.arrays.has(e.place.id)) this.refined.push([e.place.id, v, this.cur]);
+        return v;
+    }
+
+    /** Checks made in the expression being lowered, each a local's value from the end of it (see `settle`). */
+    private refined: [number, ValueId, number][] = [];
+
+    /**
+     * The checks of the expression just lowered, taken as their locals' values from here: at the end of a full
+     * expression, where C has a sequence point. Not before: C evaluates a call's arguments in an order of its own,
+     * so within one expression a read the SSA puts after a check may run before it. A check in a block the
+     * expression branched out of (`x && a.f`) ran on one path only, and is dropped.
+     */
+    private settle(): void {
+        for (const [id, v, block] of this.refined) if (block === this.cur) this.write(id, this.cur, v);
+        this.refined = [];
     }
 
     private elemOf(p: Place): ArrayElem {
@@ -335,18 +374,22 @@ class Builder {
     }
 
     private stmt(s: Stmt): void {
+        // A statement's checks are its own: one that left (a return) settled none.
+        this.refined = [];
         switch (s.s) {
             // The value first: evaluating it may move on to another block.
-            case 'let': { const v = this.expr(s.value); this.write(s.id, this.cur, v); note(this.writeValues, s, v); break; }
+            case 'let': { const v = this.expr(s.value); this.settle(); this.write(s.id, this.cur, v); note(this.writeValues, s, v); break; }
             case 'assign':
                 if (s.target.p === 'local') {
                     const v = this.expr(s.value);
+                    this.settle();
                     this.write(s.target.id, this.cur, v);
                     note(this.writeValues, s, v);
                 } else {
                     const base = this.place(s.target.base);
                     const v = this.expr(s.value);
                     this.emit({ op: 'setField', path: s.target.path, args: [base, v] }, { k: 'void' });
+                    this.settle();
                 }
                 break;
             case 'store': {
@@ -354,9 +397,10 @@ class Builder {
                 const i = this.expr(s.index);
                 const v = this.expr(s.value);
                 note(this.storeValues, s, this.emit({ op: 'store', elem: this.elemOf(s.arr), args: [arr, i, v] }, { k: 'void' }));
+                this.settle();
                 break;
             }
-            case 'do': this.expr(s.value); break;
+            case 'do': this.expr(s.value); this.settle(); break;
             case 'return':
                 { const v = s.value ? this.expr(s.value) : null; this.end({ k: 'return', value: v }); }
                 this.afterExit();
@@ -371,6 +415,7 @@ class Builder {
                 break;
             case 'if': {
                 const cond = this.expr(s.cond);
+                this.settle();
                 const then = this.block();
                 const otherwise = this.block();
                 const join = this.block();
@@ -395,6 +440,7 @@ class Builder {
                 this.end({ k: 'jump', to: header });
                 this.enter(header);
                 const cond = this.expr(s.cond);
+                this.settle();
                 const body = this.block();
                 const out = this.block();
                 this.end({ k: 'branch', cond, then: body, otherwise: out });

@@ -62,6 +62,9 @@ export function insideArray(index: Range, arr: ValueId): boolean {
         && (index.bounds ?? []).some((b) => b.arr === arr && b.off <= -1);
 }
 
+/** A string or an object: a value that is undefined as itself (ES_STR_UNDEF, ES_UNDEF), not as a NaN. */
+const mayBeUndefined = (t: { k: string }): boolean => t.k === 'string' || t.k === 'obj';
+
 export const TOP: Range = { lo: -Infinity, hi: Infinity, frac: true, nan: true, negz: true, undef: false };
 const NONE: Range = { lo: Infinity, hi: -Infinity, frac: false, nan: false, negz: false, undef: false };
 const INT32: Range = { lo: -2147483648, hi: 2147483647, frac: false, nan: false, negz: false, undef: false };
@@ -373,8 +376,11 @@ export function analyzeRanges(
     const transfer = (i: SsaInst): Range => {
         const a = i.args.map(get);
         switch (i.op) {
-            // A string's range is only whether it may be undefined (an array's element that was not there).
-            case 'param': return i.type.k === 'f64' ? { ...TOP, undef: paramUndef(i.index) } : i.type.k === 'string' ? { ...NONE, undef: paramUndef(i.index) } : NONE;
+            // A string's or an object's range is only whether it may be undefined (an array's element that was not there).
+            // An object a caller outside the module passes may be es_undefined, which no call here shows, and a field
+            // of it read unchecked would read no object: always, for an object. A string undefined is a string still.
+            case 'param': return i.type.k === 'f64' ? { ...TOP, undef: paramUndef(i.index) }
+                : i.type.k === 'obj' ? { ...NONE, undef: true } : i.type.k === 'string' ? { ...NONE, undef: paramUndef(i.index) } : NONE;
             case 'const': return typeof i.value === 'number' ? exact(i.value) : NONE;
             case 'dead': return NONE;
             case 'neg': return neg(a[0]!);
@@ -391,7 +397,7 @@ export function analyzeRanges(
                     default: return NONE;
                 }
             case 'math': return math(i.fn, a);
-            case 'call': return i.type.k === 'f64' ? callee(i.fn) : i.type.k === 'string' ? { ...NONE, undef: callee(i.fn).undef } : NONE;
+            case 'call': return i.type.k === 'f64' ? callee(i.fn) : mayBeUndefined(i.type) ? { ...NONE, undef: callee(i.fn).undef } : NONE;
             // A typed array has every element below its length: an index proved inside reads one, not undefined.
             case 'load': return insideArray(a[1]!, i.args[0]!) ? { ...LOADS[i.elem]! } : { ...LOADS[i.elem]!, nan: true, undef: true };
             case 'object': case 'text': return NONE;
@@ -404,16 +410,20 @@ export function analyzeRanges(
                 return NONE;
             case 'lop':
                 // An element may be any number, or a hole or a missing key: undefined.
-                // An object's undefined is an object of its own (ES_UNDEF), not a number NaN stands for.
-                if (i.fn === 'get' || i.fn === 'pop') return i.type.k === 'f64' ? { ...TOP, undef: true } : i.type.k === 'string' ? { ...NONE, undef: true } : NONE;
+                // An object's undefined is an object of its own (ES_UNDEF), not a number NaN stands for, but undefined still.
+                if (i.fn === 'get' || i.fn === 'pop') return i.type.k === 'f64' ? { ...TOP, undef: true } : mayBeUndefined(i.type) ? { ...NONE, undef: true } : NONE;
                 if (i.fn === 'length') return interval(0, 4294967295);
                 if (i.fn === 'push') return interval(0, 4294967295);
                 if (i.fn === 'indexOf') return interval(-1, 4294967294);
                 return NONE;
             case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
             // A field of an object kept in arrays is a number or a boolean: undefined is never stored in one (undefinedList).
-            case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : i.fn === 'get' && i.type.k === 'string' ? { ...NONE, undef: strings } : NONE;
-            case 'store': case 'setField': case 'defined': return NONE;
+            // An object in a field may be one an array did not have: a field is not followed from where it was set.
+            case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : i.fn === 'get' && i.type.k === 'string' ? { ...NONE, undef: strings }
+                : i.fn === 'get' && i.type.k === 'obj' ? { ...NONE, undef: true } : NONE;
+            case 'store': case 'setField': return NONE;
+            // The receiver, once read without throwing: whatever it is, it is not undefined.
+            case 'defined': return { ...a[0]!, undef: false };
             case 'pi': {
                 const c = f.values[i.cond]!;
                 if (c.op !== 'bin') return a[0]!;

@@ -779,6 +779,15 @@ class Emitter {
         return this.throwLabel;
     }
 
+    /**
+     * Whether `e`, a string or an object, may be undefined where it is read: what the analysis cannot rule out (a
+     * value made here, or one a check before it already read, is not). Without facts (a system), it may.
+     */
+    private mayBeUndefined(e: Expr): boolean {
+        const r = this.view?.range(e);
+        return !r || r.undef;
+    }
+
     /** `o`, an object of type `t`, tested first: undefined throws (`kind` 1 a read, 2 a write of `field`). */
     private defined(o: string, t: EirType, kind: 1 | 2, field: string): string {
         const v = this.temp('o');
@@ -913,7 +922,7 @@ class Emitter {
         const old = this.temp('w');
         const f = refFns(v.type);
         return Emitter.seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${cType(v.type)}${val} = ${vc}; ${cType(v.type)}${old}; `
-            + `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } `
+            + (this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } ` : '')
             + `${old} = ${t}->${cField(e.field)}; ${t}->${cField(e.field)} = ${f.retain}(${val}); ${f.release}(${old}); })`);
     }
 
@@ -928,7 +937,7 @@ class Emitter {
         if (e.op === 'get') {
             // An element read for its field alone is borrowed: nothing runs between the read and the field's.
             const base = o.e === 'lop' && o.op === 'get' ? `((${cType(o.type)})${this.listValue(o)})` : this.expr(o);
-            return `(${this.defined(base, o.type, 1, e.field)}->${cField(e.field)})`;
+            return `(${this.mayBeUndefined(o) ? this.defined(base, o.type, 1, e.field) : base}->${cField(e.field)})`;
         }
         const v = e.args[1]!;
         if (isRef(v.type)) return this.refFieldSet(e);
@@ -941,8 +950,8 @@ class Emitter {
         // The value first, as JS takes it before it finds no object to write it to.
         const t = this.temp('o');
         const val = this.temp('w');
-        return Emitter.seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${decl(cType(want), val)} = ${vc}; `
-            + `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } ${t}->${cField(e.field)} = ${val}; })`);
+        const test = this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } ` : '';
+        return Emitter.seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${decl(cType(want), val)} = ${vc}; ${test}${t}->${cField(e.field)} = ${val}; })`);
     }
 
     /** An array operation that makes an array, as its receiver owns it. */
@@ -1007,7 +1016,7 @@ class Emitter {
         // A method of undefined (an array's element that is not there) throws when it is read, before any argument
         // is taken (STR_RECEIVER_OPS), where the module has such elements: the receiver is held and tested first,
         // the rest taken after it by C's comma.
-        if (!this.undefStrings || !STR_RECEIVER_OPS.has(e.op)) return this.ordered(e.args, show);
+        if (!this.undefStrings || !STR_RECEIVER_OPS.has(e.op) || !this.mayBeUndefined(e.args[0]!)) return this.ordered(e.args, show);
         const v = this.temp('u');
         this.decls.push(`es_str *${v} = NULL;`);
         const test = `(void)(${v} = ${this.expr(e.args[0]!)}, ${v} == ES_STR_UNDEF ? (es_throw(1, ${JSON.stringify(e.op)}), ({ goto ${this.throwTo()}; 0; })) : 0)`;

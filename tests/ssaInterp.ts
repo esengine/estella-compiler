@@ -115,8 +115,12 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                     break;
                 }
                 case 'defined':
-                    // A method of undefined throws when it is read, before the other arguments are taken.
-                    if (get(a[0]!).value === undefined) throw new TypeError(`Cannot read properties of undefined (reading '${inst.method}')`);
+                    // A method or a field of undefined throws when it is read (a field written, once its value is taken).
+                    if (get(a[0]!).value === undefined) {
+                        throw new TypeError(inst.write ? `Cannot set properties of undefined (setting '${inst.method}')`
+                            : `Cannot read properties of undefined (reading '${inst.method}')`);
+                    }
+                    set(inst, get(a[0]!));
                     break;
                 case 'oop': {
                     const o = get(a[0]!).value as unknown as Record<string, number>;
