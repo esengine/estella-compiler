@@ -318,6 +318,9 @@ export interface Ranges {
     readonly returns: Range;
     /** Blocks some path from the entry reaches. */
     readonly reachable: ReadonlySet<number>;
+    /** What the analysis took the function's callers to pass, and the module to hold: a region reads it again. */
+    readonly paramUndef: (index: number) => boolean;
+    readonly strings: boolean;
 }
 
 const WIDEN = [-(2 ** 53), -4294967296, -2147483648, -1, 0, 1, 2147483647, 4294967295, 2 ** 53];
@@ -465,7 +468,7 @@ export function analyzeRanges(
         const t = f.blocks[b]!.term!;
         if (t.k === 'return' && t.value !== null) returns = join(returns, get(t.value));
     }
-    return { of: get, returns, reachable, assumed };
+    return { of: get, returns, reachable, assumed, paramUndef, strings };
 }
 
 /** The bound a speculated value is checked against: an int64 holds it and a sum of two. */
@@ -538,6 +541,16 @@ export function analyzeModule(
         }
         if (!grew) return out;
     }
+}
+
+/**
+ * `f` again, as `module` analysed it but taking `assume` to hold: a region's analysis (facts.ts). Its calls return
+ * what the module's analysis gave, so an assumption, which only the region's own guards check, reaches no other
+ * function, and no call of `f` to itself.
+ */
+export function analyzeRegion(f: SsaFn, module: ReadonlyMap<string, Ranges>, assume: ReadonlySet<ValueId>): Ranges {
+    const own = module.get(f.name)!;
+    return analyzeRanges(f, (callee) => module.get(callee)!.returns, own.paramUndef, assume, own.strings);
 }
 
 /**

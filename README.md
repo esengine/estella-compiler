@@ -140,21 +140,28 @@ string is made only where JS makes it, never in a branch not taken.
 Not yet: arrays of arrays, a shape that holds itself,
 closures, classes, allocation (`new`).
 
-What the range analysis proves (`src/facts.ts`) the C uses first: a local whose
-every value is a whole number within 2^53, never NaN or -0, is an `int64_t`, and
-+ - * and comparisons of such values are integer operations; an access whose
-index is proved a whole number from 0 to the array's length - 1 (`i < a.length`,
-`Math.min(a.length, b.length)`, `i + 1` below `a.length - 1`) has no test, and an
-int64 index has one unsigned compare.
+What the range analysis proves (`src/facts.ts`) the C uses first, and how each
+number is computed is one decision (`src/reprs.ts`): a bitwise result is an
+`int32_t` (`>>>` a `uint32_t`), a local whose every value is a whole number
+within 2^53, never NaN or -0, is an integer (32 bits when every value written to
+it is a 32-bit result already, else an `int64_t`), + - * and comparisons of
+such values are integer operations, and a double is made only where one is
+wanted. An access whose index is proved a whole number from 0 to the array's
+length - 1 (`i < a.length`, `Math.min(a.length, b.length)`, `i + 1` below
+`a.length - 1`) has no test, an integer index has one unsigned compare, and an
+element of an integer typed array read there is an integer.
 
-Where a local is a whole number in every value but the analysis cannot rule out
-NaN, a read from outside an array or growth past 2^53, the function gets a fast
-copy that speculates (`facts.ts`, `Speculation`): the local is an `int64_t`
-there, each write the analysis could not prove is checked first, and a value
-that fails the check hands every speculated local back as a double and goes on
-at that same statement in the plain copy — a deoptimisation, decided and laid
-out at compile time. The plain copy is the function as written, so the answer
-never changes; tests plant a guard that never fails and see the answers change.
+Where a loop's numbers are whole by what it does but the analysis cannot rule
+out a fraction, NaN or growth past 2^53 where they come from (a parameter, a
+bound, a stride), the loop is a region (`facts.ts`, `Region`): a fast copy holds
+them as `int64_t`, behind one check at its entry that each comes in whole; each
+write in it the analysis could not prove is checked first, and a value that
+fails hands the loop's speculated locals back as doubles and goes on at that
+same statement in the loop as written, which is also what runs when the entry
+check fails — a deoptimisation, decided and laid out at compile time. The
+region's facts come from the function analysed again under its assumptions,
+which reach no other function. The loop as written is the loop as written, so
+the answer never changes.
 
 A counted loop whose passes are independent (`src/parallel.ts`: each array it
 writes is written and read only at `i + c`, every local it writes is declared in
@@ -179,13 +186,8 @@ without changing a result (`src/loops.ts`):
 - a counted loop (`for (i = a; i < X; i++)`, `X` unchanged in it) tests once at
   entry that every `arr[i + c]` is inside its array, and runs a copy whose
   accesses skip their own test, indexed by a `uint32_t`;
-- a loop whose index locals move only by whole steps keeps each in an int64
-  shadow while it is a whole number within 2^53, testing an access with one
-  unsigned compare; a pass that could take a shadow out of that range goes on in
-  the loop as written, and a loop whose own test holds every such local in needs
-  no per-pass check at all;
 - a local that only carries an element between arrays of one type is held as
-  that element's C type.
+  that element's C type (`reprs.ts`).
 
 Each takes the loop as written whenever its entry test fails, so the answer is
 the same bit for bit; `module.test.ts` covers the edges (a -0 or fractional
@@ -201,7 +203,7 @@ interpreter and C emitter.
 | `frontend.ts` | `lowerModule` (language) and `lowerProgram` (ECS) share one lowerer |
 | `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare |
 | `ranges.ts` | range analysis over the SSA: each value's interval, whether it may be a fraction, NaN, -0 or a read from outside an array, and bounds against array lengths |
-| `facts.ts` | what the analysis proves, as the emitter asks it: locals held as int64, accesses that need no test |
+| `facts.ts` | what the analysis proves, as the emitter asks it: locals held as integers, accesses that need no test, and the loops worth speculating in (a fast copy holding numbers that come in whole as int64, guarded, the loop as written behind it) |
 | `reprs.ts` | representation inference: whether each number is computed as an int32, a uint32, an int64 or a double, and how each local is held; the emitter converts only at the edges |
 | `codegen.ts` | `emitModuleC` (language) and `emitC` (ECS) share one emitter and one runtime |
 | `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask |
@@ -254,5 +256,6 @@ pnpm typecheck
 - `parallel.test.ts` — a parallel loop over two overlapping views of one buffer answers as JS does, and one starting below 0 writes nothing before its array;
 - `build.test.ts` — `estella-compile`: the C builds clean, and the wasm wrapper answers as the TypeScript for every export (`$EMCC` or emcc on `PATH`);
 - `bits.test.ts` — numbers computed as integers: bitwise operators, `>>>` past 2^31, imul, clz32, sums and indices of them, the three ways, and the C taking a bitwise operand of an integer by a cast;
+- `regions.test.ts` — loops speculated in, the three ways: whole or fractional at the entry and partway through, left by break and return, two in one function, one in a function that calls itself;
 - `runtime.test.ts` — the embedded runtime is the files as they are, and every header a module can get compiles alone with `-Wall -Wextra -Werror`, natively, counting what is alive and on the engine's heap;
 - `bench.test.ts` — n-body, spectral-norm and fannkuch-redux as kernels, C against node bit for bit; `ESTELLA_BENCH=1` times them at full size.

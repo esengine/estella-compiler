@@ -11,9 +11,16 @@
  *          0 to the array's length - 1 wherever they run. An expression lowered
  *          in two places (a step copied before a `continue`) has both values'
  *          ranges joined: a fact holds only if it holds at each.
+ *
+ *          A loop not inside another is a region the emitter may speculate in: locals it reads that may be
+ *          fractions, NaN or past 2^53 by what the analysis can see, but every value of which the loop gives a
+ *          whole number when they come in whole, are held as int64 in a fast copy of the loop. Its entry checks
+ *          they come in whole, each write it cannot prove whole is guarded, and a failed check goes on in the
+ *          loop as written (codegen.ts). The region's facts come from the function analysed again taking those
+ *          values to be whole (ranges.ts analyzeRegion): an assumption reaches no other function.
  */
 import type { EirFn, Expr, Stmt } from './eir';
-import { analyzeModule, insideArray, join, type Range, type Ranges } from './ranges';
+import { analyzeModule, analyzeRegion, insideArray, join, type Range, type Ranges } from './ranges';
 import { wholeRange } from './reprs';
 import { buildSsa, type SsaFn, type ValueId } from './ssa';
 
@@ -26,35 +33,23 @@ export interface FnFacts {
     localRange(id: number): Range | null;
     /** Index expressions every access by which is inside its array. */
     readonly insideIndex: ReadonlySet<Expr>;
-    /**
-     * The function's fast copy, when speculating pays: these facts hold while
-     * every guarded write's value is a whole number within ±2^52, never NaN or
-     * -0, and a write that is not goes on in the plain copy (codegen.ts).
-     */
-    readonly speculation: Speculation | null;
+    /** Each loop not inside another in which speculating pays, by its statement. */
+    readonly regions: ReadonlyMap<Stmt, Region>;
 }
 
-export interface Speculation {
+/** A loop's fast copy: its facts while every speculated local holds a whole number within ±2^52, never NaN or -0. */
+export interface Region {
     range(e: Expr): Range | null;
     localRange(id: number): Range | null;
     /** Every int64 local of the fast copy: the proven ones and the speculated ones. */
     readonly intLocals: ReadonlySet<number>;
-    /** The locals only the fast copy holds as int64. */
+    /** The locals (and parameters) only the fast copy holds as int64; its entry checks each. */
     readonly speculated: ReadonlySet<number>;
+    /** The speculated locals the loop writes: what a fast copy hands back as doubles when it ends. */
+    readonly written: ReadonlySet<number>;
     /** Writes to a speculated local whose value a guard checks before it is stored. */
     readonly guarded: ReadonlySet<Stmt>;
     readonly insideIndex: ReadonlySet<Expr>;
-}
-
-/** Each `let` and local `assign` in a body, with the local it writes. */
-function localWrites(body: readonly Stmt[], out = new Map<Stmt, number>()): Map<Stmt, number> {
-    for (const s of body) {
-        if (s.s === 'let') out.set(s, s.id);
-        else if (s.s === 'assign' && s.target.p === 'local') out.set(s, s.target.id);
-        else if (s.s === 'if') { localWrites(s.then, out); localWrites(s.otherwise, out); }
-        else if (s.s === 'while' || s.s === 'rowLoop') localWrites(s.body, out);
-    }
-    return out;
 }
 
 /** Whether evaluating `e` calls a module function, which a guard may not run twice. */
@@ -99,72 +94,163 @@ function factsOf(fn: EirFn, f: SsaFn, r: Ranges): {
     return { range, localRange, intLocals, insideIndex };
 }
 
-/** The facts of every function in a module, with each one's speculation. */
+/** What a loop reads and writes, local by local: the region a speculation is made in. */
+interface RegionUses {
+    readonly reads: Map<number, Expr[]>;
+    readonly writes: Map<number, Stmt[]>;
+    /** Locals a write in the loop cannot speculate: one from Math.random, or one that calls a module function. */
+    readonly unsafe: Set<number>;
+    /** Locals read as an index (or a term of one) or as a side of a comparison: worth holding whole unwritten. */
+    readonly wanted: Set<number>;
+}
+
+function regionUses(loop: Stmt & { s: 'while' }): RegionUses {
+    const u: RegionUses = { reads: new Map(), writes: new Map(), unsafe: new Set(), wanted: new Set() };
+    const add = <K, V>(m: Map<K, V[]>, k: K, v: V): void => { m.set(k, [...(m.get(k) ?? []), v]); };
+    const localOf = (e: Expr): number | null => (e.e === 'read' && e.place.p === 'local' ? e.place.id : null);
+    const want = (e: Expr): void => {
+        const id = localOf(e);
+        if (id !== null) u.wanted.add(id);
+        else if (e.e === 'bin' && (e.op === '+' || e.op === '-')) { want(e.l); want(e.r); }
+    };
+    const expr = (e: Expr): void => {
+        switch (e.e) {
+            case 'read': if (e.place.p === 'local') add(u.reads, e.place.id, e); break;
+            case 'index': want(e.index); expr(e.index); break;
+            case 'bin':
+                if (['<', '<=', '>', '>=', '==', '!='].includes(e.op)) { want(e.l); want(e.r); }
+                expr(e.l); expr(e.r); break;
+            case 'logic': expr(e.l); expr(e.r); break;
+            case 'neg': case 'not': expr(e.v); break;
+            case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
+            case 'call': case 'strop': case 'lop': case 'oop': e.args.forEach(expr); break;
+            case 'object': e.fields.forEach(([, f]) => expr(f)); break;
+            default: break;
+        }
+    };
+    const stmts = (list: readonly Stmt[]): void => {
+        for (const st of list) {
+            switch (st.s) {
+                case 'let': add(u.writes, st.id, st); if (calls(st.value)) u.unsafe.add(st.id); expr(st.value); break;
+                case 'assign':
+                    if (st.target.p === 'local') { add(u.writes, st.target.id, st); if (calls(st.value)) u.unsafe.add(st.target.id); }
+                    expr(st.value); break;
+                case 'random': u.unsafe.add(st.id); break;
+                case 'store': want(st.index); expr(st.index); expr(st.value); break;
+                case 'do': expr(st.value); break;
+                case 'return': if (st.value) expr(st.value); break;
+                case 'emit': st.args.forEach(expr); break;
+                case 'if': expr(st.cond); stmts(st.then); stmts(st.otherwise); break;
+                case 'while': expr(st.cond); stmts(st.body); break;
+                case 'rowLoop': stmts(st.body); break;
+                default: break;
+            }
+        }
+    };
+    expr(loop.cond);
+    stmts(loop.body);
+    return u;
+}
+
+/** The locals an expression reads. */
+function localsIn(e: Expr, out: Set<number> = new Set()): Set<number> {
+    JSON.stringify(e, (_k, v: unknown) => {
+        const x = v as { e?: string; place?: { p: string; id: number } } | null;
+        if (x && x.e === 'read' && x.place?.p === 'local') out.add(x.place.id);
+        return v;
+    });
+    return out;
+}
+
+/** The loops of a body not inside another loop. */
+function outerLoops(body: readonly Stmt[], out: (Stmt & { s: 'while' })[] = []): (Stmt & { s: 'while' })[] {
+    for (const s of body) {
+        if (s.s === 'while') out.push(s);
+        else if (s.s === 'if') { outerLoops(s.then, out); outerLoops(s.otherwise, out); }
+    }
+    return out;
+}
+
+/**
+ * A loop's region, if any local is worth speculating in it. Candidates: the number locals and parameters not
+ * already whole that the loop writes (not from Math.random or a call), and ones it only reads as an index or a side
+ * of a comparison (a loop's bound). Taking every value a candidate holds where the loop reads it to be whole (what
+ * the entry check and the guards make so), a written one stays if no value the loop writes to it can then be a
+ * fraction or -0, which no guard could make whole; until the set holds still. The region's facts take the writes
+ * to be whole too, and each write that assumption narrows is guarded.
+ */
+function regionOf(fn: EirFn, f: SsaFn, loop: Stmt & { s: 'while' }, module: ReadonlyMap<string, Ranges>, plain: FnFacts): Region | null {
+    const u = regionUses(loop);
+    const numbers = new Map([...fn.params, ...fn.locals].map((l) => [l.id, l.type.k === 'f64'] as const));
+    const readIds = (id: number): ValueId[] => (u.reads.get(id) ?? []).flatMap((e) => f.exprs.get(e) ?? []);
+    const writeIds = (id: number): ValueId[] => (u.writes.get(id) ?? []).flatMap((st) => f.writes.get(st) ?? []);
+    // Each round: of the candidates, keep those no value the loop writes to can be a fraction or -0 (taking what
+    // comes in whole, which the entry check and the guards make so); then keep of those only what is worth holding
+    // whole: what indexes or is compared, and what a value written to such a local is made from, through kept
+    // locals alone. Until the set holds still.
+    let candidates = new Set<number>();
+    for (const id of new Set([...u.reads.keys(), ...u.writes.keys()])) {
+        if (numbers.get(id) && !plain.intLocals.has(id) && !u.unsafe.has(id)) candidates.add(id);
+    }
+    // What a read gives that no write in the loop made: a value coming in, or a meeting of writes (a phi). A value
+    // written in the loop is never taken to be whole here: a local the loop defines reads its own write, and
+    // assuming that would prove the write.
+    const comingIn = (): ValueId[] => {
+        const written = new Set([...candidates].flatMap(writeIds));
+        return [...candidates].flatMap(readIds).filter((v) => !written.has(v));
+    };
+    for (let round = 0; candidates.size > 0; round++) {
+        if (round === 16) return null;
+        const r = analyzeRegion(f, module, new Set(comingIn()));
+        const whole = new Set([...candidates].filter((id) => writeIds(id).filter((v) => r.reachable.has(f.values[v]!.block))
+            .every((v) => !r.of(v).frac && !r.of(v).negz)));
+        const worth = new Set([...u.wanted].filter((id) => whole.has(id)));
+        for (let grew = true; grew;) {
+            grew = false;
+            for (const id of [...worth]) {
+                for (const st of u.writes.get(id) ?? []) {
+                    for (const from of localsIn((st as { value: Expr }).value)) {
+                        if (whole.has(from) && !worth.has(from)) { worth.add(from); grew = true; }
+                    }
+                }
+            }
+        }
+        const same = worth.size === candidates.size;
+        candidates = worth;
+        if (same) break;
+    }
+    if (candidates.size === 0) return null;
+    const r = analyzeRegion(f, module, new Set([...candidates].flatMap((id) => [...readIds(id), ...writeIds(id)])));
+    const sf = factsOf(fn, f, r);
+    const guarded = new Set<Stmt>();
+    const written = new Set<number>();
+    for (const id of candidates) {
+        for (const st of u.writes.get(id) ?? []) {
+            written.add(id);
+            if ((f.writes.get(st) ?? []).some((v) => r.assumed.has(v))) guarded.add(st);
+        }
+    }
+    return {
+        range: sf.range, localRange: sf.localRange, insideIndex: sf.insideIndex,
+        intLocals: new Set([...plain.intLocals, ...candidates]), speculated: candidates, written, guarded,
+    };
+}
+
+/** The facts of every function in a module, with the regions each may speculate in. */
 export function moduleFacts(fns: ReadonlyMap<string, EirFn>): Map<string, FnFacts> {
     const ssa = new Map<string, SsaFn>([...fns].map(([n, f]) => [n, buildSsa(f)]));
     const proven = analyzeModule(ssa);
-    const plain = new Map([...fns].map(([n, fn]) => [n, factsOf(fn, ssa.get(n)!, proven.get(n)!)]));
-
-    // Candidates: locals every value of which is whole and never -0 already, but
-    // which may be NaN, an outside read or past 2^53 — what a guard can rule out.
-    const writes = new Map([...fns].map(([n, fn]) => [n, localWrites(fn.body)]));
-    let candidates = new Map<string, Set<number>>();
-    for (const [n, fn] of fns) {
-        const f = ssa.get(n)!;
-        const r = proven.get(n)!;
-        const set = new Set<number>();
-        const unsafe = new Set([...writes.get(n)!].filter(([st]) => calls((st as { value: Expr }).value)).map(([, id]) => id));
-        for (const l of fn.locals) {
-            if (l.type.k !== 'f64' || plain.get(n)!.intLocals.has(l.id) || unsafe.has(l.id)) continue;
-            const ids = (f.locals.get(l.id) ?? []).filter((id) => r.reachable.has(f.values[id]!.block));
-            if (ids.length > 0 && ids.every((id) => !r.of(id).frac && !r.of(id).negz)) set.add(l.id);
-        }
-        if (set.size > 0) candidates.set(n, set);
-    }
-    // Assume each candidate's writes; keep the candidates that come out whole, and
-    // again, until the set holds still. The analysis the facts come from assumes
-    // exactly the speculated locals' writes, each of which a guard checks.
-    const assumeOf = (sets: ReadonlyMap<string, ReadonlySet<number>>): Map<string, Set<ValueId>> => new Map([...sets].map(([n, set]) => {
-        const f = ssa.get(n)!;
-        const ids = new Set<ValueId>();
-        for (const [st, id] of writes.get(n)!) if (set.has(id)) for (const v of f.writes.get(st) ?? []) ids.add(v);
-        return [n, ids] as const;
-    }));
-    let spec = proven;
-    for (let round = 0; ; round++) {
-        if (candidates.size === 0) break;
-        if (round === 8) { candidates = new Map(); break; }
-        spec = analyzeModule(ssa, assumeOf(candidates));
-        const next = new Map<string, Set<number>>();
-        for (const [n, set] of candidates) {
-            const whole = factsOf(fns.get(n)!, ssa.get(n)!, spec.get(n)!).intLocals;
-            const kept = new Set([...set].filter((id) => whole.has(id)));
-            if (kept.size > 0) next.set(n, kept);
-        }
-        const same = next.size === candidates.size && [...next].every(([n, s2]) => s2.size === candidates.get(n)!.size);
-        candidates = next;
-        if (same) break;
-    }
-
     const out = new Map<string, FnFacts>();
     for (const [name, fn] of fns) {
-        const base = plain.get(name)!;
-        const speculated = candidates.get(name);
-        let speculation: Speculation | null = null;
-        if (speculated && speculated.size > 0) {
-            const f = ssa.get(name)!;
-            const r = spec.get(name)!;
-            const sf = factsOf(fn, f, r);
-            const guarded = new Set<Stmt>();
-            for (const [st, id] of writes.get(name)!) {
-                if (speculated.has(id) && (f.writes.get(st) ?? []).some((v) => r.assumed.has(v))) guarded.add(st);
-            }
-            speculation = {
-                range: sf.range, localRange: sf.localRange, insideIndex: sf.insideIndex, guarded, speculated,
-                intLocals: new Set([...base.intLocals, ...speculated]),
-            };
+        const f = ssa.get(name)!;
+        const base = factsOf(fn, f, proven.get(name)!);
+        const plain: FnFacts = { ...base, regions: new Map() };
+        const regions = new Map<Stmt, Region>();
+        for (const loop of outerLoops(fn.body)) {
+            const region = regionOf(fn, f, loop, proven, plain);
+            if (region) regions.set(loop, region);
         }
-        out.set(name, { ...base, speculation });
+        out.set(name, { ...base, regions });
     }
     return out;
 }
