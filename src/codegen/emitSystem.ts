@@ -211,6 +211,9 @@ export class SystemEmitter extends FnEmitter {
         }
         this.declare(sys.locals.filter((l) => !bound.has(l.id)), reads, 1);
         this.stmts(sys.body, 1);
+        // Where a helper's throw ends the call (es_thrown set): what was appended is handed over first, as the
+        // interpreter's Commands and events are flushed when a system throws, and the host throws after.
+        if (this.lines.slice(head).some((l) => l.includes('goto es_unwind;'))) this.line(0, 'es_unwind:;');
         if (emits) this.line(1, '*es_cmd_at = es_cmd_n;');
         if (sends) this.line(1, '*es_ev_at = es_ev_n;');
         this.line(0, '}');

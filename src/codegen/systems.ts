@@ -4,14 +4,16 @@
  * @file    codegen/systems.ts
  * @brief   A module of systems as C, against the SysCtx contract: the source, its offsets and its manifest.
  */
+import { moduleEffects } from '../effects';
 import { moduleFacts, type FnFacts } from '../facts';
-import { listRuntime, refRuntime, stringRuntime } from '../runtime';
+import { THROWN_EXPORTS } from '../runtime';
 import { abiHandshake, planFor, type AbiHandshake, type AbiLayout, type SysPlan } from '../abi';
 import type { CallSite, CompShape, EirModule, EirSystem } from '../eir';
 import { ADDR_MIX, runtimeHeader } from './abiHeader';
 import { cSymbol, fnSignature, structTypedefs } from './ctypes';
-import { calledFns, stringsOf, writesCommands } from './walk';
+import { calledFns, callsAny, stringsOf, writesCommands } from './walk';
 import { moduleState } from './literals';
+import { counted as holdsCounted, refPartsOf, refRuntimeOf } from './refParts';
 import type { Unit } from './emitState';
 import { FnEmitter } from './emitFn';
 import { SystemEmitter } from './emitSystem';
@@ -62,6 +64,11 @@ export interface CModule {
      */
     readonly calls: readonly CallSite[];
     /**
+     * The names a throw names (es_thrown_field_id's numbers index it), for the manifest: the module shares the
+     * engine's memory and may hold no string of its own. Empty where no system can throw.
+     */
+    readonly throwNames: readonly string[];
+    /**
      * The handshake: what this module baked in about the ENGINE and about the
      * PROJECT, each so a loader can say which one moved.
      */
@@ -78,6 +85,20 @@ export interface CModule {
  * reaction to invalid EIR is to throw, which is the right reaction to a compiler
  * bug and the wrong one to a source file outside the subset.
  */
+/**
+ * The helpers the systems call, what they hold, and what each may write or throw (effects.ts), as a module of
+ * functions reads them: one answer for the C (the order of operands, the tests after calls, threads; a system that
+ * calls one that throws stops there and says so) and for the declaration a host reads (`throws`).
+ */
+function helpersOf(module: EirModule, systems: readonly EirSystem[]) {
+    const called = calledFns(module, systems);
+    const helperFns = called.map((name) => module.fns.get(name)!);
+    const shown = JSON.stringify(helperFns);
+    const boxed = [...(module.structs?.values() ?? [])].filter((d) => d.boxed && shown.includes(`"name":"${d.name}"`));
+    const parts = refPartsOf(helperFns, boxed);
+    return { called, helperFns, parts, effects: moduleEffects(new Map(called.map((n) => [n, module.fns.get(n)!])), parts.stringLists) };
+}
+
 export function emitC(
     module: EirModule,
     layout: AbiLayout,
@@ -95,11 +116,12 @@ export function emitC(
     // Module functions first: a system may call one, and C wants it declared
     // before the call. Only the ones still reachable after the inliner ran are
     // emitted, because an unreferenced static would warn.
-    const called = calledFns(module, systems);
-    // The object shapes they hold by value, then each declared: a helper compiled whole may call another, or itself.
-    const shown = JSON.stringify(called.map((name) => module.fns.get(name)!));
-    // All held by value, when any is used: one may hold another, and a typedef nothing names costs nothing.
-    const shapes = shown.includes('"k":"struct"') ? [...(module.structs?.values() ?? [])].filter((d) => !d.boxed) : [];
+    const { called, helperFns, parts, effects } = helpersOf(module, systems);
+    const allShapes = [...(module.structs?.values() ?? [])];
+    // The object shapes they hold, then each helper declared: one compiled whole may call another, or itself.
+    // All of them when any is used: one may hold another, and a typedef nothing names costs nothing.
+    const shown = JSON.stringify(helperFns);
+    const shapes = /"k":"(struct|obj)"/.test(shown) ? allShapes.filter((d) => !d.boxed || parts.objects) : [];
     if (shapes.length > 0) bodies.push(...structTypedefs(shapes));
     if (called.length > 0) bodies.push(...called.map((name) => `${fnSignature(module.fns.get(name)!)};`), '');
     // What the range analysis proves of them: int64 locals and untested accesses, as in a module of functions.
@@ -110,11 +132,12 @@ export function emitC(
     } catch (e) {
         if (!(e instanceof Error) || !e.message.startsWith('ssa: ')) throw e;
     }
-    // Strings and arrays a helper holds run on the language runtime, written into this unit with the literals.
-    const counted = /"k":"(string|list|obj)"/.test(shown);
+    // Strings, arrays and objects a helper holds run on the language runtime, written into this unit with the literals.
+    const counted = holdsCounted(parts);
     const literals = new Map<string, string>();
     const unit: Unit = {
-        layout, offsets, literals, structDefs: module.structs ?? new Map(), pure: new Set(), throwers: new Set(), undefStrings: false,
+        layout, offsets, literals, structDefs: module.structs ?? new Map(), pure: effects.pure, throwers: effects.throws,
+        undefStrings: parts.stringLists, throwNames: new Map(),
     };
     const helpers: string[] = [];
     for (const name of called) {
@@ -123,25 +146,30 @@ export function emitC(
         helpers.push(e.text);
     }
     if (counted) {
-        bodies.unshift(refRuntime(), ...(shown.includes('"k":"string"') ? [stringRuntime()] : []),
-            ...(shown.includes('"k":"list","elem":{"k":"f64"}') ? [listRuntime()] : []), '#ifdef ES_REF_COUNT', 'long es_ref_live = 0;', '#endif',
-            ...moduleState(literals), '');
+        bodies.unshift(refRuntimeOf(parts), '#ifdef ES_REF_COUNT', 'long es_ref_live = 0;', '#endif', ...moduleState(literals), '');
     }
     bodies.push(...helpers);
-    // The state's size and its writer, and where the loader sets the stack's limits, whose base the state is.
-    const moduleExports = counted ? ['es_state_bytes', 'es_state_init', 'emscripten_stack_set_limits'] : [];
     systems.forEach((sys, i) => {
         const e = new SystemEmitter(unit, plans[i]!);
         e.system(sys);
         bodies.push(e.text);
     });
+    // A system that may throw leaves it for its host to take after the call, with what it wrote before.
+    const throws = systems.some((sys) => callsAny(sys.body, effects.throws));
+    if (throws) bodies.push(THROWN_EXPORTS);
+    // The state's size and its writer, and where the loader sets the stack's limits, whose base the state is.
+    const moduleExports = [
+        ...(counted ? ['es_state_bytes', 'es_state_init', 'emscripten_stack_set_limits'] : []),
+        ...(throws ? ['es_take_thrown', 'es_thrown_field_id'] : []),
+    ];
 
     const manifest = emitManifest(systems, plans);
     const strings = stringsOf(module, systems);
     const calls = plans.flatMap((p) => p.writers)
         .map((w) => module.calls?.get(w.event))
         .filter((c): c is CallSite => c !== undefined);
-    const handshake = abiHandshake(module.comps, plans, addressBytes, strings, calls);
+    const throwNames = throws ? [...unit.throwNames.keys()] : [];
+    const handshake = abiHandshake(module.comps, plans, addressBytes, strings, calls, throwNames);
     const contractWords = [
         ['es_module_contract_lo', handshake.moduleContract.slice(8)],
         ['es_module_contract_hi', handshake.moduleContract.slice(0, 8)],
@@ -202,16 +230,33 @@ export function emitC(
         offsets: offsetsHeader,
         source,
         decls,
-        link: LINK_UNIT,
-        // With the state's two functions where a helper holds strings or arrays (see moduleState).
+        link: linkUnit(throws),
+        // With the state's two functions where a helper holds strings or arrays (see moduleState), and what takes a throw.
         symbols: [...systems.map((s) => cSymbol(s.name)), ...contractWords.map(([name]) => name), ...moduleExports],
         strings,
         calls,
+        throwNames,
         handshake,
     };
 }
 
-/** The link unit: the same for every module, as everything it names is the module's ABI. */
+/**
+ * The link unit: what it names is the module's ABI, so it is the same for every module but one whose systems may
+ * throw, which also hands over what takes the throw (es_aot_register_thrown, after es_aot_register_linked).
+ */
+function linkUnit(throws: boolean): string {
+    if (!throws) return LINK_UNIT;
+    const unit = LINK_UNIT
+        .replace('uint32_t es_module_contract_hi(void);\n', 'uint32_t es_module_contract_hi(void);\nint es_take_thrown(void);\nuint32_t es_thrown_field_id(void);\n')
+        .replace('void es_link_systems(void);\n', 'void es_aot_register_thrown(int (*take_thrown)(void), uint32_t (*thrown_field)(void));\n\nvoid es_link_systems(void);\n')
+        .replace('                           es_module_contract_lo, es_module_contract_hi);\n',
+            '                           es_module_contract_lo, es_module_contract_hi);\n    es_aot_register_thrown(es_take_thrown, es_thrown_field_id);\n');
+    if ((unit.match(/es_thrown_field_id/g) ?? []).length !== 2 || !unit.includes('void es_aot_register_thrown(')) {
+        throw new Error('codegen: the link unit has moved under linkUnit, which writes the thrown registration into it');
+    }
+    return unit;
+}
+
 const LINK_UNIT = `/* GENERATED by @estella/compiler — do not edit. */
 /* For a host that links this module into the app rather than loading it: the
    symbols a loader would have read out of a library, handed over at load time. */
@@ -300,6 +345,9 @@ export interface ModuleDeclaration {
     readonly writers: { slot: number; event: string; fields: string[] }[];
     /** Whether the body appends a command record, which a host has to flush. */
     readonly commands: boolean;
+    /** Whether a call may end in a TypeError (a helper reading a field of undefined), which a host has to take
+     *  with es_take_thrown after applying what the call wrote, and throw. */
+    readonly throws: boolean;
 }
 
 export function moduleDeclarations(
@@ -308,6 +356,7 @@ export function moduleDeclarations(
 ): ModuleDeclaration[] {
     const fieldsOf = (table: ReadonlyMap<string, CompShape>, name: string): string[] =>
         [...(table.get(name)?.fields.keys() ?? [])];
+    const throwers = helpersOf(module, systems).effects.throws;
     return systems.map((sys) => {
         const plan = planFor(sys);
         return {
@@ -326,6 +375,7 @@ export function moduleDeclarations(
                 slot: w.slot, event: w.event, fields: fieldsOf(module.events, w.event),
             })),
             commands: writesCommands(sys, plan),
+            throws: callsAny(sys.body, throwers),
         };
     });
 }

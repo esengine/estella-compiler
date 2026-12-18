@@ -350,8 +350,14 @@ export function runSystemOn(sys: EirSystem, host: EirHost, fns: Fns = new Map())
         }
         else throw new Error(`EIR: '${p.name}' has no parameter binding for ${p.type.k}`);
     }
-    exec(sys.body, frame, fns, host, owners);
-    host.flush();
+    // A system that throws (a helper reading a field of undefined) has its commands and events flushed first, as
+    // the SDK's runner flushes a closure's Commands before the throw goes on: what compiled code appended before
+    // its throw is handed over the same way.
+    try {
+        exec(sys.body, frame, fns, host, owners);
+    } finally {
+        host.flush();
+    }
 }
 
 /**

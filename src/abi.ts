@@ -508,6 +508,8 @@ export function abiHandshake(
     strings: readonly string[] = [],
     /** The deferred calls the code makes: what the host will call, so part of the contract too. */
     calls: readonly CallSite[] = [],
+    /** The names a throw names, by the numbers the code records: a sidecar from another build would misname them. */
+    throwNames: readonly string[] = [],
 ): AbiHandshake {
     // Scoped to the components the compiled systems NAME: adding an unrelated
     // component to a project must not invalidate a module that never reads it.
@@ -552,6 +554,7 @@ export function abiHandshake(
             projectShapes, ...plans.map(contractLine),
             ...(strings.length > 0 ? [`strings ${JSON.stringify(strings)}`] : []),
             ...(calls.length > 0 ? [`calls ${JSON.stringify(calls)}`] : []),
+            ...(throwNames.length > 0 ? [`throws ${JSON.stringify(throwNames)}`] : []),
         ].join('\n')),
     };
 }

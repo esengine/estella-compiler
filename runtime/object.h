@@ -33,8 +33,10 @@ typedef struct es_obj { uint32_t rc; uint32_t size; union { void (*drop)(void *)
    Not an object of the module's: a module sharing the engine's memory holds none. */
 #define ES_UNDEF ((es_obj *)(uintptr_t)16u)
 
-/* What was thrown, if anything (es_thrown, in the module's state): 1 a field read of undefined, 2 a field written; and which field. */
-static inline void es_throw(int kind, const char *field) { es_thrown = kind; es_thrown_field = field; }
+/* What was thrown, if anything (es_thrown, in the module's state): 1 a field read of undefined, 2 a field written;
+   and which field, by its number in the module's table of thrown names: a module sharing the engine's memory may
+   hold no string of its own, so the names are beside it (thrown_exports.h). */
+static inline void es_throw(int kind, uint32_t field) { es_thrown = kind; es_thrown_field = field; }
 
 /* A new object of size bytes, zeroed, its count 1: one of its size let go of before, when one is kept. */
 ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *)) {

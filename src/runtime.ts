@@ -127,9 +127,20 @@ ES_EXPORT void es_list_drop(es_list *l);`;
 export const OBJECT_DECLS = `ES_EXPORT void *es_obj_new(uint32_t n, uint32_t kind);
 ES_EXPORT void es_obj_put_obj(void *o, uint32_t k, void *v);
 ES_EXPORT void *es_undefined(void);
-ES_EXPORT void es_obj_drop(void *o);
-ES_EXPORT int es_take_thrown(void);
-ES_EXPORT const char *es_thrown_name(void);`;
+ES_EXPORT void es_obj_drop(void *o);`;
+
+/** What a caller outside C takes a throw with (thrown_exports.h), and its prototypes. */
+export const THROWN_EXPORTS = RUNTIME['thrown_exports.h'];
+export const THROWN_DECLS = `ES_EXPORT int es_take_thrown(void);
+ES_EXPORT uint32_t es_thrown_field_id(void);`;
+
+/** A module of functions' table of thrown names, and what reads the last throw's name out of it: a C caller's
+ *  convenience, as such a module may hold data (one of systems may not, and names them in its manifest). */
+export function thrownNames(names: readonly string[]): string {
+    return `static const char *const es_throw_names[] = { ${names.map((n) => JSON.stringify(n)).join(', ') || '""'} };
+ES_EXPORT const char *es_thrown_name(void) { return es_throw_names[es_thrown_field]; }`;
+}
+export const THROWN_NAME_DECL = 'ES_EXPORT const char *es_thrown_name(void);';
 
 /** The prototypes of an array of counted elements' exports, for a caller to include. */
 function countedDecls(L: string, E: string): string {

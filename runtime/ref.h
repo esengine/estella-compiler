@@ -93,7 +93,7 @@ typedef struct es_str {
 #define ES_POOL_KEEP 1024u
 typedef struct es_state {
     int thrown;
-    const char *thrown_field;
+    uint32_t thrown_field;
     es_str empty, t, f, undef, undefined_text;
     uint16_t units[18];
     void *pool[ES_POOL_CLASSES];
@@ -139,7 +139,7 @@ static ES_MAYBE_UNUSED const es_str es_str_false_v = { ES_STR_IMMORTAL, 5, es_st
 static ES_MAYBE_UNUSED const es_str es_str_undef_v = { ES_STR_IMMORTAL, 9, es_static_units + 9 };
 static ES_MAYBE_UNUSED const es_str es_str_undefined_text_v = { ES_STR_IMMORTAL, 9, es_static_units + 9 };
 static ES_MAYBE_UNUSED int es_thrown_v = 0;
-static ES_MAYBE_UNUSED const char *es_thrown_field_v = "";
+static ES_MAYBE_UNUSED uint32_t es_thrown_field_v = 0;
 static ES_MAYBE_UNUSED void *es_pool_v[ES_POOL_CLASSES];
 static ES_MAYBE_UNUSED uint32_t es_pooled_v[ES_POOL_CLASSES];
 #define es_thrown es_thrown_v

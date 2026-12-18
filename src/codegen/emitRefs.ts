@@ -91,7 +91,7 @@ export abstract class RefEmitter extends PlaceEmitter {
         const old = this.temp('w');
         const f = refFns(v.type);
         return seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${cType(v.type)}${val} = ${vc}; ${cType(v.type)}${old}; `
-            + (this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } ` : '')
+            + (this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${this.throwName(e.field)}u); goto ${this.throwTo()}; } ` : '')
             + `${old} = ${t}->${cField(e.field)}; ${t}->${cField(e.field)} = ${f.retain}(${val}); ${f.release}(${old}); })`);
     }
 
@@ -119,7 +119,7 @@ export abstract class RefEmitter extends PlaceEmitter {
         // The value first, as JS takes it before it finds no object to write it to.
         const t = this.temp('o');
         const val = this.temp('w');
-        const test = this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } ` : '';
+        const test = this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${this.throwName(e.field)}u); goto ${this.throwTo()}; } ` : '';
         return seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${decl(cType(want), val)} = ${vc}; ${test}${t}->${cField(e.field)} = ${val}; })`);
     }
 
@@ -190,7 +190,7 @@ export abstract class RefEmitter extends PlaceEmitter {
         const v = this.temp('u');
         this.decls.push(`es_str *${v} = NULL;`);
         const receiver = e.args.some((x) => this.writes(x)) ? this.expr(e.args[0]!) : this.borrowed(e.args[0]!);
-        const test = `(void)(${v} = ${receiver}, ${v} == ES_STR_UNDEF ? (es_throw(1, ${JSON.stringify(e.op)}), ({ goto ${this.throwTo()}; 0; })) : 0)`;
+        const test = `(void)(${v} = ${receiver}, ${v} == ES_STR_UNDEF ? (es_throw(1, ${this.throwName(e.op)}u), ({ goto ${this.throwTo()}; 0; })) : 0)`;
         const rest = this.ordered(e.args.slice(1), show, true);
         return { pre: [test, ...rest.pre], vals: [v, ...rest.vals] };
     }

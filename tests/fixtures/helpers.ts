@@ -5,9 +5,9 @@
  * @brief   Systems calling helpers that are more than one return: loops,
  *          branches, early returns, locals, an object held by value, a helper
  *          calling a helper and one calling itself. Each is compiled whole, a C
- *          function the system calls; one that needs a heap is refused.
+ *          function the system calls; one that throws ends its system's call.
  */
-import { defineComponent, defineSystem, Query, Mut } from 'esengine';
+import { defineComponent, defineSystem, Query, Mut, Commands } from 'esengine';
 
 export const Body = defineComponent('FixtureBody', { angle: 0, steps: 0, hits: 0 });
 
@@ -98,16 +98,30 @@ export const heapSystem = defineSystem(
 
 interface Pin { at: number }
 
-/** A helper holding an object kept in an array: its undefined throws, which a system does not pass on yet. */
-function firstPin(n: number): number {
-    const pins: Pin[] = [{ at: n }];
-    return pins[0]!.at;
+/** A helper reading a field of an element an array of objects may not have: undefined's field throws, as in JS. */
+function pinAt(n: number): number {
+    const pins: Pin[] = [{ at: 1 }, { at: 2 }, { at: 3 }];
+    return pins[Math.floor(Math.abs(n)) % 13 === 0 ? 4 : 1]!.at;
 }
 
+/** A helper reading the length of a string an array of strings may not have: the same TypeError. */
+function tagLength(n: number): number {
+    const tags: string[] = ['a', 'bb', 'ccc', 'dddd', 'eeeee', 'ffffff'];
+    return tags[Math.floor(Math.abs(n)) % 17 === 0 ? 9 : 2]!.length;
+}
+
+/**
+ * A system whose helpers throw on some rows: the rows before it are written, the despawns before it applied, and
+ * the call ends in the TypeError JS has.
+ */
 export const throwSystem = defineSystem(
-    [Query(Mut(Body))],
-    (query) => {
-        for (const [, b] of query) b.hits = firstPin(2);
+    [Query(Mut(Body)), Commands()],
+    (query, cmds) => {
+        for (const [e, b] of query) {
+            b.steps = b.steps + 1;
+            if (b.steps % 9 === 0) cmds.despawn(e);
+            b.hits = b.hits + tagLength(b.steps) * 10 + pinAt(b.steps);
+        }
     },
     { name: 'FixtureThrowHelper' },
 );

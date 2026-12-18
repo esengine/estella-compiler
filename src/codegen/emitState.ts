@@ -41,6 +41,9 @@ export interface Unit {
     readonly throwers: ReadonlySet<string>;
     /** The module holds arrays of strings: a string may be undefined, and a method of it throws. */
     readonly undefStrings: boolean;
+    /** The names a throw may name (a field, a string method), each by the number es_throw records: the table is
+     *  beside the module, which may hold no string of its own (thrown_exports.h). */
+    readonly throwNames: Map<string, number>;
 }
 
 /** `pre` evaluated in order by C's comma, then `body`. */
@@ -177,6 +180,13 @@ export abstract class EmitterState {
         return `(${t} = ${owned})`;
     }
 
+    /** The number es_throw records for `name`, its place in the unit's table of thrown names. */
+    protected throwName(name: string): number {
+        let at = this.unit.throwNames.get(name);
+        if (at === undefined) { at = this.unit.throwNames.size; this.unit.throwNames.set(name, at); }
+        return at;
+    }
+
     /** Where a throw goes from here: the current lines' handler. */
     protected throwTo(): string {
         // Outside any statement's lines nothing is made to let go of.
@@ -197,7 +207,7 @@ export abstract class EmitterState {
     /** `o`, an object of type `t`, tested first: undefined throws (`kind` 1 a read, 2 a write of `field`). */
     protected defined(o: string, t: EirType, kind: 1 | 2, field: string): string {
         const v = this.temp('o');
-        return `({ ${cType(t)}${v} = ${o}; if ((void *)${v} == (void *)ES_UNDEF) { es_throw(${kind}, ${JSON.stringify(field)}); goto ${this.throwTo()}; } ${v}; })`;
+        return `({ ${cType(t)}${v} = ${o}; if ((void *)${v} == (void *)ES_UNDEF) { es_throw(${kind}, ${this.throwName(field)}u); goto ${this.throwTo()}; } ${v}; })`;
     }
 
     /** A call `c` to a function of the module: one that may throw is followed by the test, and leaves when it threw. */

@@ -6,7 +6,7 @@
  *          ABI image, for the differentials that compare it with the interpreter.
  */
 import { expect } from 'vitest';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -30,6 +30,10 @@ unsigned char *es_memory;
 #endif
 
 void ES_ENTRY(es_addr_t ctx);
+#if defined(ES_THROWS)
+int es_take_thrown(void);
+uint32_t es_thrown_field_id(void);
+#endif
 
 static unsigned char *img;
 
@@ -115,6 +119,13 @@ int main(int argc, char **argv) {
     ES_ENTRY(relocate(ctxOff, nq, comps, nres));
 #endif
     if (fwrite(img, 1, (size_t)n, stdout) != (size_t)n) return 5;
+#if defined(ES_THROWS)
+    /* What the call threw, if anything: on stderr, the image being stdout. */
+    {
+        int t = es_take_thrown();
+        if (t) fprintf(stderr, "ES_THROWN %d %u\\n", t, (unsigned)es_thrown_field_id());
+    }
+#endif
     return 0;
 }
 `;
@@ -137,6 +148,7 @@ export function build(dir: string, cModule: CModule, symbol: string, how: Addres
     const out = spawnSync(CC!, [
         ...CFLAGS, ...compilerFlags(CC!), '-Wall', '-Wextra',
         ...(how === 'offset' ? ['-DES_ADDR_BASE'] : ['-DES_PARALLEL_MIN_ROWS=0']),
+        ...(cModule.symbols.includes('es_take_thrown') ? ['-DES_THROWS'] : []),
         `-DES_ENTRY=${symbol}`,
         '-o', exe,
         join(dir, 'main.c'), join(dir, 'systems.c'),
@@ -149,7 +161,11 @@ export function build(dir: string, cModule: CModule, symbol: string, how: Addres
     return exe;
 }
 
-export function frameOfC(exe: string, mem: AbiMemory, sys: EirSystem): void {
+/** What a call threw: 1 a field of undefined read, 2 one written, and the field by its number in `throwNames`. */
+export interface CThrown { readonly kind: number; readonly field: number }
+
+/** One frame of the system's C over `mem`, commands flushed; what it threw, if it did, after what it wrote. */
+export function frameOfC(exe: string, mem: AbiMemory, sys: EirSystem): CThrown | null {
     const plan = planFor(sys);
     const call = materialize(mem, plan);
     const image = Buffer.from(mem.buffer);
@@ -160,12 +176,16 @@ export function frameOfC(exe: string, mem: AbiMemory, sys: EirSystem): void {
         String(plan.queries.length),
         ...plan.queries.map((q) => String(q.length)),
     ];
-    const out = execFileSync(exe, [String(image.length), String(call.ctx), ...shape], {
+    const run = spawnSync(exe, [String(image.length), String(call.ctx), ...shape], {
         input: image,
         maxBuffer: image.length * 2 + (1 << 16),
     });
+    expect(run.status, String(run.stderr)).toBe(0);
+    const out = run.stdout;
     expect(out.length, 'the harness returned a different image').toBe(image.length);
     image.set(out);
     flushCommands(mem, call);
+    const thrown = /ES_THROWN (\d+) (\d+)/.exec(String(run.stderr));
+    return thrown ? { kind: Number(thrown[1]), field: Number(thrown[2]) } : null;
 }
 

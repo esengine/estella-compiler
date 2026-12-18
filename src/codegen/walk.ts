@@ -207,3 +207,14 @@ export function reachableFns(fns: ReadonlyMap<string, EirFn>, roots: readonly st
     roots.forEach(visit);
     return [...fns.values()].filter((f) => seen.has(f.name));
 }
+
+/** Whether `stmts` call one of `names` (a call of a module function, at any depth). */
+export function callsAny(stmts: readonly Stmt[], names: ReadonlySet<string>): boolean {
+    let found = false;
+    JSON.stringify(stmts, (_k, v: unknown) => {
+        const call = v as { e?: string; target?: { k: string; name?: string } } | null;
+        if (call && call.e === 'call' && call.target?.k === 'fn' && names.has(call.target.name!)) found = true;
+        return found ? undefined : v;
+    });
+    return found;
+}

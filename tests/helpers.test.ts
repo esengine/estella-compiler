@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-    AbiMemory, builtinShapes, cSymbol, emitC, findHostCC, inlineSystem, lowerProgram, packLayout, runOnAbi, verifySystem,
+    AbiMemory, builtinShapes, cSymbol, emitC, findHostCC, inlineSystem, lowerProgram, moduleDeclarations, packLayout, runOnAbi, verifySystem,
     type EirSystem,
 } from '../src/index';
 import { build, frameOfC } from './cHarness';
@@ -59,10 +59,20 @@ describe('a helper of statements in a system', () => {
         expect(emitC(lowered.module, packLayout(lowered.module.comps), [turn()]).symbols).not.toContain('es_state_init');
     });
 
-    it('is refused where it holds what throws, and says why', () => {
-        expect(lowered.module.systems.map((s) => s.name)).not.toContain('FixtureThrowHelper');
-        const d = lowered.diagnostics.find((x) => x.system === 'FixtureThrowHelper');
-        expect(d?.message).toMatch(/firstPin.*an object kept in an array.*TypeError/);
+    it('holds what throws, and the system that calls it says it may throw', () => {
+        expect(lowered.diagnostics.filter((d) => d.system === 'FixtureThrowHelper')).toEqual([]);
+        const sys = system('FixtureThrowHelper');
+        const [decl] = moduleDeclarations(lowered.module, [sys]);
+        expect(decl!.throws).toBe(true);
+        expect(moduleDeclarations(lowered.module, [turn()])[0]!.throws).toBe(false);
+        const c = emitC(lowered.module, packLayout(lowered.module.comps), [sys]);
+        expect(c.symbols).toEqual(expect.arrayContaining(['es_take_thrown', 'es_thrown_field_id']));
+        // The names a throw names are beside the module, which may hold no string of its own.
+        expect(c.throwNames).toEqual(expect.arrayContaining(['at', 'length']));
+        expect(c.source).toContain('es_unwind:;');
+        // A host that links the module in is handed what takes the throw too.
+        expect(c.link).toContain('es_aot_register_thrown(es_take_thrown, es_thrown_field_id);');
+        expect(emitC(lowered.module, packLayout(lowered.module.comps), [turn()]).link).not.toContain('es_aot_register_thrown');
     });
 
     it('may call another that calls it back, whichever is written first; the rest is inlined', () => {
@@ -98,4 +108,37 @@ describe.skipIf(!CC)('a helper of statements in the emitted C', () => {
             expect(Buffer.from(byC.buffer).equals(Buffer.from(world().buffer))).toBe(false);
         });
     }
+
+    it('FixtureThrowHelper throws where the interpreter throws, the same TypeError, after the same writes', () => {
+        const sys = system('FixtureThrowHelper');
+        const layout = packLayout(lowered.module.comps);
+        for (const how of ['offset', 'pointer'] as const) {
+            const c = emitC(lowered.module, layout, [sys], how === 'pointer' ? 8 : 4);
+            const exe = build(mkdtempSync(join(tmpdir(), 'estella-aot-throws-')), c, cSymbol(sys.name), how);
+            const byInterp = world();
+            const byC = world();
+            let threw = 0;
+            for (let f = 0; f < 12; f++) {
+                let said: string | null = null;
+                try {
+                    runOnAbi(sys, byInterp, layout, lowered.module.fns);
+                } catch (e) {
+                    if (!(e instanceof TypeError)) throw e;
+                    said = e.message;
+                }
+                const thrown = frameOfC(exe, byC, sys);
+                const field = thrown === null ? '' : c.throwNames[thrown.field];
+                const fromC = thrown === null ? null : thrown.kind === 1
+                    ? `Cannot read properties of undefined (reading '${field}')`
+                    : `Cannot set properties of undefined (setting '${field}')`;
+                expect(fromC, `${how}, frame ${f}`).toBe(said);
+                if (said !== null) threw++;
+                // Every row written before the throw, every despawn before it applied: one image.
+                expect(Buffer.from(byC.buffer).equals(Buffer.from(byInterp.buffer)), `${how}, frame ${f}`).toBe(true);
+            }
+            // The premise: some frames throw and some do not.
+            expect(threw).toBeGreaterThan(0);
+            expect(threw).toBeLessThan(12);
+        }
+    });
 });

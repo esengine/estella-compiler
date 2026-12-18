@@ -2541,8 +2541,8 @@ function calleesOf(fn: EirFn): Set<string> {
 /**
  * A helper a system calls, its signature declared (`ret` a number or a boolean). One `return` of an expression is
  * substituted by the inliner; any other body is compiled whole, a C function of its own the systems call, as a
- * module function is: over numbers and booleans, and holding nothing whose undefined throws, as a compiled system
- * passes no throw on.
+ * module function is, taking numbers and booleans. What it holds may throw (a field of an array's missing
+ * object): the system stops there, hands over what it wrote, and its host throws the same TypeError.
  */
 function lowerHelper(
     name: string, decl: ts.SignatureDeclaration, body: ts.ConciseBody, ret: EirType,
@@ -2564,14 +2564,6 @@ function lowerHelper(
     const f = lowerer.lowerBody(name, decl.parameters, body, ret);
     const odd = f.params.find((p) => p.type.k !== 'f64' && p.type.k !== 'bool');
     if (odd) throw new NotInSubset(decl, `parameter '${odd.name}' is a ${typeName(odd.type)}: a system passes numbers and booleans`);
-    // Strings and arrays of numbers it may hold (on the engine's heap); an object kept in an array, or an array of
-    // strings, it may not yet: their undefined throws, and a system passes no throw on.
-    const shown = JSON.stringify(f);
-    const throws = shown.includes('"k":"obj"') ? 'an object kept in an array'
-        : shown.includes('"k":"list","elem":{"k":"string"}') ? 'an array of strings' : null;
-    if (throws) {
-        throw new NotInSubset(decl, `it holds ${throws}, whose undefined throws a TypeError, and a compiled system does not pass a throw on yet`);
-    }
     return f;
 }
 
