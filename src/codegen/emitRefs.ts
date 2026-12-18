@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
+/**
+ * @file    codegen/emitRefs.ts
+ * @brief   Strings, arrays and objects: each borrowed for the statement, or owned by what receives it.
+ */
+import { BOOL, F64, STR_RECEIVER_OPS, type Expr } from '../eir';
+import { cField, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
+import { seq } from './emitState';
+import { PlaceEmitter } from './emitPlaces';
+
+export abstract class RefEmitter extends PlaceEmitter {
+    /**
+     * `e`, a string, array or object, as it is held where it is read: an element of an array, a field of an object,
+     * with no count of its own. Only for an operation that lets go of nothing before it counts what it keeps, with
+     * nothing evaluated between the read and it that could let go of the array or object holding `e` (`ordered`).
+     */
+    protected borrowed(e: Expr): string {
+        if (e.e === 'lop' && e.op === 'get') return `((${cType(e.type)})${this.listValue(e)})`;
+        if (e.e === 'oop' && e.op === 'get') return this.objValue(e);
+        return this.strBorrow(e);
+    }
+
+    /** `e`, a string or an array, borrowed until the end of the current statement. */
+    protected strBorrow(e: Expr): string {
+        switch (e.e) {
+            case 'text': return this.lit(e.value);
+            case 'read': return this.read(e.place, e.type);
+            case 'select':
+                return `(${coerce(this.expr(e.cond), e.cond.type, BOOL)} ? ${this.strBorrow(e.then)} : ${this.strBorrow(e.otherwise)})`;
+            default: return this.tempOwned(this.strOwned(e), e.type);
+        }
+    }
+
+    /** `e`, a string or an array, as the receiver owns it: one count of its own to release. */
+    protected strOwned(e: Expr): string {
+        switch (e.e) {
+            case 'text': return this.lit(e.value);
+            case 'read': case 'select': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
+            case 'lop': return this.listOwned(e);
+            case 'object': return this.objectMade(e);
+            // An array or object a field holds, counted once more for the receiver.
+            case 'oop': return `${refFns(e.type).retain}(${this.objValue(e)})`;
+            case 'call':
+                if (e.target.k !== 'fn') break;
+                return this.callOf(e);
+            case 'strop': {
+                const { pre, vals: a } = this.strArgs(e);
+                const n = e.args.length;
+                const made = ((): string | null => {
+                    switch (e.op) {
+                        case 'concat': case 'plus': return `es_concat(${a[0]}, ${a[1]})`;
+                        case 'fromNumber': return `es_num_str(${a[0]})`;
+                        case 'fromBool': return `es_bool_str(${a[0]})`;
+                        case 'show': return `es_retain(es_str_real(${a[0]}))`;
+                        case 'fromCharCode': return n === 0 ? 'ES_STR_EMPTY' : `es_from_codes((const double[]){ ${a.join(', ')} }, ${n}u)`;
+                        case 'charAt': return `es_char_at(${a[0]}, ${a[1]})`;
+                        case 'slice': case 'substring': return `es_${e.op}(${a[0]}, ${a[1]}, ${n > 2 ? 1 : 0}, ${n > 2 ? a[2] : '0.0'})`;
+                        default: return null;
+                    }
+                })();
+                if (made) return seq(pre, made);
+                break;
+            }
+            default: break;
+        }
+        throw new Error(`codegen: ${e.e} does not make a string`);
+    }
+
+    /** An array operation's arguments in order: arrays and objects borrowed, numbers as doubles. */
+    protected listArgs(e: Expr & { e: 'lop' }): { pre: string[]; vals: string[] } {
+        // An array operation counts what it keeps before it lets go of what it replaces (runtime/reflist.h).
+        return this.ordered(e.args, (c, x) => (x.type.k === 'list' || x.type.k === 'string' ? c : x.type.k === 'obj' ? `(es_obj *)${c}` : coerce(c, x.type, F64)), true);
+    }
+
+    /** A new object held by reference: its fields in the order written, then made. */
+    protected objectMade(e: Expr & { e: 'object' }): string {
+        const name = (e.type as { name: string }).name;
+        const { pre, vals } = this.ordered(e.fields.map(([, v]) => v), (c, x) => (isRef(x.type) ? c : coerce(c, x.type, x.type.k === 'bool' ? BOOL : F64)), true);
+        const at = new Map(e.fields.map(([f], k) => [f, vals[k]!]));
+        const def = this.unit.structDefs.get(name)!;
+        return seq(pre, `es_new_${name}(${def.fields.map(([f]) => at.get(f)!).join(', ')})`);
+    }
+
+    /** `o.f = v` of an array or object: the new one counted, then the old one let go (they may be one). */
+    protected refFieldSet(e: Expr & { e: 'oop' }): string {
+        const [o, v] = [e.args[0]!, e.args[1]!];
+        const { pre, vals: [oc, vc] } = this.ordered(e.args, (c) => c, true);
+        const t = this.temp('o');
+        const val = this.temp('w');
+        const old = this.temp('w');
+        const f = refFns(v.type);
+        return seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${cType(v.type)}${val} = ${vc}; ${cType(v.type)}${old}; `
+            + (this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } ` : '')
+            + `${old} = ${t}->${cField(e.field)}; ${t}->${cField(e.field)} = ${f.retain}(${val}); ${f.release}(${old}); })`);
+    }
+
+    /** An object operation: a field read or written, two objects compared. */
+    protected objValue(e: Expr & { e: 'oop' }): string {
+        const o = e.args[0]!;
+        if (e.op === 'isUndefined') return `((void *)${this.expr(o)} == (void *)ES_UNDEF)`;
+        if (e.op === 'same') {
+            const { pre, vals: [a, b] } = this.ordered(e.args, (c) => c, true);
+            return seq(pre, a === b ? `((void)${a}, 1)` : `((void *)${a} == (void *)${b})`);
+        }
+        if (e.op === 'get') {
+            // An object read for its field alone is borrowed: nothing runs between the read and the field's.
+            const base = this.writes(o) ? this.expr(o) : this.borrowed(o);
+            return `(${this.mayBeUndefined(o) ? this.defined(base, o.type, 1, e.field) : base}->${cField(e.field)})`;
+        }
+        const v = e.args[1]!;
+        if (isRef(v.type)) return this.refFieldSet(e);
+        const want = v.type.k === 'bool' ? BOOL : F64;
+        // An object written borrowed when nothing that runs before the write can let go of it.
+        const borrowed = !this.writes(v) && !this.writes(o);
+        const { pre, vals: [oc, vc] } = borrowed
+            ? { pre: [], vals: [this.borrowed(o), coerce(this.expr(v), v.type, want)] }
+            : this.ordered(e.args, (c, x) => (x === v ? coerce(c, x.type, want) : c));
+        // The value first, as JS takes it before it finds no object to write it to.
+        const t = this.temp('o');
+        const val = this.temp('w');
+        const test = this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${JSON.stringify(e.field)}); goto ${this.throwTo()}; } ` : '';
+        return seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${decl(cType(want), val)} = ${vc}; ${test}${t}->${cField(e.field)} = ${val}; })`);
+    }
+
+    /** An array operation that makes an array, as its receiver owns it. */
+    protected listOwned(e: Expr & { e: 'lop' }): string {
+        const { pre, vals: a } = this.listArgs(e);
+        const opt = (i: number): string => (a.length > i ? `1, ${a[i]}` : '0, 0.0');
+        const list = e.op === 'make' ? e.type : e.args[0]!.type;
+        const L = (op: string): string => listFn(list, op);
+        const elem = list.k === 'list' ? list.elem.k : 'f64';
+        const body = ((): string => {
+            switch (e.op) {
+                case 'make': return a.length === 0 ? `${L('new')}(0u)`
+                    : `${L('make')}((${elem === 'obj' ? 'es_obj *const' : elem === 'string' ? 'es_str *const' : 'const double'}[]){ ${a.join(', ')} }, ${a.length}u)`;
+                case 'slice': return `${L('slice')}(${a[0]}, ${opt(1)}, ${opt(2)})`;
+                // The same array back: one more count, for the receiver to own.
+                case 'fill': return `${L('retain')}(${L('fill')}(${a[0]}, ${a[1]}, ${opt(2)}, ${opt(3)}))`;
+                // An element of an array of objects, counted once more for the receiver; pop hands its count over.
+                case 'get': return elem === 'string' ? `es_retain(es_slist_get(${a[0]}, ${a[1]}))`
+                    : `((${cType(e.type)})es_obj_retain(es_olist_get(${a[0]}, ${a[1]})))`;
+                case 'pop': return elem === 'string' ? `es_slist_pop(${a[0]})` : `((${cType(e.type)})es_olist_pop(${a[0]}))`;
+                default: throw new Error(`codegen: list.${e.op} makes no array`);
+            }
+        })();
+        return seq(pre, body);
+    }
+
+    /** An array operation that answers a number, a boolean, or nothing. */
+    protected listValue(e: Expr & { e: 'lop' }): string {
+        const { pre, vals: a } = this.listArgs(e);
+        const opt = (i: number): string => (a.length > i ? `1, ${a[i]}` : '0, 0.0');
+        const L = (op: string): string => listFn(e.args[0]!.type, op);
+        const body = ((): string => {
+            switch (e.op) {
+                // An element of an array of objects, borrowed: only an object's field read takes one so.
+                case 'get': return `${L('get')}(${a[0]}, ${a[1]})`;
+                case 'length': return `${L('length')}(${a[0]})`;
+                case 'set': return `${L('set')}(${a[0]}, ${a[1]}, ${a[2]})`;
+                case 'setLength': return `${L('set_length')}(${a[0]}, ${a[1]})`;
+                case 'push': {
+                    if (a.length === 2) return `${L('push')}(${a[0]}, ${a[1]})`;
+                    if (a.length === 1) return `${L('length')}(${a[0]})`;
+                    // Every value taken before any is pushed, as JS takes them, into the statement's own array.
+                    const v = this.temp('v');
+                    const k = e.args[1]!.type.k;
+                    this.decls.push(`${k === 'obj' ? 'es_obj *' : k === 'string' ? 'es_str *' : 'double '}${v}[${a.length - 1}] = { 0 };`);
+                    return `(${a.slice(1).map((x, k) => `${v}[${k}] = ${x}`).join(', ')}, ${L('push_n')}(${a[0]}, ${v}, ${a.length - 1}u))`;
+                }
+                case 'pop': return `es_list_pop(${a[0]})`;
+                case 'indexOf': return `${L('index_of')}(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'includes': return `${L('includes')}(${a[0]}, ${a[1]}, ${opt(2)})`;
+                // An array is itself: said so, as C warns of a comparison with itself.
+                case 'same': return a[0] === a[1] ? `((void)${a[0]}, 1)` : `(${a[0]} == ${a[1]})`;
+                default: throw new Error(`codegen: list.${e.op} makes an array`);
+            }
+        })();
+        return seq(pre, body);
+    }
+
+    /** A string operation's arguments in order: strings borrowed, numbers as doubles, booleans as ints. */
+    protected strArgs(e: Expr & { e: 'strop' }): { pre: string[]; vals: string[] } {
+        const show = (c: string, x: Expr): string => (x.type.k === 'string' ? c : x.type.k === 'bool' ? coerce(c, x.type, BOOL) : coerce(c, x.type, F64));
+        // A method of undefined (an array's element that is not there) throws when it is read, before any argument
+        // is taken (STR_RECEIVER_OPS), where the module has such elements: the receiver is held and tested first,
+        // the rest taken after it by C's comma.
+        // A string operation lets go of nothing: its strings are borrowed where nothing else writes.
+        if (!this.unit.undefStrings || !STR_RECEIVER_OPS.has(e.op) || !this.mayBeUndefined(e.args[0]!)) return this.ordered(e.args, show, true);
+        const v = this.temp('u');
+        this.decls.push(`es_str *${v} = NULL;`);
+        const receiver = e.args.some((x) => this.writes(x)) ? this.expr(e.args[0]!) : this.borrowed(e.args[0]!);
+        const test = `(void)(${v} = ${receiver}, ${v} == ES_STR_UNDEF ? (es_throw(1, ${JSON.stringify(e.op)}), ({ goto ${this.throwTo()}; 0; })) : 0)`;
+        const rest = this.ordered(e.args.slice(1), show, true);
+        return { pre: [test, ...rest.pre], vals: [v, ...rest.vals] };
+    }
+
+    /** A string operation that answers a number or a boolean. */
+    protected strValue(e: Expr & { e: 'strop' }): string {
+        const { pre, vals: a } = this.strArgs(e);
+        const opt = (i: number): string => (a.length > i ? `1, ${a[i]}` : '0, 0.0');
+        const body = ((): string => {
+            switch (e.op) {
+                case 'length': return `es_str_len(${a[0]})`;
+                case 'charCodeAt': return `es_char_code_at(${a[0]}, ${a[1]})`;
+                case 'indexOf': return `es_index_of(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'lastIndexOf': return `es_last_index_of(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'includes': return `(es_index_of(${a[0]}, ${a[1]}, ${opt(2)}) >= 0.0)`;
+                case 'startsWith': return `es_starts_with(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'endsWith': return `es_ends_with(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'eq': return `es_str_eq(${a[0]}, ${a[1]})`;
+                case 'isUndefined': return `(${a[0]} == ES_STR_UNDEF)`;
+                case 'ne': return `(!es_str_eq(${a[0]}, ${a[1]}))`;
+                // undefined against anything is false every way.
+                case 'lt': case 'le': case 'gt': case 'ge': return `es_str_${e.op}(${a[0]}, ${a[1]})`;
+                default: throw new Error(`codegen: '${e.op}' makes a string`);
+            }
+        })();
+        return seq(pre, body);
+    }
+}

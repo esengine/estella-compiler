@@ -16,7 +16,7 @@
  *          fractions, NaN or past 2^53 by what the analysis can see, but every value of which the loop gives a
  *          whole number when they come in whole, are held as int64 in a fast copy of the loop. Its entry checks
  *          they come in whole, each write it cannot prove whole is guarded, and a failed check goes on in the
- *          loop as written (codegen.ts). The region's facts come from the function analysed again taking those
+ *          loop as written (codegen/emitLoops.ts). The region's facts come from the function analysed again taking those
  *          values to be whole (ranges.ts analyzeRegion): an assumption reaches no other function.
  */
 import type { EirFn, Expr, Stmt } from './eir';

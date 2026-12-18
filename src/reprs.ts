@@ -20,7 +20,7 @@
  *          a consumer takes the one it wants: a comparison of two integers compares them as int64, a bitwise
  *          operand takes its 32 bits by a cast where a double needs ToUint32, an index is an int64 already.
  *
- *          The rules are here and nowhere else; the emitter (codegen.ts) asks `of(e)` and converts at the
+ *          The rules are here and nowhere else; the emitter (codegen/) asks `of(e)` and converts at the
  *          edges. How each local is held is decided here too (planLocals): a 32-bit integer, an int64, a double,
  *          or an array element's own type for a local that only carries elements between arrays. What it is computed from: the range analysis over the SSA (ranges.ts, by facts.ts), and how
  *          the emitter holds each local, which is the emitter's to say (an int64 local, a double, a float an
