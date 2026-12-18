@@ -87,7 +87,6 @@ function note<K>(m: Map<K, ValueId[]>, k: K, v: ValueId): void {
 }
 
 const BOOL: EirType = { k: 'bool' };
-const VOID: EirType = { k: 'void' };
 const F64: EirType = { k: 'f64' };
 const COMPARISONS: ReadonlySet<BinOp> = new Set<BinOp>(['<', '<=', '>', '>=', '==', '!=']);
 
