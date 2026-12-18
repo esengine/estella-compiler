@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
 /**
- * @file    gcc-ranges.test.ts — the program that showed GCC 16 narrowing a factor
- *          of a product as if the product could not be NaN (see GCC_FLAGS). Built
- *          with CFLAGS and compilerFlags it must answer 88.3333: whatever the
+ * @file    gcc-ranges.test.ts — the programs that showed GCC 16 narrowing a factor
+ *          of a product as if the product could not be NaN, and folding a
+ *          subtraction from zero to a negation (see GCC_FLAGS). Built with CFLAGS
+ *          and compilerFlags each must answer as ECMAScript does: whatever the
  *          host compiler, the flags it is given keep this meaning at the levels
  *          code is built at.
  */
@@ -49,5 +50,30 @@ it('a NaN factor leaves the other unbounded, at -O2 and -O3', () => {
         const built = spawnSync(cc!, [...flags, '-o', exe, join(dir, 'p.c'), '-lm'], { encoding: 'utf8' });
         expect(built.status, built.stderr).toBe(0);
         expect(spawnSync(exe, [], { encoding: 'utf8' }).stdout.trim(), `${cc} ${level}`).toBe('88.3333');
+    }
+});
+
+/** `0 - x` at x = +0 is +0, which a negation is not: of an unsigned converted, of a fabs, as the emitter writes them. */
+const ZERO_MINUS = `#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+__attribute__((noinline)) double fromInt(uint32_t u) { return (0.0 * 5e-324) - (double)u; }
+__attribute__((noinline)) double fromAbs(double x) { return 0.0 - fabs(x); }
+static unsigned long long bits(double v) { uint64_t b; memcpy(&b, &v, 8); return (unsigned long long)b; }
+int main(void) { printf("%016llx %016llx\\n", bits(fromInt(0u)), bits(fromAbs(0.0))); return 0; }
+`;
+
+it('a subtraction from zero is +0 at zero, at every level code is built at', () => {
+    const cc = findHostCC();
+    expect(cc, 'a host C compiler').not.toBeNull();
+    const dir = mkdtempSync(join(tmpdir(), 'estella-gcc-zero-'));
+    writeFileSync(join(dir, 'z.c'), ZERO_MINUS);
+    for (const level of ['-O0', '-O2', '-O3']) {
+        const exe = join(dir, `z${level}${process.platform === 'win32' ? '.exe' : ''}`);
+        const flags = [...CFLAGS.filter((f) => !/^-O/.test(f)), level, ...compilerFlags(cc!)];
+        const built = spawnSync(cc!, [...flags, '-o', exe, join(dir, 'z.c'), '-lm'], { encoding: 'utf8' });
+        expect(built.status, built.stderr).toBe(0);
+        expect(spawnSync(exe, [], { encoding: 'utf8' }).stdout.trim(), `${cc} ${level}`).toBe('0000000000000000 0000000000000000');
     }
 });

@@ -174,7 +174,7 @@ class Generator {
                     : `${b}.tag ${this.pick(['=', '+='])} ${this.text(sc, 1)};`];
                 case 'head': return [`${b}.head = ${this.item(sc, 1)};`];
                 case 'pts': return [`${b}.pts = ${sc.loop ? `${this.objList(sc, 1, true)}.slice(0, 16)` : this.objList(sc, 1)};`];
-                case 'xs': return [`${b}.xs = ${sc.loop ? `${this.list(sc, 1)}.slice(0, 16)` : this.list(sc, 1)};`];
+                case 'xs': return [`${b}.xs = ${sc.loop ? `${this.list(sc, 1, true)}.slice(0, 16)` : this.list(sc, 1)};`];
                 case 'n': return [`${b}.n ${this.pick(['=', '+='])} ${this.expr(sc, 1)};`];
                 default: return sc.bagWrites.length > 0 ? [`${this.pick(sc.bagWrites)} = ${this.bag(sc, 1)};`] : [`${b}.n++;`];
             }
@@ -213,12 +213,16 @@ class Generator {
         return this.chance(0.7) ? `((${this.index(sc)}) | 0) % 16` : this.pick(['0', '1', '3', '-1', '1.5', '15']);
     }
 
-    /** An array-of-numbers expression. */
-    list(sc: Scope, depth: number): string {
+    /**
+     * An array-of-numbers expression. As a receiver, never `[]`: with nothing to say its type is an array of
+     * numbers, TypeScript types it never[], and what it answers (an element, a popped one) never, which no
+     * program means and the layer takes for no number.
+     */
+    list(sc: Scope, depth: number, receiver = false): string {
         const roll = this.r();
         if (sc.lists.length > 0 && (depth >= 2 || roll < 0.45)) return this.pick(sc.lists);
         if (depth >= 2 || roll < 0.65) {
-            const n = Math.floor(this.r() * 4);
+            const n = (receiver ? 1 : 0) + Math.floor(this.r() * (receiver ? 3 : 4));
             return `[${Array.from({ length: n }, () => this.expr(sc, depth + 1)).join(', ')}]`;
         }
         if (roll < 0.8 && sc.lists.length > 0) {
@@ -234,7 +238,7 @@ class Generator {
 
     /** A number an array answers. */
     private listNumber(sc: Scope, depth: number): string {
-        const l = sc.lists.length > 0 ? this.pick(sc.lists) : this.list(sc, depth + 1);
+        const l = sc.lists.length > 0 ? this.pick(sc.lists) : this.list(sc, depth + 1, true);
         switch (this.pick(['length', 'get', 'get', 'getInt', 'indexOf', 'push', 'pop'])) {
             case 'length': return `${l}.length`;
             case 'get': return `${l}[${this.index(sc)}]!`;
@@ -496,7 +500,7 @@ class Generator {
                 // In a loop an array is pointed only at something no longer than 16.
                 if (sc.listWrites.length === 0) return [`${l}.push(${this.expr(sc, 1)});`];
                 const w = this.pick(sc.listWrites);
-                return [`${w} = ${sc.loop ? `${this.list(sc, 1)}.slice(0, 16)` : this.list(sc, 0)};`];
+                return [`${w} = ${sc.loop ? `${this.list(sc, 1, true)}.slice(0, 16)` : this.list(sc, 0)};`];
             }
         }
     }
