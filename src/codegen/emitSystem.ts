@@ -26,9 +26,8 @@ export class SystemEmitter extends FnEmitter {
     }
 
     /**
-     * A command is four words written into the host's buffer and a counter
-     * bumped — no call, and nothing read back. The `cap` guard is the
-     * contract's: writing past it is forbidden, and the host is what sized it.
+     * A command is four words appended to the call's records and a counter bumped. Where the host's buffer is full
+     * the records move to one of the module's own (records.h), so none is dropped.
      */
     protected emitCommand(s: Stmt & { s: 'emit' }, indent: number): void {
         const writer = s.channel.p === 'local'
@@ -38,32 +37,32 @@ export class SystemEmitter extends FnEmitter {
         if (writer) { this.emitEvent(s, writer.slot, indent); return; }
         const kind = s.record === 'despawn' ? 'ES_CMD_DESPAWN' : 'ES_CMD_REMOVE';
         const fields = ['a', 'b', 'c'];
-        this.line(indent, 'if (es_cmd_n < es_cmd_cap) {');
-        this.line(indent + 1, 'EsCmd *es_at = &es_cmd_buf[es_cmd_n];');
-        this.line(indent + 1, `es_at->kind = ${kind}; /* ${s.record} */`);
+        this.line(indent, '{');
+        this.line(indent + 1, 'EsCmd *es_at = (EsCmd *)es_records_at((void **)&es_cmd_buf, &es_cmd_cap, es_cmd_n, 1u, sizeof(EsCmd), &es_cmd_grown);');
+        this.line(indent + 1, 'if (es_at) {');
+        this.line(indent + 2, `es_at->kind = ${kind}; /* ${s.record} */`);
         for (let i = 0; i < engine().abi.CMD_WORDS - 1; i++) {
             const a = s.args[i];
             const v = a ? coerce(this.expr(a), a.type, { k: 'entity' }) : '0u';
-            this.line(indent + 1, `es_at->${fields[i]} = ${v};`);
+            this.line(indent + 2, `es_at->${fields[i]} = ${v};`);
         }
+        this.line(indent + 1, '}');
         this.line(indent + 1, 'es_cmd_n += 1u;');
         this.line(indent, '}');
     }
 
-    /**
-     * One payload appended: the writer's slot, then its fields in declared
-     * order. Bounds-checked against the capacity the host set, and silent when
-     * full for the same reason a command queue is — a system that overran would
-     * otherwise write past a buffer it does not own.
-     */
+    /** One payload appended: the writer's slot, then its fields in declared order, in records that grow as a
+     *  command's do. */
     protected emitEvent(s: Stmt & { s: 'emit' }, slot: number, indent: number): void {
         const stride = s.args.length + 1;
-        this.line(indent, `if (es_ev_n + ${stride}u <= es_ev_cap) {`);
-        this.line(indent + 1, `double *es_rec = es_ev_buf + es_ev_n;`);
-        this.line(indent + 1, `es_rec[0] = ${slot}.0;`);
+        this.line(indent, '{');
+        this.line(indent + 1, `double *es_rec = (double *)es_records_at((void **)&es_ev_buf, &es_ev_cap, es_ev_n, ${stride}u, sizeof(double), &es_ev_grown);`);
+        this.line(indent + 1, 'if (es_rec) {');
+        this.line(indent + 2, `es_rec[0] = ${slot}.0;`);
         s.args.forEach((a, i) => {
-            this.line(indent + 1, `es_rec[${i + 1}] = ${coerce(this.expr(a), a.type, F64)};`);
+            this.line(indent + 2, `es_rec[${i + 1}] = ${coerce(this.expr(a), a.type, F64)};`);
         });
+        this.line(indent + 1, '}');
         this.line(indent + 1, `es_ev_n += ${stride}u;`);
         this.line(indent, '}');
     }
@@ -190,14 +189,16 @@ export class SystemEmitter extends FnEmitter {
         const emits = plan.channels.length > plan.writers.length && hasEmit(sys.body, (e) => e.record !== 'send');
         if (emits) {
             this.line(1, 'EsCmd *es_cmd_buf = (EsCmd *)ES_PTR(es_c->cmdBuf);');
-            this.line(1, 'const uint32_t es_cmd_cap = (uint32_t)es_c->cmdCap;');
+            this.line(1, 'uint32_t es_cmd_cap = (uint32_t)es_c->cmdCap;');
+            this.line(1, 'int es_cmd_grown = 0;');
             this.line(1, 'uint32_t *es_cmd_at = (uint32_t *)ES_PTR(es_c->cmdCount);');
             this.line(1, 'uint32_t es_cmd_n = *es_cmd_at;');
         }
         if (sends) {
             this.line(1, 'const EsEventOut *es_ev = (const EsEventOut *)ES_PTR(es_c->events);');
             this.line(1, 'double *es_ev_buf = (double *)ES_PTR(es_ev->buf);');
-            this.line(1, 'const uint32_t es_ev_cap = (uint32_t)es_ev->cap;');
+            this.line(1, 'uint32_t es_ev_cap = (uint32_t)es_ev->cap;');
+            this.line(1, 'int es_ev_grown = 0;');
             this.line(1, 'uint32_t *es_ev_at = (uint32_t *)ES_PTR(es_ev->count);');
             this.line(1, 'uint32_t es_ev_n = *es_ev_at;');
         }
@@ -214,8 +215,15 @@ export class SystemEmitter extends FnEmitter {
         // Where a helper's throw ends the call (es_thrown set): what was appended is handed over first, as the
         // interpreter's Commands and events are flushed when a system throws, and the host throws after.
         if (this.lines.slice(head).some((l) => l.includes('goto es_unwind;'))) this.line(0, 'es_unwind:;');
-        if (emits) this.line(1, '*es_cmd_at = es_cmd_n;');
-        if (sends) this.line(1, '*es_ev_at = es_ev_n;');
+        // The count, and where the records went if they outgrew the host's buffer: the header is written back.
+        if (emits) {
+            this.line(1, '*es_cmd_at = es_cmd_n;');
+            this.line(1, 'if (es_cmd_grown) { ((EsSysCtx *)(uintptr_t)es_c)->cmdBuf = ES_ADDR(es_cmd_buf); ((EsSysCtx *)(uintptr_t)es_c)->cmdCap = es_cmd_cap; }');
+        }
+        if (sends) {
+            this.line(1, '*es_ev_at = es_ev_n;');
+            this.line(1, 'if (es_ev_grown) { ((EsEventOut *)(uintptr_t)es_ev)->buf = ES_ADDR(es_ev_buf); ((EsEventOut *)(uintptr_t)es_ev)->cap = es_ev_cap; }');
+        }
         this.line(0, '}');
         this.line(0, '');
         // The outlined bodies before the function that hands them out.

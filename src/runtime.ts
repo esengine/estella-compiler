@@ -57,7 +57,11 @@ export function mathRuntime(exact: EngineExactCoefficients | null): string {
 }
 
 /** What strings, arrays and objects share: where memory comes from, a string's head, the module's state, index rules. */
+/** Where a module's memory comes from (alloc.h): counted values and a system's growing records both allocate so. */
+export const allocRuntime = (): string => RUNTIME['alloc.h'];
 export const refRuntime = (): string => RUNTIME['ref.h'];
+/** A system's records in a buffer that grows (records.h), after alloc.h. */
+export const recordsRuntime = (): string => RUNTIME['records.h'];
 export const stringRuntime = (): string => RUNTIME['string.h'];
 export const listRuntime = (): string => RUNTIME['list.h'];
 export const objectRuntime = (): string => RUNTIME['object.h'];

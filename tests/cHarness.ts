@@ -30,6 +30,9 @@ unsigned char *es_memory;
 #endif
 
 void ES_ENTRY(es_addr_t ctx);
+#if !defined(ES_ADDR_BASE) && defined(ES_APPENDS)
+void es_records_free(es_addr_t buf);
+#endif
 #if defined(ES_THROWS)
 int es_take_thrown(void);
 uint32_t es_thrown_field_id(void);
@@ -116,7 +119,24 @@ int main(int argc, char **argv) {
     (void)nres; (void)nq; (void)comps;
     ES_ENTRY((es_addr_t)ctxOff);
 #else
-    ES_ENTRY(relocate(ctxOff, nq, comps, nres));
+    {
+        EsSysCtx *c = (EsSysCtx *)(uintptr_t)relocate(ctxOff, nq, comps, nres);
+#if defined(ES_APPENDS)
+        es_addr_t mine = c->cmdBuf;
+        uint32_t cap = (uint32_t)c->cmdCap;
+#endif
+        ES_ENTRY((es_addr_t)(uintptr_t)c);
+#if defined(ES_APPENDS)
+        /* Commands past the host's buffer, read from the one the system grew, on stderr, and that buffer handed
+           back: the first cap of them are in the host's own, written before it grew. */
+        if (c->cmdBuf != mine) {
+            const EsCmd *grown = (const EsCmd *)ES_PTR(c->cmdBuf);
+            uint32_t total = *(const uint32_t *)ES_PTR(c->cmdCount), k;
+            for (k = cap; k < total; ++k) fprintf(stderr, "ES_SPILL %u %u\\n", (unsigned)grown[k].kind, (unsigned)grown[k].a);
+            es_records_free(c->cmdBuf);
+        }
+#endif
+    }
 #endif
     if (fwrite(img, 1, (size_t)n, stdout) != (size_t)n) return 5;
 #if defined(ES_THROWS)
@@ -149,6 +169,7 @@ export function build(dir: string, cModule: CModule, symbol: string, how: Addres
         ...CFLAGS, ...compilerFlags(CC!), '-Wall', '-Wextra',
         ...(how === 'offset' ? ['-DES_ADDR_BASE'] : ['-DES_PARALLEL_MIN_ROWS=0']),
         ...(cModule.symbols.includes('es_take_thrown') ? ['-DES_THROWS'] : []),
+        ...(cModule.symbols.includes('es_records_free') ? ['-DES_APPENDS'] : []),
         `-DES_ENTRY=${symbol}`,
         '-o', exe,
         join(dir, 'main.c'), join(dir, 'systems.c'),
@@ -184,6 +205,8 @@ export function frameOfC(exe: string, mem: AbiMemory, sys: EirSystem): CThrown |
     const out = run.stdout;
     expect(out.length, 'the harness returned a different image').toBe(image.length);
     image.set(out);
+    // The commands a pointer host read from the buffer the system grew.
+    for (const m of String(run.stderr).matchAll(/ES_SPILL (\d+) (\d+)/g)) call.spill.commands.push([Number(m[1]), Number(m[2]), 0, 0]);
     flushCommands(mem, call);
     const thrown = /ES_THROWN (\d+) (\d+)/.exec(String(run.stderr));
     return thrown ? { kind: Number(thrown[1]), field: Number(thrown[2]) } : null;

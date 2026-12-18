@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
    SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
-   runtime/ref.h: Values counted by reference: where memory comes from, a string's head, the module's state, ECMAScript's index rules.
+   runtime/ref.h: Values counted by reference: a string's head, the module's state, ECMAScript's index rules (their
+   memory from alloc.h).
    Written into the C the compiler emits as it is, but for this comment (src/runtime.generated.ts, by
    tools/embed-runtime.mjs). */
 
@@ -10,7 +11,6 @@
    the caller's.
    --------------------------------------------------------------------------- */
 #include <stdio.h>
-#include <stdlib.h>
 
 /* ES_REF_COUNT keeps the objects alive in es_ref_live: a test that ends at 0 leaks none. */
 #ifdef ES_REF_COUNT
@@ -33,45 +33,6 @@ extern long es_ref_live;
 #else
 #define ES_DISCARD(p, n) ES_FREE(p)
 #define ES_LIVE(rc) ((void)0)
-#endif
-
-/* Out of line: a compiler that follows a fresh block into every caller
-   cannot always see each part written before it is read, and warns. */
-#if defined(__GNUC__) || defined(__clang__)
-#define ES_ALLOC_FN __attribute__((noinline, unused)) static
-#define ES_MAYBE_UNUSED __attribute__((unused))
-#elif defined(_MSC_VER)
-#define ES_ALLOC_FN __declspec(noinline) static
-#define ES_MAYBE_UNUSED
-#else
-#define ES_ALLOC_FN static
-#define ES_MAYBE_UNUSED
-#endif
-
-/* Where memory comes from. A module sharing the engine's WebAssembly memory (ES_ENGINE_HEAP) takes it from
-   the engine's allocator, which its loader hands it: an allocator of its own would manage the same bytes. */
-#ifdef ES_ENGINE_HEAP
-__attribute__((import_module("env"), import_name("es_heap_alloc"))) void *es_heap_alloc(size_t n);
-__attribute__((import_module("env"), import_name("es_heap_free"))) void es_heap_free(void *p);
-#define ES_FREE(p) es_heap_free(p)
-#define ES_OUT_OF_MEMORY() __builtin_trap()
-static inline void *es_alloc(size_t n) { void *p = es_heap_alloc(n); if (!p) ES_OUT_OF_MEMORY(); return p; }
-/* n bytes for the old's, the first of them kept: the engine's allocator is not asked to resize. */
-static inline void *es_regrow(void *p, size_t old, size_t n) {
-    void *q = es_alloc(n);
-    if (p) { memcpy(q, p, old < n ? old : n); es_heap_free(p); }
-    return q;
-}
-#else
-#define ES_FREE(p) free(p)
-#define ES_OUT_OF_MEMORY() abort()
-static inline void *es_alloc(size_t n) { void *p = malloc(n); if (!p) ES_OUT_OF_MEMORY(); return p; }
-static inline void *es_regrow(void *p, size_t old, size_t n) {
-    void *q = realloc(p, n);
-    (void)old;
-    if (!q) ES_OUT_OF_MEMORY();
-    return q;
-}
 #endif
 
 /* A string's head; stringRuntime holds what is done with one. */

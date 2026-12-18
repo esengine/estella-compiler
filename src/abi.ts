@@ -297,6 +297,11 @@ export interface AbiCall {
     readonly eventBuf: number;
     readonly eventCap: number;
     readonly eventCount: number;
+    /**
+     * The records past what the host's buffers hold, in order: a system's records grow (records.h), and the
+     * count words above still count them. The interpreter puts them here, a host reading a grown buffer the same.
+     */
+    readonly spill: { readonly commands: number[][]; readonly events: number[][] };
 }
 
 /**
@@ -356,7 +361,7 @@ export function materialize(mem: AbiMemory, plan: SysPlan): AbiCall {
     mem.u32[w + 5] = eventOut;
     // No parallel-for: a host addressing by offset runs every loop as written.
     if (engine().abi.SYSCTX_WORDS > 6) mem.u32[w + 6] = 0;
-    return { ctx, cmdCount, eventBuf, eventCap, eventCount };
+    return { ctx, cmdCount, eventBuf, eventCap, eventCount, spill: { commands: [], events: [] } };
 }
 
 /** Doubles a system may append per call. Bounded here, checked in the code. */
@@ -433,7 +438,12 @@ export function abiHost(mem: AbiMemory, layout: AbiLayout, plan: SysPlan, call: 
                 // fields, in the order the payload declares them.
                 const used = mem.u32[call.eventCount >> 2]!;
                 const stride = args.length + 1;
-                if (used + stride > call.eventCap) throw new Error('ABI: event buffer overflow');
+                // Past the host's buffer the records go on, as a grown one's do.
+                if (used + stride > call.eventCap || call.spill.events.length > 0) {
+                    call.spill.events.push([writer.slot, ...args.map((v) => (typeof v === 'boolean' ? (v ? 1 : 0) : v))]);
+                    mem.u32[call.eventCount >> 2] = used + stride;
+                    return;
+                }
                 const at = (call.eventBuf >> 3) + used;
                 mem.f64[at] = writer.slot;
                 args.forEach((v, i) => { mem.f64[at + 1 + i] = typeof v === 'boolean' ? (v ? 1 : 0) : v; });
@@ -441,9 +451,14 @@ export function abiHost(mem: AbiMemory, layout: AbiLayout, plan: SysPlan, call: 
                 return;
             }
             const n = mem.u32[call.cmdCount >> 2]!;
-            if (n >= cmdCap) throw new Error('ABI: command buffer overflow');
+            const kind = record === 'despawn' ? engine().abi.CMD_DESPAWN : engine().abi.CMD_REMOVE;
+            if (n >= cmdCap) {
+                call.spill.commands.push([kind, args[0] as number, 0, 0]);
+                mem.u32[call.cmdCount >> 2] = n + 1;
+                return;
+            }
             const at = (cmdBuf >> 2) + n * engine().abi.CMD_WORDS;
-            mem.u32[at] = record === 'despawn' ? engine().abi.CMD_DESPAWN : engine().abi.CMD_REMOVE;
+            mem.u32[at] = kind;
             mem.u32[at + 1] = args[0] as number;
             mem.u32[at + 2] = 0;
             mem.u32[at + 3] = 0;
@@ -463,10 +478,17 @@ export function abiHost(mem: AbiMemory, layout: AbiLayout, plan: SysPlan, call: 
 export function flushCommands(mem: AbiMemory, call: AbiCall): void {
     const n = mem.u32[call.cmdCount >> 2]!;
     const at = mem.cmdBuf >> 2;
-    for (let i = 0; i < n; i++) {
+    const held = Math.min(n, mem.cmdCap);
+    for (let i = 0; i < held; i++) {
         const kind = mem.u32[at + i * engine().abi.CMD_WORDS]!;
         if (kind === engine().abi.CMD_DESPAWN) mem.despawn(mem.u32[at + i * engine().abi.CMD_WORDS + 1]!);
     }
+    // The rest, from where they grew to: the count holds them all, or a host dropped some.
+    if (call.spill.commands.length !== n - held) {
+        throw new Error(`ABI: ${n} commands counted and ${held + call.spill.commands.length} delivered`);
+    }
+    for (const [kind, a] of call.spill.commands) if (kind === engine().abi.CMD_DESPAWN) mem.despawn(a!);
+    call.spill.commands.length = 0;
     mem.u32[call.cmdCount >> 2] = 0;
 }
 

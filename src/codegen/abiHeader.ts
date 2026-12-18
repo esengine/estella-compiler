@@ -40,9 +40,11 @@ ${PRELUDE}/* An address is a POINTER, and on wasm32 a pointer IS a 32-bit offset
 typedef uint32_t es_addr_t;
 extern unsigned char *es_memory;
 #define ES_PTR(a) (es_memory + (a))
+#define ES_ADDR(p) ((es_addr_t)((unsigned char *)(p) - es_memory))
 #else
 typedef uintptr_t es_addr_t;
 #define ES_PTR(a) ((unsigned char *)(a))
+#define ES_ADDR(p) ((es_addr_t)(uintptr_t)(p))
 #endif
 
 ${EXPORT_MACRO}

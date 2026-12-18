@@ -7,7 +7,7 @@
  * @details A module of functions (functions.ts) and the helpers of a module of systems (systems.ts) take
  *          their runtime from one answer, so a value one of them can hold the other can too.
  */
-import { listRuntime, objectListRuntime, objectRuntime, refRuntime, stringListRuntime, stringRuntime } from '../runtime';
+import { allocRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime, stringListRuntime, stringRuntime } from '../runtime';
 import type { EirFn, StructDef } from '../eir';
 
 /** The counted values a module holds: strings, arrays of numbers, objects, and arrays of objects or strings. */
@@ -45,7 +45,7 @@ export function mayThrow(p: RefParts): boolean {
 /** The runtime C for those parts, in the order each needs the one before. */
 export function refRuntimeOf(p: RefParts): string {
     return [
-        counted(p) || p.objectLists ? refRuntime() : '',
+        counted(p) || p.objectLists ? allocRuntime() + refRuntime() : '',
         p.strings ? stringRuntime() : '',
         p.lists ? listRuntime() : '',
         mayThrow(p) ? objectRuntime() : '',
