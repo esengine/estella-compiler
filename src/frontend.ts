@@ -2407,105 +2407,55 @@ export function lowerProgram(
         });
     }
 
-    // Functions before systems, and in dependency order by repeated passes: a
-    // helper may call a helper declared later in the file.
-    for (let pass = 0; pass < 2; pass++) {
-        for (const sf of sources) {
-            walkTop(sf, (node, binding) => {
-                let name: string | null = null;
-                let params: readonly ts.ParameterDeclaration[] | null = null;
-                let body: ts.ConciseBody | null = null;
-                if (ts.isFunctionDeclaration(node) && node.name && node.body) {
-                    name = node.name.text; params = node.parameters; body = node.body;
-                } else if (binding && ts.isArrowFunction(node)) {
-                    name = binding; params = node.parameters; body = node.body;
-                }
-                if (!name || !params || !body || fns.has(name)) return;
-                try {
-                    fns.set(name, new SystemLowerer(comps, bindings, consts, fns, fnFailures, events, eventBindings, unpayloaded)
-                        .lowerFn(name, params, body));
-                } catch (e) {
-                    if (!(e instanceof NotInSubset)) throw e;
-                    // Recorded on the last pass only: an earlier failure may just
-                    // be a helper whose own callee is not lowered yet.
-                    if (pass === 1) fnFailures.set(name, e.message);
-                }
-            });
-        }
-    }
-
-    // A helper the inliner cannot substitute (statements, not one return) is compiled whole: a C function of
-    // its own the systems call, as a module function is. Only over numbers and booleans, and holding nothing
-    // that needs a heap: a compiled module shares the engine's memory, and has no allocator or data of its own.
+    // The helpers, before the systems that call them: every signature first, then every body against all of them,
+    // so a helper may call one written after it, itself, or one that calls it back. A call needs only its callee's
+    // signature, and a helper's return is a number or a boolean, which the checker says before any body is lowered.
     const checker = program.getTypeChecker();
     const types = moduleTypes(checker);
-    // The shapes the helpers keep in arrays first, as lowerModule notes them: each is an object held by reference.
+    const helpers: { readonly name: string; readonly decl: ts.SignatureDeclaration; readonly body: ts.ConciseBody }[] = [];
     for (const sf of sources) {
         walkTop(sf, (node, binding) => {
-            if ((ts.isFunctionDeclaration(node) && node.body) || (binding && ts.isArrowFunction(node))) types.scan(node);
+            let name: string | null = null;
+            let decl: ts.SignatureDeclaration | null = null;
+            let body: ts.ConciseBody | undefined;
+            if (ts.isFunctionDeclaration(node) && node.name && node.body) { name = node.name.text; decl = node; body = node.body; }
+            else if (binding && ts.isArrowFunction(node)) { name = binding; decl = node; body = node.body; }
+            if (!name || !decl || !body) return;
+            // The shapes the helpers keep in arrays, as lowerModule notes them: each is an object held by reference.
+            types.scan(decl);
+            if (!helpers.some((h) => h.name === name)) helpers.push({ name, decl, body });
         });
     }
-    for (let progress = true; progress;) {
-        progress = false;
-        for (const sf of sources) {
-            walkTop(sf, (node, binding) => {
-                let name: string | null = null;
-                let decl: ts.SignatureDeclaration | null = null;
-                let body: ts.ConciseBody | undefined;
-                if (ts.isFunctionDeclaration(node) && node.name && node.body) { name = node.name.text; decl = node; body = node.body; }
-                else if (binding && ts.isArrowFunction(node)) { name = binding; decl = node; body = node.body; }
-                if (!name || !decl || !body || fns.has(name) || !fnFailures.has(name)) return;
-                const make = (): SystemLowerer => new SystemLowerer(comps, bindings, consts, fns, fnFailures, events, eventBindings, unpayloaded);
-                try {
-                    // A one-return helper whose callee is now lowered.
-                    fns.set(name, make().lowerFn(name, decl.parameters, body));
-                    fnFailures.delete(name);
-                    progress = true;
-                    return;
-                } catch (e) {
-                    if (!(e instanceof NotInSubset)) throw e;
-                }
-                const sig = checker.getSignatureFromDeclaration(decl);
-                const ret = sig ? types.of(checker.getReturnTypeOfSignature(sig)) : null;
-                if (!ret || (ret.k !== 'f64' && ret.k !== 'bool')) {
-                    fnFailures.set(name, `${fnFailures.get(name)}; with statements, a helper a system calls returns a number or a boolean`);
-                    return;
-                }
-                // Its signature first, so a call to itself lowers; taken back if the body does not.
-                const signature = make();
-                signature.types = types;
-                try {
-                    fns.set(name, { name, params: signature.bindParams(decl.parameters), locals: [], body: [], ret });
-                } catch (e) {
-                    if (!(e instanceof NotInSubset)) throw e;
-                }
-                try {
-                    const lowerer = make();
-                    lowerer.types = types;
-                    lowerer.helper = true;
-                    const f = lowerer.lowerBody(name, decl.parameters, body, ret);
-                    const odd = f.params.find((p) => p.type.k !== 'f64' && p.type.k !== 'bool');
-                    if (odd) throw new NotInSubset(decl, `parameter '${odd.name}' is a ${typeName(odd.type)}: a system passes numbers and booleans`);
-                    // Strings and arrays of numbers it may hold (on the engine's heap); an object kept in an array, or an
-                    // array of strings, it may not yet: their undefined throws, and a system passes no throw on.
-                    const shown = JSON.stringify(f);
-                    const throws = shown.includes('"k":"obj"') ? 'an object kept in an array'
-                        : shown.includes('"k":"list","elem":{"k":"string"}') ? 'an array of strings' : null;
-                    if (throws) {
-                        throw new NotInSubset(decl, `it holds ${throws}, whose undefined throws a TypeError, `
-                            + 'and a compiled system does not pass a throw on yet');
-                    }
-                    fns.set(name, f);
-                    fnFailures.delete(name);
-                    progress = true;
-                } catch (e) {
-                    if (!(e instanceof NotInSubset)) throw e;
-                    fns.delete(name);
-                    fnFailures.set(name, e.message);
-                }
-            });
+    const signatures = new Map<string, EirFn>();
+    const make = (): SystemLowerer => new SystemLowerer(comps, bindings, consts, signatures, fnFailures, events, eventBindings, unpayloaded);
+    for (const h of helpers) {
+        const sig = checker.getSignatureFromDeclaration(h.decl);
+        const ret = sig ? types.of(checker.getReturnTypeOfSignature(sig)) : null;
+        if (!ret || (ret.k !== 'f64' && ret.k !== 'bool')) {
+            fnFailures.set(h.name, 'a helper a system calls returns a number or a boolean');
+            continue;
+        }
+        try {
+            const signature = make();
+            signature.types = types;
+            signatures.set(h.name, { name: h.name, params: signature.bindParams(h.decl.parameters), locals: [], body: [], ret });
+        } catch (e) {
+            if (!(e instanceof NotInSubset)) throw e;
+            fnFailures.set(h.name, e.message);
         }
     }
+    for (const h of helpers) {
+        const signature = signatures.get(h.name);
+        if (!signature) continue;
+        try {
+            fns.set(h.name, lowerHelper(h.name, h.decl, h.body, signature.ret, make, types));
+        } catch (e) {
+            if (!(e instanceof NotInSubset)) throw e;
+            fnFailures.set(h.name, e.message);
+        }
+    }
+    // A body that did not lower leaves its callers calling nothing.
+    refuseCallersOfMissing(fns, fnFailures);
 
     // Where undefined and NaN part ways in a helper compiled whole, it is left out, as a module function is.
     refuseUndefinedInHelpers(fns, fnFailures);
@@ -2586,6 +2536,43 @@ function calleesOf(fn: EirFn): Set<string> {
         return v;
     });
     return out;
+}
+
+/**
+ * A helper a system calls, its signature declared (`ret` a number or a boolean). One `return` of an expression is
+ * substituted by the inliner; any other body is compiled whole, a C function of its own the systems call, as a
+ * module function is: over numbers and booleans, and holding nothing whose undefined throws, as a compiled system
+ * passes no throw on.
+ */
+function lowerHelper(
+    name: string, decl: ts.SignatureDeclaration, body: ts.ConciseBody, ret: EirType,
+    make: () => SystemLowerer, types: ReturnType<typeof moduleTypes>,
+): EirFn {
+    let one: EirFn | null = null;
+    try {
+        one = make().lowerFn(name, decl.parameters, body);
+    } catch (e) {
+        if (!(e instanceof NotInSubset)) throw e;
+    }
+    if (one) {
+        if (!sameType(one.ret, ret)) throw new NotInSubset(decl, `returns a ${typeName(one.ret)} where its signature says ${typeName(ret)}`);
+        return one;
+    }
+    const lowerer = make();
+    lowerer.types = types;
+    lowerer.helper = true;
+    const f = lowerer.lowerBody(name, decl.parameters, body, ret);
+    const odd = f.params.find((p) => p.type.k !== 'f64' && p.type.k !== 'bool');
+    if (odd) throw new NotInSubset(decl, `parameter '${odd.name}' is a ${typeName(odd.type)}: a system passes numbers and booleans`);
+    // Strings and arrays of numbers it may hold (on the engine's heap); an object kept in an array, or an array of
+    // strings, it may not yet: their undefined throws, and a system passes no throw on.
+    const shown = JSON.stringify(f);
+    const throws = shown.includes('"k":"obj"') ? 'an object kept in an array'
+        : shown.includes('"k":"list","elem":{"k":"string"}') ? 'an array of strings' : null;
+    if (throws) {
+        throw new NotInSubset(decl, `it holds ${throws}, whose undefined throws a TypeError, and a compiled system does not pass a throw on yet`);
+    }
+    return f;
 }
 
 /**

@@ -126,3 +126,41 @@ export const drawSystem = defineSystem(
     },
     { name: 'FixtureDrawHelper' },
 );
+
+/** Two one-return helpers calling each other, the first written before the second. */
+function evenSteps(n: number): boolean {
+    return n <= 0 ? true : oddSteps(n - 1);
+}
+
+function oddSteps(n: number): boolean {
+    return n <= 0 ? false : evenSteps(n - 1);
+}
+
+/** Two helpers of statements calling each other, the first written before the second. */
+function fall(n: number, v: number): number {
+    let x = v;
+    if (n <= 0) return x;
+    for (let i = 0; i < 2; i++) x = x * 0.75 + i;
+    return rise(n - 1, x);
+}
+
+function rise(n: number, v: number): number {
+    if (n <= 0) return v + 1;
+    const x = v * 1.5 - 1;
+    return fall(n - 1, x);
+}
+
+/** One return calling nothing: inlined, though the module holds cycles. */
+const half = (a: number): number => a * 0.5;
+
+export const cycleSystem = defineSystem(
+    [Query(Mut(Body))],
+    (query) => {
+        for (const [, b] of query) {
+            const k = Math.floor(Math.abs(b.steps)) % 25;
+            b.hits = (evenSteps(k) ? 1 : 0) + fall(k, half(b.angle));
+            b.steps = b.steps + 1;
+        }
+    },
+    { name: 'FixtureCycle' },
+);

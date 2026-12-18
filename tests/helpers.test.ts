@@ -4,8 +4,9 @@
  * @file    helpers.test.ts
  * @brief   A system calling a helper of statements: the helper compiled whole,
  *          a C function of its own, and the interpreter and the emitted C
- *          writing the same image frame after frame. A helper that needs a heap
- *          is refused, with why, and its system stays interpreted.
+ *          writing the same image frame after frame; helpers calling each other
+ *          in a cycle, whichever is written first. A helper whose undefined
+ *          throws is refused, with why, and its system stays interpreted.
  */
 import { describe, it, expect } from 'vitest';
 import { mkdtempSync } from 'node:fs';
@@ -64,6 +65,17 @@ describe('a helper of statements in a system', () => {
         expect(d?.message).toMatch(/firstPin.*an object kept in an array.*TypeError/);
     });
 
+    it('may call another that calls it back, whichever is written first; the rest is inlined', () => {
+        expect(lowered.diagnostics.filter((d) => d.system === 'FixtureCycle')).toEqual([]);
+        for (const name of ['evenSteps', 'oddSteps', 'fall', 'rise']) expect(lowered.module.fns.has(name), name).toBe(true);
+        // A cycle in the module keeps calls only around it: a helper outside one is substituted.
+        const inlined = JSON.stringify(system('FixtureCycle').body);
+        expect(inlined).not.toContain('"name":"half"');
+        expect(inlined).toContain('"name":"fall"');
+        const source = emitC(lowered.module, packLayout(lowered.module.comps), [system('FixtureCycle')]).source;
+        expect(source).toMatch(/static int es_fn_oddSteps\(double n_\d+\);/);
+    });
+
     it('is refused where it draws Math.random: only a system holds random state', () => {
         expect(lowered.module.systems.map((s) => s.name)).not.toContain('FixtureDrawHelper');
         expect(lowered.diagnostics.find((x) => x.system === 'FixtureDrawHelper')?.message).toMatch(/jitter.*only a system may draw/);
@@ -71,7 +83,7 @@ describe('a helper of statements in a system', () => {
 });
 
 describe.skipIf(!CC)('a helper of statements in the emitted C', () => {
-    for (const name of ['FixtureTurn', 'FixtureHeapHelper']) {
+    for (const name of ['FixtureTurn', 'FixtureHeapHelper', 'FixtureCycle']) {
         it(`${name} writes what the interpreter writes: the whole image agrees`, () => {
             const sys = system(name);
             const layout = packLayout(lowered.module.comps);

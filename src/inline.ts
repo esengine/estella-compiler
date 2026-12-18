@@ -22,21 +22,6 @@
  */
 import { BOOL, type EirFn, type EirModule, type EirSystem, type Expr, type Local, type Place, type Stmt } from './eir';
 
-/** Every function reachable from `name`, or null if the graph has a cycle. */
-function callees(fn: EirFn, fns: ReadonlyMap<string, EirFn>, seen: Set<string>): boolean {
-    if (seen.has(fn.name)) return false;
-    seen.add(fn.name);
-    let ok = true;
-    walkExprs(fn.body, (e) => {
-        if (e.e === 'call' && e.target.k === 'fn') {
-            const next = fns.get(e.target.name);
-            if (!next || !callees(next, fns, seen)) ok = false;
-        }
-    });
-    seen.delete(fn.name);
-    return ok;
-}
-
 function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
     const expr = (e: Expr): void => {
         visit(e);
@@ -214,14 +199,12 @@ function maxId(sys: EirSystem): number {
 }
 
 /**
- * Inline every call to a module function. A system whose call graph has a cycle
- * is returned unchanged — recursion cannot be inlined, and pretending otherwise
- * would loop rather than fail.
+ * Inline every call to a module function that is one `return`. A call around a
+ * cycle stays a call where it comes back to a function being inlined (Inliner),
+ * so recursion, of one function or of several, ends in a call and not in an
+ * expansion without end; the rest of the system is inlined as ever.
  */
 export function inlineSystem(sys: EirSystem, fns: ReadonlyMap<string, EirFn>): EirSystem {
-    for (const fn of fns.values()) {
-        if (!callees(fn, fns, new Set())) return sys;
-    }
     const inliner = new Inliner(fns, maxId(sys));
     const body = inliner.stmts(sys.body);
     return { ...sys, body, locals: [...sys.locals, ...inliner.locals] };
