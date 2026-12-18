@@ -47,6 +47,12 @@ export function wholeConst(v: number): boolean {
     return Number.isInteger(v) && Math.abs(v) <= 2 ** 53 && !Object.is(v, -0);
 }
 
+/** Whether the double `x + y` is the exact sum and within 2^53, where an int64 sum is the same number. */
+function exactSum(x: number, y: number): boolean {
+    const t = x + y;
+    return Math.abs(t) <= 2 ** 53 && t - x === y && t - y === x;
+}
+
 /** Whether a 32-bit representation holds every value of `r`: i32 first, u32 for what only it holds. */
 function narrow(r: Range): Repr | null {
     if (r.lo >= -(2 ** 31) && r.hi <= 2 ** 31 - 1) return 'i32';
@@ -144,6 +150,14 @@ export class Reprs {
         if (e.e === 'bin' && e.op === '%') {
             const [dividend, divisor] = [this.inputs.range(l), this.inputs.range(r!)];
             if (!dividend || !divisor || dividend.lo < 0 || divisor.nan || (divisor.lo <= 0 && divisor.hi >= 0)) return 'f64';
+        }
+        // A sum's range is the doubles', and a double past 2^53 rounds (-1 - 2^53 is -2^53): the int64 sum is JS's
+        // only where the operands' extreme sums are themselves exact, so every sum between them is.
+        if (e.e === 'bin' && (e.op === '+' || e.op === '-')) {
+            const [a, b] = [this.inputs.range(l), this.inputs.range(r!)];
+            if (!a || !b) return 'f64';
+            const [blo, bhi] = e.op === '+' ? [b.lo, b.hi] : [-b.hi, -b.lo];
+            if (!exactSum(a.lo, blo) || !exactSum(a.hi, bhi)) return 'f64';
         }
         return this.fits32(e, l, r) ? 'i32' : 'i64';
     }

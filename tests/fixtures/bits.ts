@@ -117,3 +117,10 @@ export function ramp(xs: Float64Array): number {
     for (let i = 0; i < 1000; i++) s = s + i * 0.25 + (i < xs.length ? xs[i]! : 0);
     return s;
 }
+
+/** Sums past 2^53 round as doubles do (-1 - 2^53 is -2^53 in JS), so they are not computed as exact int64s. */
+export function pastExact(a: number): number {
+    const x = -1 - 9007199254740992;
+    const y = 1 + 9007199254740992;
+    return (x << x) + (y ^ (a | 0)) + (x - 1 === x ? 1 : 0);
+}

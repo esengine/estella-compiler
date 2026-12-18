@@ -203,13 +203,21 @@ export class FnEmitter extends LoopEmitter {
                 break;
             case 'store': {
                 const a = this.arrayOf(s.arr);
-                const x = this.access(s.arr, s.index);
                 const v = s.value;
+                // JS takes the index before the value: `a[g()] = f()` calls g first, and `a[xs.push(0)] = xs.length`
+                // reads the length the push left. C orders neither a call's arguments nor `=`'s sides: where either
+                // writes memory, the ordered form below, whatever the index is.
+                if (this.writes(s.index) || this.writes(v)) {
+                    const { pre, vals: [at, val] } = this.ordered([s.index, v], (c, e) => coerce(c, e.type, F64));
+                    this.line(indent, `${seq(pre, `es_st_${a.elem}(${a.name}, ${a.name}_len, ${at}, ${val})`)};`);
+                    break;
+                }
+                const x = this.access(s.arr, s.index);
                 // An element copied between arrays of one type goes over as it is
                 // stored: converting it to a double and back gives the same bits.
                 const movedFrom = v.e === 'read' && v.place.p === 'local' ? this.rawOf(v.place.id) : undefined;
                 // An integer stored to an integer array that wraps takes its low bits, with no double between.
-                const wraps = WRAPS.has(a.elem) && this.reprs.int(v) !== null && !this.writes(s.index) && !this.writes(v);
+                const wraps = WRAPS.has(a.elem) && this.reprs.int(v) !== null;
                 if ((v.e === 'index' && this.arrayOf(v.arr).elem === a.elem) || movedFrom === a.elem || wraps) {
                     {
                         const raw = wraps && !(v.e === 'index' && this.arrayOf(v.arr).elem === a.elem) && movedFrom !== a.elem
@@ -229,9 +237,7 @@ export class FnEmitter extends LoopEmitter {
                     this.line(indent, `es_stk_${a.elem}(${a.name}, ${a.name}_len, ${x.at}, ${coerce(this.expr(v), v.type, F64)});`);
                     break;
                 }
-                // JS takes the index before the value: `a[g()] = f()` calls g first.
-                const { pre, vals: [at, val] } = this.ordered([s.index, s.value], (c, x) => coerce(c, x.type, F64));
-                this.line(indent, `${seq(pre, `es_st_${a.elem}(${a.name}, ${a.name}_len, ${at}, ${val})`)};`);
+                this.line(indent, `es_st_${a.elem}(${a.name}, ${a.name}_len, ${coerce(this.expr(s.index), s.index.type, F64)}, ${coerce(this.expr(v), v.type, F64)});`);
                 break;
             }
             case 'if': {

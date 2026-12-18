@@ -50,3 +50,13 @@ export function words(ws: string[], k: number): number {
     const n = w.length;
     return n + w.indexOf('a') + w.charCodeAt(0);
 }
+
+interface Bag { n: number; pts: Pt[] }
+
+/** A compound write through a once-read element, with an array local to let go of: on the unwinding path GCC once
+ *  threaded the element's undefined check into the release and warned of the poisoning memset (fuzz seed 2855). */
+export function unwindRelease(xs: number[], b: Bag): number {
+    const kept: number[] = xs.fill(1, 3);
+    b.pts[7]!.y -= 32;
+    return kept.length;
+}

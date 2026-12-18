@@ -58,7 +58,9 @@ static inline void *es_obj_retain(void *p) {
 }
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
-    if (!o || o == ES_UNDEF) return;
+    /* NULL and undefined in one compare: GCC threading a path where o was found == ES_UNDEF past two compares
+       warned of the memset below writing the empty object at address 16. */
+    if ((uintptr_t)o <= (uintptr_t)ES_UNDEF) return;
     if (o->rc == ES_DEAD) abort();
     if (--o->rc == 0) {
         ES_REF_FREED();
@@ -71,7 +73,7 @@ static inline void es_obj_release(void *p) {
 static inline void *es_obj_retain(void *p) { if (p != (void *)ES_UNDEF) ((es_obj *)p)->rc++; return p; }
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
-    if (o && o != ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o); es_small_free(o, o->size); }
+    if ((uintptr_t)o > (uintptr_t)ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o); es_small_free(o, o->size); }
 }
 #endif
 /* A statement's own object, released if the statement made it. */

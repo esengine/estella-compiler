@@ -39,3 +39,10 @@ export function branchy(a: Float64Array, s: string, c: boolean): string {
     const t = c ? tag(a, s) : 'none';
     return (c && tag(a, 'y').length > 2 ? 'long' : 'short') + t + (a[0]! | 0);
 }
+
+/** An integer index that pushes, and a value that reads the length the push left: the index goes first. */
+export function pushIndex(a: Float64Array, xs: number[], k: number): number {
+    a[(xs.push(k) ^ 1) & 3] = a.length & (k / xs.length);
+    a[0] = xs.push(2) + xs.length;
+    return a[0]! + a[1]! + a[2]! + a[3]!;
+}
