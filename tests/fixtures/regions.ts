@@ -60,3 +60,18 @@ export function recursive(xs: Float64Array, n: number, d: number): number {
     }
     return s;
 }
+
+/**
+ * A counter a parameter bounds, read as a double: the fast copy's entry checks an int32 holds the bound, and the
+ * counter is an int32 there; a bound past int32 (2 ** 31, a fraction) runs the loop as written.
+ */
+export function halves(xs: Float64Array, n: number): number {
+    let s = 0;
+    let i = 0;
+    while (i < n) {
+        if (i >= xs.length) break;
+        s = s + i / 2 + xs[i]!;
+        i = i + 1;
+    }
+    return s + i;
+}

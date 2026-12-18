@@ -287,10 +287,11 @@ export class FnEmitter extends LoopEmitter {
             else if (!reads.has(p.id)) this.line(1, `(void)${cName(p)};`);
         }
         this.view = facts;
-        this.held = facts ? planLocals(f, {
-            range: facts.range, localRange: facts.localRange, intLocals: facts.intLocals,
-            effects: (e) => this.writes(e), elem: (p) => this.elemOf(p), inside: (index) => facts.insideIndex.has(index),
-        }) : new Map();
+        this.planFor = (v) => planLocals(f, {
+            range: v.range, localRange: v.localRange, intLocals: v.intLocals, guarded: v.guarded,
+            effects: (e) => this.writes(e), elem: (p) => this.elemOf(p), inside: (index) => v.insideIndex.has(index),
+        });
+        this.held = facts ? this.planFor(facts) : new Map();
         this.borrows = facts ? borrowedLocals(f, facts.ssa, (name) => this.unit.pure.has(name), this.unit.structDefs) : new Set();
         this.refLocals = f.locals.filter((l) => isRef(l.type) && !this.borrows.has(l.id));
         const letGo = (): void => { for (const l of this.refLocals) this.line(1, `${refFns(l.type).release}(${cName(l)});`); };

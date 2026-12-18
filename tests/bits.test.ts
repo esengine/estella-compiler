@@ -50,4 +50,12 @@ describe('numbers computed as integers', () => {
         expect(body).toMatch(/\(\(uint32_t\)xs_\d+\[i_\d+\]\)/);
         expect(body).toMatch(/out_\d+\[i_\d+\] = es_wrap_u8\(/);
     });
+
+    it('computes a sum in int32 where the operands\' ranges keep it there, so a bounded counter is an int32', () => {
+        const c = emitModuleC(lowered.fns, ['ramp']).source;
+        const body = c.slice(c.indexOf('static double es_fn_ramp('));
+        expect(body).toMatch(/int32_t i_\d+ = 0;/);
+        expect(body).toMatch(/i_\d+ = \(i_\d+ \+ 1\);/);
+        expect(body).toMatch(/\(\(double\)i_\d+\)/);
+    });
 });

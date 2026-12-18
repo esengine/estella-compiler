@@ -110,3 +110,10 @@ export function speculatedRemainder(n: number): number {
     }
     return v;
 }
+
+/** A counter a constant bounds: every sum it takes fits an int32, so it is one. */
+export function ramp(xs: Float64Array): number {
+    let s = 0;
+    for (let i = 0; i < 1000; i++) s = s + i * 0.25 + (i < xs.length ? xs[i]! : 0);
+    return s;
+}

@@ -345,8 +345,8 @@ export function analyzeRanges(
     callee: (name: string) => Range = () => ({ ...TOP, undef: true }),
     /** Whether some call passes the parameter a read from outside an array; JS passes it on as undefined. */
     paramUndef: (index: number) => boolean = () => false,
-    /** Values taken to be whole numbers within ±2^52, never NaN or -0: each one a guard checks. */
-    assume: ReadonlySet<ValueId> = new Set(),
+    /** Values taken to be whole numbers within their bounds, never NaN or -0: each one a check makes so. */
+    assume: ReadonlyMap<ValueId, Bounds> = new Map(),
     /** The module holds arrays of strings: a string read from a field may be undefined. */
     strings = false,
 ): Ranges {
@@ -455,15 +455,18 @@ export function analyzeRanges(
                     changed = true;
                 }
                 let now = transfer(i);
-                if (assume.has(i.id)) {
-                    const held = guardedRange(now);
+                const box = assume.get(i.id);
+                if (box) {
+                    const held = guardedRange(now, box);
                     if (!same(held, now)) assumed.add(i.id); else assumed.delete(i.id);
                     now = held;
                 }
                 const old = ranges.get(i.id);
                 if (old && same(old, now)) continue;
-                // A phi on a loop's back edge that keeps growing is widened.
-                const back = i.op === 'phi' && f.blocks[i.block]!.preds.some((p) => (rank.get(p) ?? -1) >= (rank.get(i.block) ?? 0));
+                // A phi on a loop's back edge that keeps growing is widened. One whose back edges bring only itself
+                // (a local an inner loop passes on unchanged) is a copy of what comes in, which is widened where it grows.
+                const back = i.op === 'phi' && f.blocks[i.block]!.preds
+                    .some((p, k) => (rank.get(p) ?? -1) >= (rank.get(i.block) ?? 0) && i.args[k] !== i.id);
                 const n = (visits.get(i.id) ?? 0) + 1;
                 visits.set(i.id, n);
                 if (back && old && n > 2) now = join(old, widen(old, now));
@@ -485,10 +488,19 @@ export function analyzeRanges(
 /** The bound a speculated value is checked against: an int64 holds it and a sum of two. */
 export const GUARD_BOUND = 2 ** 52;
 
-/** What a guard that a value is a whole number within ±GUARD_BOUND, never NaN or -0, leaves of its range. */
-function guardedRange(r: Range): Range {
+/** Where an assumed value is taken to lie: whole, never NaN or -0, from `lo` to `hi`. */
+export interface Bounds { readonly lo: number; readonly hi: number }
+
+/** What a guard writes check: a whole number within ±GUARD_BOUND, where an int64 and the double agree. */
+export const WHOLE: Bounds = { lo: -GUARD_BOUND, hi: GUARD_BOUND };
+
+/** What a loop's entry may check of a bound it only reads: a whole number an int32 holds (facts.ts). */
+export const INT32_BOUNDS: Bounds = { lo: INT32.lo, hi: INT32.hi };
+
+/** What a check that a value is a whole number within `box`, never NaN or -0, leaves of its range. */
+function guardedRange(r: Range, box: Bounds): Range {
     return {
-        lo: Math.max(r.lo, -GUARD_BOUND), hi: Math.min(r.hi, GUARD_BOUND),
+        lo: Math.max(r.lo, box.lo), hi: Math.min(r.hi, box.hi),
         frac: false, nan: false, negz: false, undef: false, bounds: r.bounds ?? [],
     };
 }
@@ -500,7 +512,7 @@ function guardedRange(r: Range): Range {
 export function analyzeModule(
     fns: ReadonlyMap<string, SsaFn>,
     /** Per function, the values to assume (see analyzeRanges). */
-    assume: ReadonlyMap<string, ReadonlySet<ValueId>> = new Map(),
+    assume: ReadonlyMap<string, ReadonlyMap<ValueId, Bounds>> = new Map(),
 ): Map<string, Ranges> {
     // A parameter may be undefined when some call passes it an outside read: which
     // calls do is only known once their callers are analysed, so to a fixpoint.
@@ -559,7 +571,7 @@ export function analyzeModule(
  * what the module's analysis gave, so an assumption, which only the region's own guards check, reaches no other
  * function, and no call of `f` to itself.
  */
-export function analyzeRegion(f: SsaFn, module: ReadonlyMap<string, Ranges>, assume: ReadonlySet<ValueId>): Ranges {
+export function analyzeRegion(f: SsaFn, module: ReadonlyMap<string, Ranges>, assume: ReadonlyMap<ValueId, Bounds>): Ranges {
     const own = module.get(f.name)!;
     return analyzeRanges(f, (callee) => module.get(callee)!.returns, own.paramUndef, assume, own.strings);
 }

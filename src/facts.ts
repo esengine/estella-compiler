@@ -20,7 +20,7 @@
  *          values to be whole (ranges.ts analyzeRegion): an assumption reaches no other function.
  */
 import type { EirFn, Expr, Stmt } from './eir';
-import { analyzeModule, analyzeRegion, insideArray, join, type Range, type Ranges } from './ranges';
+import { analyzeModule, analyzeRegion, insideArray, INT32_BOUNDS as INT32, join, WHOLE, type Bounds, type Range, type Ranges } from './ranges';
 import { wholeRange } from './reprs';
 import { buildSsa, type SsaFn, type ValueId } from './ssa';
 
@@ -47,7 +47,9 @@ export interface Region {
     readonly intLocals: ReadonlySet<number>;
     /** The locals (and parameters) only the fast copy holds as int64; its entry checks each. */
     readonly speculated: ReadonlySet<number>;
-    /** The speculated locals the loop writes: what a fast copy hands back as doubles when it ends. */
+    /** Bounds the loop only reads that its entry checks an int32 holds, so the counters they bound are int32s. */
+    readonly narrowed: ReadonlySet<number>;
+    /** The locals the loop writes: of those a fast copy holds otherwise, what it hands back when it ends. */
     readonly written: ReadonlySet<number>;
     /** Writes to a speculated local whose value a guard checks before it is stored. */
     readonly guarded: ReadonlySet<Stmt>;
@@ -154,6 +156,31 @@ function regionUses(loop: Stmt & { s: 'while' }): RegionUses {
     return u;
 }
 
+/**
+ * The locals a loop reads as a double: an operand of arithmetic that is not a whole number within 2^53 by `range`
+ * (a division, a fraction, a sum too large), or an argument of a call, whose number parameters are doubles.
+ */
+function doubleReads(loop: Stmt & { s: 'while' }, range: (e: Expr) => Range | null): Set<number> {
+    const out = new Set<number>();
+    const mark = (e: Expr): void => { if (e.e === 'read' && e.place.p === 'local') out.add(e.place.id); };
+    JSON.stringify(loop, (_k, v: unknown) => {
+        const e = v as Expr | null;
+        if (e && typeof e === 'object' && 'e' in e) {
+            if (e.e === 'bin' && ['+', '-', '*', '/', '%'].includes(e.op)) {
+                const r = range(e);
+                if (e.op === '/' || !r || !wholeRange(r)) { mark(e.l); mark(e.r); }
+            } else if (e.e === 'neg') {
+                const r = range(e);
+                if (!r || !wholeRange(r)) mark(e.v);
+            } else if (e.e === 'call') {
+                e.args.forEach(mark);
+            }
+        }
+        return v;
+    });
+    return out;
+}
+
 /** The locals an expression reads. */
 function localsIn(e: Expr, out: Set<number> = new Set()): Set<number> {
     JSON.stringify(e, (_k, v: unknown) => {
@@ -203,7 +230,7 @@ function regionOf(fn: EirFn, f: SsaFn, loop: Stmt & { s: 'while' }, module: Read
     };
     for (let round = 0; candidates.size > 0; round++) {
         if (round === 16) return null;
-        const r = analyzeRegion(f, module, new Set(comingIn()));
+        const r = analyzeRegion(f, module, new Map(comingIn().map((v) => [v, WHOLE])));
         const whole = new Set([...candidates].filter((id) => writeIds(id).filter((v) => r.reachable.has(f.values[v]!.block))
             .every((v) => !r.of(v).frac && !r.of(v).negz)));
         const worth = new Set([...u.wanted].filter((id) => whole.has(id)));
@@ -221,20 +248,36 @@ function regionOf(fn: EirFn, f: SsaFn, loop: Stmt & { s: 'while' }, module: Read
         candidates = worth;
         if (same) break;
     }
-    if (candidates.size === 0) return null;
-    const r = analyzeRegion(f, module, new Set([...candidates].flatMap((id) => [...readIds(id), ...writeIds(id)])));
-    const sf = factsOf(fn, f, r);
+    const whole = new Map<ValueId, Bounds>([...candidates].flatMap((id) => [...readIds(id), ...writeIds(id)]).map((v) => [v, WHOLE]));
+    const bare = candidates.size > 0 ? factsOf(fn, f, analyzeRegion(f, module, whole)) : plain;
+    // Narrowed: bounds the loop only reads, taken within int32 (the entry checks it) where a local the loop writes
+    // and reads as a double then fits an int32, which a vectorising compiler converts four at a time, an int64 one by one.
+    const inside32 = (x: Range | null): boolean => !!x && x.lo >= INT32.lo && x.hi <= INT32.hi;
+    let narrowed = new Set([...u.wanted].filter((id) => numbers.get(id) && !u.writes.has(id) && !u.unsafe.has(id)
+        && (u.reads.get(id) ?? []).length > 0 && !inside32(bare.localRange(id))));
+    const assume = new Map(whole);
+    for (const id of narrowed) for (const v of readIds(id)) assume.set(v, INT32);
+    let r = analyzeRegion(f, module, assume);
+    let sf = factsOf(fn, f, r);
+    if (narrowed.size > 0) {
+        const asDouble = doubleReads(loop, sf.range);
+        const pays = [...u.writes.keys()].some((id) => asDouble.has(id) && inside32(sf.localRange(id)) && !inside32(bare.localRange(id)));
+        if (!pays) {
+            narrowed = new Set();
+            if (candidates.size > 0) { r = analyzeRegion(f, module, whole); sf = factsOf(fn, f, r); }
+        }
+    }
+    if (candidates.size === 0 && narrowed.size === 0) return null;
     const guarded = new Set<Stmt>();
-    const written = new Set<number>();
     for (const id of candidates) {
         for (const st of u.writes.get(id) ?? []) {
-            written.add(id);
             if ((f.writes.get(st) ?? []).some((v) => r.assumed.has(v))) guarded.add(st);
         }
     }
+    const written = new Set(u.writes.keys());
     return {
         range: sf.range, localRange: sf.localRange, insideIndex: sf.insideIndex,
-        intLocals: new Set([...plain.intLocals, ...candidates]), speculated: candidates, written, guarded,
+        intLocals: new Set([...plain.intLocals, ...candidates]), speculated: candidates, narrowed, written, guarded,
     };
 }
 

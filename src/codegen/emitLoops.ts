@@ -13,6 +13,8 @@ import { num } from '../runtime';
 import { BOOL, F64, type Expr, type Local, type Stmt } from '../eir';
 import { cName, coerce, cType, isRef, refFns } from './ctypes';
 import { holdsAny } from './walk';
+import { reprIn } from './emitState';
+import { C_TYPE } from '../reprs';
 import { RefEmitter } from './emitRefs';
 
 export abstract class LoopEmitter extends RefEmitter {
@@ -60,24 +62,28 @@ export abstract class LoopEmitter extends RefEmitter {
         if (ie) {
             this.line(indent + 1, `int64_t ${t} = ${ie};`);
             this.line(indent + 1, `if (!(${t} >= -${B} && ${t} <= ${B})) { ${this.deopt(st)} }`);
-            this.line(indent + 1, `${this.lname(l.id)} = ${t};`);
+            this.line(indent + 1, `${this.lname(l.id)} = ${this.narrowTo(l.id, t)};`);
         } else {
             this.line(indent + 1, `double ${t} = ${dv};`);
             this.line(indent + 1, `if (!es_guard_whole(${t})) { ${this.deopt(st, `${cName(l)} = ${t};`)} }`);
-            this.line(indent + 1, `${this.lname(l.id)} = (int64_t)${t};`);
+            this.line(indent + 1, `${this.lname(l.id)} = (${C_TYPE[this.localRepr(l.id)]})${t};`);
         }
         this.line(indent, '}');
     }
 
-    /** Hand the speculated locals the loop writes back as doubles, and go on at `st` in the loop as written. */
+    /** An int64 `t` a guard has checked, stored into local `id` as the fast copy holds it: exact (regionLoop). */
+    private narrowTo(id: number, t: string): string {
+        const r = this.localRepr(id);
+        return r === 'i64' ? t : `(${C_TYPE[r]})${t}`;
+    }
+
+    /** Hand the shadows the loop writes back as the function holds them, and go on at `st` in the loop as written. */
     protected deopt(st: Stmt, kept?: string): string {
         // With `kept`, the statement's value is written as a double and the plain copy is taken up after it.
         const labels = kept ? this.deoptsAfter : this.deopts;
         let label = labels.get(st);
         if (!label) { label = `es_deopt${this.counters++}`; labels.set(st, label); }
-        const back = [...this.spec!.written].filter((id) => this.rawOf(id) === undefined)
-            .map((id) => `${cName(this.local(id))} = (double)${cName(this.local(id))}_s;`);
-        return `${[...back, ...(kept ? [kept] : []), ...this.temps.map(([t, made]) => `${made}(${t});`)].join(' ')} goto ${label};`;
+        return `${[...this.handBack, ...(kept ? [kept] : []), ...this.temps.map(([t, made]) => `${made}(${t});`)].join(' ')} goto ${label};`;
     }
 
     /**
@@ -159,26 +165,40 @@ export abstract class LoopEmitter extends RefEmitter {
     }
 
     /**
-     * A region (facts.ts): when every speculated local comes in a whole number within ±2^52, a fast copy of the
-     * loop holds them as int64, its guarded writes each checked; a failed check hands the written ones back as
-     * doubles and goes on at its statement in the loop as written, the other branch, which is also the loop
-     * when one comes in otherwise.
+     * A region (facts.ts): behind its entry checks, a fast copy under the region's facts and their plan of locals,
+     * where each local held otherwise than the function holds it has a variable of its own, taken in at the entry and
+     * handed back at the end or at a failed guard, which goes on at its statement in the loop as written (the other
+     * branch).
      */
     protected regionLoop(s: Stmt & { s: 'while' }, region: Region, indent: number): void {
-        const ids = [...region.speculated].filter((id) => this.rawOf(id) === undefined);
-        const names = ids.map((id) => cName(this.local(id)));
-        const outer = this.view;
+        const [outer, plain] = [this.view, this.held];
+        const fast = this.planFor!(region);
+        const numbers = [...this.byId.values()].filter((l) => l.type.k === 'f64' && this.rawOf(l.id) === undefined);
+        const shadows = numbers.filter((l) => reprIn(plain, outer, l.id) !== reprIn(fast, region, l.id));
+        const checks = [...region.speculated].filter((id) => this.rawOf(id) === undefined).map((id) => `es_guard_whole(${cName(this.local(id))})`);
+        // A narrowed bound is checked within int32 on each side it may pass, as the function holds it.
+        for (const id of region.narrowed) {
+            const [x, r] = [cName(this.local(id)), this.fnFacts?.localRange(id)];
+            const d = reprIn(plain, outer, id) === 'f64';
+            if (!r || r.lo < -(2 ** 31)) checks.push(`${x} >= ${d ? '-2147483648.0' : '(-2147483647LL - 1LL)'}`);
+            if (!r || r.hi > 2 ** 31 - 1) checks.push(`${x} <= ${d ? '2147483647.0' : '2147483647LL'}`);
+        }
         const [deopts, after] = [new Map(this.deopts), new Map(this.deoptsAfter)];
         this.deopts.clear();
         this.deoptsAfter.clear();
-        this.line(indent, `if (${names.map((x) => `es_guard_whole(${x})`).join(' && ') || '1'}) {`);
-        for (const x of names) this.line(indent + 1, `int64_t ${x}_s = (int64_t)${x};`);
-        this.spec = region;
-        this.view = region;
+        this.line(indent, `if (${checks.join(' && ') || '1'}) {`);
+        // Each value a shadow takes in is one the region's facts hold it in: the checks made it so.
+        for (const l of shadows) {
+            const type = C_TYPE[reprIn(fast, region, l.id)];
+            this.line(indent + 1, `${type} ${cName(l)}_s = (${type})${cName(l)};`);
+        }
+        const handBack = shadows.filter((l) => region.written.has(l.id))
+            .map((l) => `${cName(l)} = (${C_TYPE[reprIn(plain, outer, l.id)]})${cName(l)}_s;`);
+        const was = [this.shadows, this.handBack] as const;
+        [this.spec, this.view, this.held, this.shadows, this.handBack] = [region, region, fast, new Set(shadows.map((l) => l.id)), handBack];
         this.whileLoop(s, indent + 1);
-        for (const id of ids) if (region.written.has(id)) this.line(indent + 1, `${cName(this.local(id))} = (double)${cName(this.local(id))}_s;`);
-        this.spec = null;
-        this.view = outer;
+        for (const line of handBack) this.line(indent + 1, line);
+        [this.spec, this.view, this.held, this.shadows, this.handBack] = [null, outer, plain, ...was];
         this.line(indent, '} else {');
         this.landings = new Map(this.deopts);
         this.landingsAfter = new Map(this.deoptsAfter);

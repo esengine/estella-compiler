@@ -61,6 +61,23 @@ export interface FastFrame {
     readonly arrays: ReadonlySet<number>;
 }
 
+/** The facts a plan of locals is made from. */
+export interface PlanFacts {
+    range(e: Expr): Range | null;
+    localRange(id: number): Range | null;
+    readonly intLocals: ReadonlySet<number>;
+    readonly insideIndex: ReadonlySet<Expr>;
+    /** Writes a guard checks before they are stored (a region's): they convert there whatever their value's representation. */
+    readonly guarded?: ReadonlySet<Stmt>;
+}
+
+/** How `plan` holds local `id` as a number, under facts whose int locals are `view`'s. */
+export function reprIn(plan: ReadonlyMap<number, Held>, view: { readonly intLocals: ReadonlySet<number> } | null, id: number): NumRepr {
+    const h = plan.get(id);
+    if (typeof h === 'object') return 'f64';
+    return h !== undefined && view?.intLocals.has(id) ? h : 'f64';
+}
+
 export abstract class EmitterState {
     protected readonly lines: string[] = [];
     protected readonly byId = new Map<number, Local>();
@@ -84,8 +101,14 @@ export abstract class EmitterState {
     /** Every temp the current lines made, released or not: what their handler releases. */
     protected scopeTemps: [string, string][] = [];
     protected scopes = 0;
-    /** How each local of the function being emitted is held (reprs.ts planLocals): a speculated one's int64 aside. */
+    /** How each local of the code being emitted is held (reprs.ts planLocals): the function's plan, or a fast copy's. */
     protected held = new Map<number, Held>();
+    /** The plan of the function's locals under some facts: the function's own, or a region's (regionLoop). */
+    protected planFor: ((facts: PlanFacts) => Map<number, Held>) | null = null;
+    /** The locals a fast copy holds otherwise than the function does: each has a C variable of its own there. */
+    protected shadows: ReadonlySet<number> = new Set();
+    /** What a fast copy's end, or a failed guard in it, writes back: each written shadow as the function holds it. */
+    protected handBack: readonly string[] = [];
     /** The function being emitted's facts, whose regions a loop may be the fast copy of. */
     protected fnFacts: FnFacts | null = null;
     /** The facts the code being emitted reads: the function's, or a region's in its fast copy. */
@@ -114,18 +137,15 @@ export abstract class EmitterState {
         return typeof h === 'object' ? h.raw : undefined;
     }
 
-    /** How a local is held as a number: its plan, or the int64 a fast copy speculates it in. */
+    /** How a local is held as a number, by the plan of the code being emitted. */
     protected localRepr(id: number): NumRepr {
-        const h = this.held.get(id);
-        if (typeof h === 'object') return 'f64';
-        if (this.spec?.speculated.has(id) && this.view?.intLocals.has(id)) return 'i64';
-        return h !== undefined && this.view?.intLocals.has(id) ? h : 'f64';
+        return reprIn(this.held, this.view, id);
     }
 
-    /** A local's C name: a speculated one has an int64 of its own in the fast copy. */
+    /** A local's C name: one a fast copy holds otherwise has a variable of its own there. */
     protected lname(id: number): string {
         const l = this.local(id);
-        return this.spec?.speculated.has(id) && this.intLocal(id) ? `${cName(l)}_s` : cName(l);
+        return this.shadows.has(id) ? `${cName(l)}_s` : cName(l);
     }
 
     /** Each numeric expression's representation (reprs.ts), as this copy holds its locals; made again when that changes. */

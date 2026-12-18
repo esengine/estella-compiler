@@ -3,7 +3,8 @@
 /**
  * @file    regions.test.ts — loops speculated in (facts.ts regions): every function of fixtures/regions.ts answers as
  *          TypeScript does, through the interpreter and as C, whole or fractional at the entry and partway through;
- *          and the C holds the speculated numbers as int64 behind one entry check.
+ *          and the C holds the speculated numbers as int64 behind one entry check, and a counter a bound only read
+ *          bounds as an int32 behind a check that an int32 holds the bound.
  */
 import { describe, expect, it } from 'vitest';
 import { resolve } from 'node:path';
@@ -38,6 +39,16 @@ describe('loops speculated in', () => {
         expect(body).toMatch(/if \(es_guard_whole\(\w+\) && es_guard_whole\(\w+\)/);
         expect(body).toMatch(/int64_t w_\d+_s = \(int64_t\)w_\d+;/);
         expect(body).toMatch(/int64_t i_\d+_s = /);
+    });
+
+    it('checks at the entry that an int32 holds a bound, and holds the counter it bounds as an int32', () => {
+        const c = emitModuleC(lowered.fns, ['halves']).source;
+        const body = c.slice(c.indexOf('static double es_fn_halves('));
+        expect(body).toMatch(/if \(es_guard_whole\(n_\d+\) && n_\d+ >= -2147483648\.0 && n_\d+ <= 2147483647\.0\) \{/);
+        expect(body).toMatch(/int32_t i_\d+_s = \(int32_t\)i_\d+;/);
+        expect(body).toMatch(/i_\d+_s = \(i_\d+_s \+ 1\);/);
+        // Handed back as the function holds it when the fast copy ends.
+        expect(body).toMatch(/i_\d+ = \(int64_t\)i_\d+_s;/);
     });
 
     it('gives two regions of one function labels of their own', () => {

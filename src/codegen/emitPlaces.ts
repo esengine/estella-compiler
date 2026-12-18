@@ -54,10 +54,11 @@ export abstract class PlaceEmitter extends EmitterState {
             case 'len': return `es_len64(${this.arrayOf(e.arr).name}_len)`;
             // Proved there (reprs.ts): the element itself, which a missing one's zero never stands for.
             case 'index': return this.rawRead(e);
-            case 'neg': return `(-${this.as(e.v, 'i64')})`;
+            // Arithmetic in its own representation: int32 where reprs.ts proved nothing overflows it, else int64.
+            case 'neg': return `(-${this.as(e.v, r)})`;
             case 'bin': {
                 const bit = BIT_C[e.op as BitOp];
-                if (!bit) return `(${this.as(e.l, 'i64')} ${e.op} ${this.as(e.r, 'i64')})`;
+                if (!bit) return `(${this.as(e.l, r)} ${e.op} ${this.as(e.r, r)})`;
                 if (this.writes(e.l) || this.writes(e.r)) {
                     const { pre, vals: [l, rr] } = this.ordered([e.l, e.r], (c, x) => `es_u32(${coerce(c, x.type, F64)})`);
                     return seq(pre, `${bit}(${l}, ${rr})`);

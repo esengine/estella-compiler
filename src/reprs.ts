@@ -145,7 +145,37 @@ export class Reprs {
             const [dividend, divisor] = [this.inputs.range(l), this.inputs.range(r!)];
             if (!dividend || !divisor || dividend.lo < 0 || divisor.nan || (divisor.lo <= 0 && divisor.hi >= 0)) return 'f64';
         }
-        return 'i64';
+        return this.fits32(e, l, r) ? 'i32' : 'i64';
+    }
+
+    /**
+     * Whether an integer `+`, `-`, `*`, `%` or negation is computed in int32: each operand an integer an int32 holds,
+     * and every result the operands' own ranges allow inside int32 too, so C's `int` arithmetic has nothing to
+     * overflow. A counter bounded by a 32-bit limit then stays a 32-bit local (planLocals), which a vectorising
+     * compiler converts to a double four at a time where an int64 is converted one by one.
+     */
+    private fits32(e: Expr, l: Expr, r: Expr | null): boolean {
+        const inside = (lo: number, hi: number): boolean => lo >= -(2 ** 31) && hi <= 2 ** 31 - 1;
+        const operand = (x: Expr): Range | null => {
+            const xr = this.inputs.range(x);
+            return xr && isInt(this.of(x)) && inside(xr.lo, xr.hi) ? xr : null;
+        };
+        const a = operand(l);
+        const b = r ? operand(r) : null;
+        if (!a || (r && !b)) return false;
+        if (e.e === 'neg') return inside(-a.hi, -a.lo);
+        if (e.e !== 'bin') return false;
+        switch (e.op) {
+            case '+': return inside(a.lo + b!.lo, a.hi + b!.hi);
+            case '-': return inside(a.lo - b!.hi, a.hi - b!.lo);
+            case '*': {
+                const corners = [a.lo * b!.lo, a.lo * b!.hi, a.hi * b!.lo, a.hi * b!.hi];
+                return inside(Math.min(...corners), Math.max(...corners));
+            }
+            // A dividend not negative and a divisor not 0 (arithmetic): the remainder is below the dividend.
+            case '%': return true;
+            default: return false;
+        }
     }
 }
 
@@ -165,13 +195,14 @@ export interface HeldInputs {
     effects(e: Expr): boolean;
     elem(arr: Place): ArrayElem | null;
     inside(index: Expr): boolean;
+    /** Writes a guard checks before storing (a region's fast copy): the store converts there, whatever the value is. */
+    readonly guarded?: ReadonlySet<Stmt> | undefined;
 }
 
 /**
- * Each local's storage. A local every value of which is whole (facts.ts) is an integer: 32 bits when every value
- * written to it is a 32-bit integer already (a bitwise result, an element of an integer array, another such
- * local) and fits, so it is stored and taken as an operand with no conversion; else an int64, the machine's own
- * word, which a counter or a sum stays in. Found by demoting from 32 bits until nothing changes.
+ * Each local's storage. A whole local (facts.ts) is an int32 when it fits and every value written to it is a 32-bit
+ * integer already (a guarded write converts anyway, so it demotes nothing), else an int64; found by demoting from
+ * 32 bits until nothing changes.
  */
 export function planLocals(fn: EirFn, inputs: HeldInputs): Map<number, Held> {
     const elemOf = (id: number): ArrayElem | null => inputs.elem({ p: 'local', id });
@@ -180,6 +211,7 @@ export function planLocals(fn: EirFn, inputs: HeldInputs): Map<number, Held> {
     const written = new Map<number, Expr[]>();
     const scan = (list: readonly Stmt[]): void => {
         for (const s of list) {
+            if (inputs.guarded?.has(s)) continue;
             if (s.s === 'let') written.set(s.id, [...(written.get(s.id) ?? []), s.value]);
             else if (s.s === 'assign' && s.target.p === 'local') written.set(s.target.id, [...(written.get(s.target.id) ?? []), s.value]);
             else if (s.s === 'if') { scan(s.then); scan(s.otherwise); }

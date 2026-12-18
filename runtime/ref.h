@@ -154,9 +154,10 @@ static inline uint32_t es_clamp_len(double x, uint32_t len) {
 }
 /* Whether k is an array index (a whole number below 2^32 - 1, -0 the index 0), and which. */
 static inline int es_index_key(double k, uint32_t *i) {
-    if (!(k >= 0.0 && k <= 4294967294.0) || k != trunc(k)) return 0;
-    *i = (uint32_t)k;
-    return 1;
+    /* Written on both paths: a caller's `i` is then never one GCC can call uninitialized, however it inlines. */
+    int ok = k >= 0.0 && k <= 4294967294.0 && k == trunc(k);
+    *i = ok ? (uint32_t)k : 0u;
+    return ok;
 }
 /* slice's and fill's start or end: from the end when negative, then within [0, len]. */
 static inline uint32_t es_rel_index(double x, uint32_t len) {
