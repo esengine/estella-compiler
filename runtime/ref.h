@@ -87,8 +87,8 @@ typedef struct es_str {
 /* What a module keeps beside its functions: what was thrown, and the strings any module may name.
    A module sharing the engine's memory holds no data of its own (its data would sit at an address the
    engine owns): its state is the block its loader puts above its stack, written by es_state_init. */
-/* Objects held by reference let go of are kept for the next of their size, up to ES_POOL_KEEP of each:
-   most a program lets go of it makes again (see objectRuntime). In 16-byte steps up to 256 bytes. */
+/* Small blocks let go of, strings and objects alike, are kept for the next of their size, up to ES_POOL_KEEP of
+   each: most a program lets go of it makes again (es_small_alloc). In 16-byte steps up to 256 bytes. */
 #define ES_POOL_CLASSES 16u
 #define ES_POOL_KEEP 1024u
 typedef struct es_state {
@@ -155,6 +155,32 @@ static ES_MAYBE_UNUSED uint32_t es_pooled_v[ES_POOL_CLASSES];
 /* ES_STR_UNDEF is undefined as a string value holds it (an array's element that is not there). Its units are
    "undefined", what JS makes of it wherever it becomes a string, so a join or a search for it needs
    nothing more; compared it is itself only, and its fields throw where the module tests for it. */
+
+/* A block of size bytes, its contents unwritten: one of its 16-byte class let go of before, when one is kept.
+   A word of the program is a string of a few units or an object of a few fields, made and let go of again and
+   again: kept here, each is a pointer popped rather than a trip through the allocator. */
+static inline void *es_small_alloc(size_t size) {
+    uint32_t k = (uint32_t)((size + 15u) >> 4);
+    if (k - 1u < ES_POOL_CLASSES && es_pooled[k - 1u] > 0u) {
+        void *p = es_pool[k - 1u];
+        es_pool[k - 1u] = *(void **)p;
+        es_pooled[k - 1u]--;
+        return p;
+    }
+    return es_alloc(k <= ES_POOL_CLASSES ? (size_t)k << 4 : size);
+}
+/* A block es_small_alloc gave for size bytes, nothing holding it: kept for the next of its class, or freed when
+   as many are kept already. Its first word holds the next one kept while it waits. */
+static inline void es_small_free(void *p, size_t size) {
+    uint32_t k = (uint32_t)((size + 15u) >> 4);
+    if (k - 1u < ES_POOL_CLASSES && es_pooled[k - 1u] < ES_POOL_KEEP) {
+        *(void **)p = es_pool[k - 1u];
+        es_pool[k - 1u] = p;
+        es_pooled[k - 1u]++;
+        return;
+    }
+    ES_FREE(p);
+}
 
 /* ToIntegerOrInfinity: NaN is 0, a fraction truncates, -0 is 0. */
 static inline double es_to_int(double x) {

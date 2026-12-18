@@ -21,15 +21,19 @@
 /* String(s): undefined as the string "undefined". */
 static inline es_str *es_str_real(es_str *s) { return s == ES_STR_UNDEF ? ES_STR_UNDEFINED_TEXT : s; }
 
-/* A string let go of: freed, or under ES_REF_COUNT kept as ES_DISCARD has it, its head and its units. That one out
-   of line, as the free below: inlined where s is a static string, GCC sees the write no static ever reaches. */
+/* The bytes a string of len units takes: its head, its units and a zero after them. */
+#define ES_STR_BYTES(len) (sizeof(es_str) + (size_t)(len) * 2u + 2u)
+
+/* A string let go of: kept for the next of its size (ref.h es_small_alloc), or under ES_REF_COUNT kept as
+   ES_DISCARD has it, its head and its units. Out of line under ES_REF_COUNT: inlined where s is a static
+   string, GCC sees the write no static ever reaches. */
 #ifdef ES_REF_COUNT
 ES_ALLOC_FN void es_str_discard(es_str *s) {
-    ES_DISCARD(s, sizeof(es_str) + (size_t)s->len * 2u + 2u);
+    ES_DISCARD(s, ES_STR_BYTES(s->len));
     s->rc = ES_DEAD;
 }
 #else
-#define es_str_discard(s) ES_FREE(s)
+#define es_str_discard(s) es_small_free((s), ES_STR_BYTES((s)->len))
 #endif
 static inline es_str *es_retain(es_str *s) { ES_LIVE(s->rc); if (s->rc != ES_STR_IMMORTAL) s->rc++; return s; }
 /* GCC, inlining this where s is one of the static strings, may not see that their count is immortal, and
@@ -52,7 +56,7 @@ static inline void es_release_made(es_str *s) { if (s) es_release(s); }
 
 /* A new string of len units, its count 1, its units to be written once. */
 ES_ALLOC_FN es_str *es_str_alloc(uint32_t len) {
-    es_str *s = (es_str *)es_alloc(sizeof(es_str) + (size_t)len * 2u + 2u);
+    es_str *s = (es_str *)es_small_alloc(ES_STR_BYTES(len));
     s->rc = 1;
     s->len = len;
     s->u = (const uint16_t *)(s + 1);
@@ -98,7 +102,15 @@ static inline es_str *es_bool_str(int b) { return b ? ES_STR_TRUE : ES_STR_FALSE
 /* Number::toString by the engine's JS (String(x)), written onto the engine's heap as a string of count 1: printf
    and strtod, and the text NaN and Infinity, are data a module sharing the engine's memory may not hold. */
 __attribute__((import_module("env"), import_name("es_heap_num_str"))) es_str *es_heap_num_str(double x);
-static inline es_str *es_num_str(double x) { es_str *s = es_heap_num_str(x); ES_REF_MADE(); return s; }
+/* Copied into a string of the module's own making, the engine's block freed: a string let go of goes back to the
+   module's small blocks (es_small_free), which only a block es_small_alloc gave may join, as its class's size. */
+static inline es_str *es_num_str(double x) {
+    es_str *h = es_heap_num_str(x);
+    es_str *s = es_str_alloc(h->len);
+    memcpy(es_units(s), h->u, (size_t)h->len * 2u);
+    ES_FREE(h);
+    return s;
+}
 #else
 /* Number::toString: the fewest digits that read back as x, the nearest of
    them; then JS's plain, fraction or exponent form. At each precision printf
@@ -229,8 +241,17 @@ static inline es_str *es_substring(es_str *s, double start, int hasEnd, double e
     return a < b ? es_sub(s, a, b) : es_sub(s, b, a);
 }
 
+/* Whether n units at a and at b are the same. A short run unit by unit, as most of a program's words are:
+   memcmp's call costs more than the compare. */
+static inline int es_units_eq(const uint16_t *a, const uint16_t *b, uint32_t n) {
+    uint32_t i;
+    if (n > 16u) return memcmp(a, b, (size_t)n * 2u) == 0;
+    for (i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
+
 static inline int es_match_at(es_str *s, es_str *t, uint32_t at) {
-    return at + t->len <= s->len && memcmp(s->u + at, t->u, (size_t)t->len * 2u) == 0;
+    return at + t->len <= s->len && es_units_eq(s->u + at, t->u, t->len);
 }
 static inline double es_index_of(es_str *s, es_str *t, int hasPos, double pos) {
     uint32_t i = es_clamp_len(hasPos ? es_to_int(pos) : 0.0, s->len);
@@ -261,7 +282,10 @@ static inline int es_str_cmp(es_str *a, es_str *b) {
 }
 static inline int es_str_eq(es_str *a, es_str *b) {
     if (a == ES_STR_UNDEF || b == ES_STR_UNDEF) return a == b;
-    return a == b || (a->len == b->len && memcmp(a->u, b->u, (size_t)a->len * 2u) == 0);
+    /* Each test its own return: written as one || and &&, GCC lays the common case (lengths differ) out slower. */
+    if (a == b) return 1;
+    if (a->len != b->len) return 0;
+    return es_units_eq(a->u, b->u, a->len);
 }
 /* < <= > >=: undefined against anything is NaN against it, false every way. */
 static inline int es_str_lt(es_str *a, es_str *b) { return a != ES_STR_UNDEF && b != ES_STR_UNDEF && es_str_cmp(a, b) < 0; }
