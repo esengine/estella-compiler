@@ -6,9 +6,11 @@
  *
  * @details Every value is defined once. A local written in two places meets at
  *          a phi; `&&`, `||` and `?:` are branches, since an arm may call a
- *          function that writes an array; a branch on a comparison gives each
- *          target a `pi` of the locals it compared, a copy the analyses may know
- *          more about (`i < n` holds in the loop body). Built with the method of
+ *          function that writes an array. A condition is lowered as jumps
+ *          (`branchOn`): each comparison in it, under `&&`, `||` and `!`, gives
+ *          the side it leads to a `pi` of the locals it compared, a copy the
+ *          analyses may know more about (`i < n` holds in the loop body, and in
+ *          the right side of `i < n && ...`). Built with the method of
  *          Braun et al. (CC 2013): a block's phis are filled once it is sealed,
  *          when every predecessor is known.
  *
@@ -228,40 +230,36 @@ class Builder {
             case 'neg': return this.emit({ op: 'neg', args: [this.expr(e.v)] }, e.type);
             case 'not': return this.emit({ op: 'not', args: [this.expr(e.v)] }, e.type);
             case 'logic': {
-                // `l && r` is `l ? r : false`; `l || r` is `l ? true : r`.
-                const l = this.expr(e.l);
-                const fromLeft = this.cur;
+                // `l && r` is `l ? r : false`; `l || r` is `l ? true : r`: the left side a condition the right knows.
                 const right = this.block();
+                const short = this.block();
                 const join = this.block();
-                const short = this.emit({ op: 'const', value: e.op === '||', args: [] }, BOOL);
-                this.end(e.op === '&&'
-                    ? { k: 'branch', cond: l, then: right, otherwise: join }
-                    : { k: 'branch', cond: l, then: join, otherwise: right });
+                if (e.op === '&&') this.branchOn(e.l, right, short, false); else this.branchOn(e.l, short, right, false);
                 this.seal(right);
+                this.seal(short);
+                this.enter(short);
+                const decided = this.emit({ op: 'const', value: e.op === '||', args: [] }, BOOL);
+                this.end({ k: 'jump', to: join });
                 this.enter(right);
                 const r = this.expr(e.r);
                 this.end({ k: 'jump', to: join });
                 this.seal(join);
                 this.enter(join);
-                // preds: fromLeft first (its branch was ended first), then the right arm's end.
-                const args = this.blocks[join]!.preds.map((p) => (p === fromLeft ? short : r));
+                const args = this.blocks[join]!.preds.map((p) => (p === short ? decided : r));
                 return this.emit({ op: 'phi', args }, BOOL);
             }
             case 'select': {
-                const cond = this.expr(e.cond);
                 const then = this.block();
                 const otherwise = this.block();
                 const join = this.block();
-                this.end({ k: 'branch', cond, then, otherwise });
+                this.branchOn(e.cond, then, otherwise, false);
                 this.seal(then);
                 this.seal(otherwise);
                 this.enter(then);
-                this.refine(cond, true);
                 const a = this.expr(e.then);
                 const aEnd = this.cur;
                 this.end({ k: 'jump', to: join });
                 this.enter(otherwise);
-                this.refine(cond, false);
                 const b = this.expr(e.otherwise);
                 this.end({ k: 'jump', to: join });
                 this.seal(join);
@@ -355,8 +353,39 @@ class Builder {
     }
 
     /**
-     * On one side of a branch on a comparison, a `pi` of each local whose value
-     * the comparison read: from here on, reads of that local see the pi.
+     * The condition `e` as jumps to `then` or `otherwise`, with no value of its own: `&&` and `||` go on to their right
+     * side only where it decides, `!` swaps the targets, and each comparison reaches each target through a block of
+     * its own, where the locals it read take a `pi`. `settle` for a statement's condition: each operand of `&&` and
+     * `||` ends at a sequence point there, so its checks hold on from it; within an expression they wait for its end.
+     */
+    private branchOn(e: Expr, then: number, otherwise: number, settle: boolean): void {
+        if (e.e === 'not') { this.branchOn(e.v, otherwise, then, settle); return; }
+        if (e.e === 'logic') {
+            const right = this.block();
+            if (e.op === '&&') this.branchOn(e.l, right, otherwise, settle); else this.branchOn(e.l, then, right, settle);
+            this.seal(right);
+            this.enter(right);
+            this.branchOn(e.r, then, otherwise, settle);
+            return;
+        }
+        const cond = this.expr(e);
+        if (settle) this.settle();
+        const c = this.values[cond]!;
+        if (c.op !== 'bin' || !COMPARISONS.has(c.bin)) { this.end({ k: 'branch', cond, then, otherwise }); return; }
+        const yes = this.block();
+        const no = this.block();
+        this.end({ k: 'branch', cond, then: yes, otherwise: no });
+        for (const [land, to, truth] of [[yes, then, true], [no, otherwise, false]] as const) {
+            this.seal(land);
+            this.enter(land);
+            this.refine(cond, truth);
+            this.end({ k: 'jump', to });
+        }
+    }
+
+    /**
+     * In the block one side of a branch on a comparison lands in, a `pi` of each local whose value the comparison
+     * read: from here on, reads of that local see the pi.
      */
     private refine(cond: ValueId, truth: boolean): void {
         const c = this.values[cond]!;
@@ -421,20 +450,16 @@ class Builder {
                 this.afterExit();
                 break;
             case 'if': {
-                const cond = this.expr(s.cond);
-                this.settle();
                 const then = this.block();
                 const otherwise = this.block();
                 const join = this.block();
-                this.end({ k: 'branch', cond, then, otherwise });
+                this.branchOn(s.cond, then, otherwise, true);
                 this.seal(then);
                 this.seal(otherwise);
                 this.enter(then);
-                this.refine(cond, true);
                 this.stmts(s.then);
                 this.end({ k: 'jump', to: join });
                 this.enter(otherwise);
-                this.refine(cond, false);
                 this.stmts(s.otherwise);
                 this.end({ k: 'jump', to: join });
                 this.seal(join);
@@ -446,19 +471,11 @@ class Builder {
                 const exit = this.block();
                 this.end({ k: 'jump', to: header });
                 this.enter(header);
-                const cond = this.expr(s.cond);
-                this.settle();
                 const body = this.block();
-                const out = this.block();
-                this.end({ k: 'branch', cond, then: body, otherwise: out });
+                this.branchOn(s.cond, body, exit, true);
                 this.seal(body);
-                this.seal(out);
-                this.enter(out);
-                this.refine(cond, false);
-                this.end({ k: 'jump', to: exit });
                 this.loops.push({ header, exit });
                 this.enter(body);
-                this.refine(cond, true);
                 this.stmts(s.body);
                 this.end({ k: 'jump', to: header });
                 this.loops.pop();
