@@ -2648,16 +2648,20 @@ function refuseUndefinedComparisons(fns: Map<string, EirFn>, failures: Map<strin
             failures.set(n, w);
             fns.delete(n);
         }
-        // A caller of one left out cannot be compiled either.
-        for (let gone = true; gone;) {
-            gone = false;
-            for (const [n, f] of fns) {
-                const missing = [...calleesOf(f)].find((c) => !fns.has(c));
-                if (missing) {
-                    failures.set(n, `'${missing}' cannot be lowered: ${failures.get(missing) ?? 'not lowered'}`);
-                    fns.delete(n);
-                    gone = true;
-                }
+        refuseCallersOfMissing(fns, failures);
+    }
+}
+
+/** Leave out each function calling one that is not in `fns`, and their callers in turn: none can be compiled. */
+function refuseCallersOfMissing(fns: Map<string, EirFn>, failures: Map<string, string>): void {
+    for (let gone = true; gone;) {
+        gone = false;
+        for (const [n, f] of fns) {
+            const missing = [...calleesOf(f)].find((c) => !fns.has(c));
+            if (missing) {
+                failures.set(n, `'${missing}' cannot be lowered: ${failures.get(missing) ?? 'not lowered'}`);
+                fns.delete(n);
+                gone = true;
             }
         }
     }
@@ -2859,42 +2863,39 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
 
         const fns = new Map<string, EirFn>();
         const failures = new Map<string, string>();
-        // In dependency order by repeated passes, until one lowers nothing: a
-        // function may call one declared after it.
-        let pending = candidates;
-        for (let progress = true; progress && pending.length > 0;) {
-            progress = false;
-            const left: Candidate[] = [];
-            for (const c of pending) {
-                const ret = returnOf(c.decl);
-                if (!ret) {
-                    failures.set(c.name, 'a function must return a number, a boolean, a string, an object of numbers and booleans, or nothing');
-                    continue;
-                }
-                // Its signature first, so a call to itself lowers; taken back if the body does not.
-                try {
-                    const signature = new SystemLowerer(new Map(), new Map(), consts, fns, failures);
-                    signature.types = types;
-                    fns.set(c.name, { name: c.name, params: signature.bindParams(c.params), locals: [], body: [], ret });
-                } catch (e) {
-                    if (!(e instanceof NotInSubset)) throw e;
-                }
-                try {
-                    const lowerer = new SystemLowerer(new Map(), new Map(), consts, fns, failures);
-                    lowerer.types = types;
-                    lowerer.helper = true;
-                    fns.set(c.name, lowerer.lowerBody(c.name, c.params, c.body, ret));
-                    failures.delete(c.name);
-                    progress = true;
-                } catch (e) {
-                    if (!(e instanceof NotInSubset)) throw e;
-                    fns.delete(c.name);
-                    failures.set(c.name, e.message);
-                    left.push(c);
-                }
+        // Every signature first, then every body against all of them: a function may call one declared after it,
+        // itself, or one that calls it back. A call needs only its callee's signature.
+        const signatures = new Map<string, EirFn>();
+        for (const c of candidates) {
+            const ret = returnOf(c.decl);
+            if (!ret) {
+                failures.set(c.name, 'a function must return a number, a boolean, a string, an object of numbers and booleans, or nothing');
+                continue;
             }
-            pending = left;
+            try {
+                const signature = new SystemLowerer(new Map(), new Map(), consts, fns, failures);
+                signature.types = types;
+                signatures.set(c.name, { name: c.name, params: signature.bindParams(c.params), locals: [], body: [], ret });
+            } catch (e) {
+                if (!(e instanceof NotInSubset)) throw e;
+                failures.set(c.name, e.message);
+            }
         }
+        for (const c of candidates) {
+            const signature = signatures.get(c.name);
+            if (!signature) continue;
+            try {
+                const lowerer = new SystemLowerer(new Map(), new Map(), consts, signatures, failures);
+                lowerer.types = types;
+                lowerer.helper = true;
+                fns.set(c.name, lowerer.lowerBody(c.name, c.params, c.body, signature.ret));
+            } catch (e) {
+                if (!(e instanceof NotInSubset)) throw e;
+                failures.set(c.name, e.message);
+            }
+        }
+        // A body that did not lower leaves its callers calling nothing.
+        refuseCallersOfMissing(fns, failures);
         refuseUndefinedComparisons(fns, failures);
         const diagnostics: Diagnostic[] = candidates
             .filter((c) => c.exported && !fns.has(c.name))
