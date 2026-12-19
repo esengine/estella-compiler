@@ -19,7 +19,7 @@ describe('collecting every refusal', () => {
         const result = lowerProgram([OPEN], builtinShapes(), { collect: true });
         const messages = (result.refusals ?? []).filter((d) => d.system === 'FixtureOpen').map((d) => d.message);
         expect(messages).toEqual([
-            expect.stringMatching(/query filter \.without\(\) is not lowered yet/),
+            expect.stringMatching(/query filter \.with\(\) is not lowered yet/),
             expect.stringMatching(/no declared shape for component 'Unshaped'/),
             // What the body needs as well — hidden while the parameter was refused whole.
             expect.stringMatching(/TemplateExpression/),

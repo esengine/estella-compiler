@@ -80,6 +80,40 @@ describe('a call on a service resource or on Commands', () => {
     });
 });
 
+describe('a setter on a namespace of the engine', () => {
+    const engineCalls = (): EirSystem => {
+        const sys = lowered.module.systems.find((s) => s.name === 'FixtureEngineCalls');
+        if (!sys) throw new Error(JSON.stringify(lowered.diagnostics));
+        expect(verifySystem(sys, lowered.module.comps, lowered.module.fns)).toEqual([]);
+        return inlineSystem(sys, lowered.module.fns);
+    };
+
+    it('is a deferred call on the namespace, by the name the engine exports it as', () => {
+        const c = emitC(lowered.module, packLayout(lowered.module.comps), [engineCalls()]);
+        expect(c.calls.map((site) => [site.receiver, site.chain])).toEqual([
+            [{ kind: 'engine', name: 'FixtureMaterial' }, [{ method: 'setCull', args: [{ k: 'slot', index: 0 }, { k: 'value', value: 2 }] }]],
+            [{ kind: 'engine', name: 'FixtureMaterial' }, [{ method: 'setUniform', args: [
+                { k: 'slot', index: 0 }, { k: 'value', value: 'u_flash' }, { k: 'slot', index: 1 },
+            ] }]],
+        ]);
+    });
+
+    it('records the calls in the order the interpreter makes them', () => {
+        const marks = new Map<number, Row>([[1, { hits: 2, kind: 'b' }], [2, { hits: 1, kind: 'c' }]]);
+        const world: EirWorld = { entities: [1, 2], comps: new Map([['FixtureMark', marks]]), resources: new Map(), sent: new Map() };
+        runSystem(engineCalls(), world);
+        const [cull, uniform] = [...world.sent!.keys()];
+        expect(world.sent!.get(cull!)).toEqual([[2]]);
+        expect(world.sent!.get(uniform!)).toEqual([[2, 1], [1, 0.5]]);
+    });
+
+    it('is refused for a method the engine does not list', () => {
+        expect(lowered.module.systems.some((s) => s.name === 'FixtureUnlistedCall')).toBe(false);
+        expect(lowered.diagnostics.find((d) => d.system === 'FixtureUnlistedCall')?.message)
+            .toMatch(/FixtureMaterial\.release\(\) is not one of the engine calls compiled code makes: FixtureMaterial\.setUniform, FixtureMaterial\.setCull/);
+    });
+});
+
 describe.skipIf(!CC)('a deferred call in the emitted C', () => {
     it('appends the same records as the interpreter: the whole image agrees', () => {
         const sys = system();

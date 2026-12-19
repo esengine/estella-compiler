@@ -22,8 +22,15 @@ export function defineComponent(name: string, defaults: Record<string, unknown>)
 export function defineTag(name: string): unknown {
     return { _name: name, defaults: {} };
 }
-export function Query(...args: unknown[]): unknown {
-    return { kind: 'query', args };
+export interface StubQuery {
+    readonly kind: 'query';
+    readonly args: readonly unknown[];
+    without(...components: unknown[]): StubQuery;
+    with(...components: unknown[]): StubQuery;
+}
+export function Query(...args: unknown[]): StubQuery {
+    const query: StubQuery = { kind: 'query', args, without: () => query, with: () => query };
+    return query;
 }
 export function Mut(comp: unknown): unknown {
     return { kind: 'mut', comp };
@@ -47,6 +54,13 @@ export const FixtureVitals = { _name: 'FixtureVitals' };
 export const FixtureOverlay = { _name: 'FixtureOverlay' };
 /** A service resource: something a system calls rather than reads. */
 export const FixtureTweens = { _name: 'FixtureTweens' };
+/** A namespace of engine setters, recording what it was asked. */
+export const FixtureMaterial = {
+    made: [] as unknown[][],
+    setUniform(material: number, name: string, value: number): void { FixtureMaterial.made.push(['setUniform', material, name, value]); },
+    setCull(material: number, cull: number): void { FixtureMaterial.made.push(['setCull', material, cull]); },
+    release(material: number): void { FixtureMaterial.made.push(['release', material]); },
+};
 import { engine } from '../../src/engine';
 /** The installed engine's trig, so a fixture's oracle is the engine's own answer. */
 export const exact = {

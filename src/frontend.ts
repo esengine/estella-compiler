@@ -28,6 +28,20 @@ import { dirname, sep } from 'node:path';
 import ts from 'typescript';
 import { engine, withAnyEngine } from './engine';
 import { moduleStateOf, type ModuleState } from './moduleState';
+
+/**
+ * A program's module state, as a name in a system or helper names it: the
+ * binding it is declared as, wherever it was imported from. Null for any other
+ * name, a local that shadows one included.
+ */
+export type SharedResolver = (id: ts.Identifier) => SharedBinding | null;
+export interface SharedBinding {
+    readonly state: ModuleState;
+    /** The name it was DECLARED under, which the field is named for. */
+    readonly name: string;
+    /** A `const` object, whose number and boolean members are the fields. */
+    readonly object: boolean;
+}
 import { analyzeModule, undefinedComparison, undefinedList, undefinedPlus, undefinedText } from './ranges';
 import { buildSsa, type SsaFn } from './ssa';
 import {
@@ -382,7 +396,12 @@ class SystemLowerer {
     private readonly views = new WeakSet<Local>();
 
     /** The resource local the module's own `let`s are read through, once one is. */
-    private moduleLocal: Local | null = null;
+    /** One `ResMut` per module whose state the body reaches, by resource. */
+    private readonly moduleLocals = new Map<string, Local>();
+    /** For a helper: the module resources it was given as parameters, and no others. */
+    private sealedShared = false;
+    /** The module resources a helper being lowered reaches, its callees' included. */
+    sharedParams: readonly string[] = [];
     /**
      * Set to collect every refusal instead of stopping at the first: a refused
      * statement is dropped and the next one lowered, and a refused parameter is
@@ -438,23 +457,66 @@ class SystemLowerer {
          *  payload by position, and only the value tells the runtime which
          *  position is which. */
         private readonly unpayloaded: ReadonlySet<string> = new Set(),
-        /** The bindings of this system's own module that compiled code may share. */
-        private readonly moduleState: ModuleState | null = null,
+        /** Which names are the program's module state: its own module's, and what it imports. */
+        private readonly shared: SharedResolver | null = null,
     ) {}
 
+    /** The `ResMut` local a module's state is read through, made on first use. */
+    private sharedLocal(node: ts.Node, resource: string): Local {
+        const known = this.moduleLocals.get(resource);
+        if (known) return known;
+        if (this.sealedShared) throw new NotInSubset(node, `reaches '${resource}', which its callers were not told of`);
+        const local: Local = { id: this.next++, name: '%module', type: { k: 'res', name: resource, mut: true } };
+        this.locals.push(local);
+        this.moduleLocals.set(resource, local);
+        return local;
+    }
+
+    /** Whether `id` names module state, a field or an object of fields. */
+    private isShared(id: ts.Identifier): boolean {
+        return !this.tryLookup(id.text) && !!this.shared?.(id);
+    }
+
     /**
-     * A field of the module-state resource: how a read or write of one of this
-     * module's own `let`s lowers. The resource joins the system's parameters,
-     * as a `ResMut` the host fills before the call and copies back after it.
+     * A field of a module-state resource: how a read or write of a module `let`,
+     * or of a member of a module `const` object, lowers — `id`, or `id.member`.
+     * The resource joins the system's parameters, as a `ResMut` the host fills
+     * before the call and copies back after it. Null where `id` is something else.
      */
-    private moduleField(name: string): Place | null {
-        if (!this.moduleState?.fields.some(([field]) => field === name)) return null;
-        if (!this.moduleLocal) {
-            const local: Local = { id: this.next++, name: '%module', type: { k: 'res', name: this.moduleState.resource, mut: true } };
-            this.locals.push(local);
-            this.moduleLocal = local;
+    private moduleField(id: ts.Identifier, member?: ts.Identifier): Place | null {
+        if (this.tryLookup(id.text)) return null;
+        const hit = this.shared?.(id);
+        if (!hit) return null;
+        let field = hit.name;
+        if (hit.object) {
+            if (!member) {
+                throw new NotInSubset(id, `'${id.text}' is an object the host keeps: compiled code reads and writes `
+                    + 'its number and boolean members, by name');
+            }
+            field = `${hit.name}.${member.text}`;
+            if (!hit.state.fields.some(([f]) => f === field)) {
+                throw new NotInSubset(member, `'${hit.name}.${member.text}' stays on the host: only members whose `
+                    + 'value is a number or boolean literal are shared with compiled code');
+            }
+        } else if (member) {
+            return null;
         }
-        return { p: 'field', base: { p: 'local', id: this.moduleLocal.id }, path: [name] };
+        return { p: 'field', base: { p: 'local', id: this.sharedLocal(id, hit.state.resource).id }, path: [field] };
+    }
+
+    /**
+     * Give a helper the module resources it reaches as parameters after its
+     * own, so a call passes its caller's: what `helperShared` found for it.
+     */
+    /** A helper's parameters as its callers see them: its own, then the module resources it reaches. */
+    signatureParams(decl: ts.SignatureDeclaration): Local[] {
+        return [...this.bindParams(decl.parameters), ...this.bindShared(decl, this.sharedParams)];
+    }
+
+    private bindShared(node: ts.Node, resources: readonly string[]): Local[] {
+        const out = resources.map((resource) => this.sharedLocal(node, resource));
+        this.sealedShared = true;
+        return out;
     }
 
     /** The event a binding names, or null when the program declares no such one. */
@@ -465,7 +527,7 @@ class SystemLowerer {
 
     /** Lower a module-level function; `lower` does the same for a system body. */
     lowerFn(name: string, params: readonly ts.ParameterDeclaration[], body: ts.ConciseBody): EirFn {
-        const bound = this.bindParams(params);
+        const bound = [...this.bindParams(params), ...this.bindShared(body, this.sharedParams)];
         // One `return <expr>` and nothing else: that is what makes inlining a
         // substitution rather than a control-flow splice, and it covers the
         // numeric helpers the corpus writes.
@@ -494,6 +556,11 @@ class SystemLowerer {
      * `return` (`lowerFn`), because the inliner substitutes it.
      */
     lowerBody(name: string, params: readonly ts.ParameterDeclaration[], body: ts.ConciseBody, ret: EirType): EirFn {
+        // A call to a whole body stays a call, and a call passes numbers, booleans and objects, not a resource.
+        if (this.sharedParams.length > 0) {
+            throw new NotInSubset(body, `reaches module state (${this.sharedParams.join(', ')}), which a helper does `
+                + 'only as a single return of an expression');
+        }
         const bound = this.bindParams(params);
         this.fnReturn = ret;
         const stmts = ts.isBlock(body)
@@ -613,14 +680,31 @@ class SystemLowerer {
     }
 
     private paramType(el: ts.Expression): EirType {
-        // `Query(...).without(X)`: a filter the contract does not carry yet.
+        // `Query(...).without(X)`: rows that lack X. The host matches them, so it is part of the query, not code.
         if (ts.isCallExpression(el) && ts.isPropertyAccessExpression(el.expression)
-            && ts.isCallExpression(el.expression.expression) && ts.isIdentifier(el.expression.expression.expression)
-            && el.expression.expression.expression.text === 'Query') {
-            const refusal = new NotInSubset(el, `query filter .${el.expression.name.text}() is not lowered yet`);
-            if (!this.collected) throw refusal;
-            this.collected.push({ node: el, message: refusal.message, kind: refusal.kind });
-            return this.paramType(el.expression.expression);
+            && ts.isCallExpression(el.expression.expression)) {
+            const filter = el.expression.name.text;
+            if (filter === 'without') {
+                const inner = this.paramType(el.expression.expression);
+                if (inner.k !== 'query') throw new NotInSubset(el, '.without() filters a Query(...)');
+                const names = el.arguments.map((a) => {
+                    if (!ts.isIdentifier(a)) throw new NotInSubset(a, '.without() names components by their bindings');
+                    const name = this.compName(a.text);
+                    if (!this.comps.has(name) || this.events.has(name)) {
+                        throw new NotInSubset(a, `no declared shape for component '${name}'`);
+                    }
+                    return name;
+                });
+                return { ...inner, without: [...(inner.without ?? []), ...names] };
+            }
+            let root: ts.Expression = el.expression.expression;
+            while (ts.isCallExpression(root) && ts.isPropertyAccessExpression(root.expression)) root = root.expression.expression;
+            if (ts.isCallExpression(root) && ts.isIdentifier(root.expression) && root.expression.text === 'Query') {
+                const refusal = new NotInSubset(el, `query filter .${filter}() is not lowered yet`);
+                if (!this.collected) throw refusal;
+                this.collected.push({ node: el, message: refusal.message, kind: refusal.kind });
+                return this.paramType(el.expression.expression);
+            }
         }
         {
             if (!ts.isCallExpression(el) || !ts.isIdentifier(el.expression)) {
@@ -708,7 +792,7 @@ class SystemLowerer {
         this.checkIntegerWrites(body, fn);
         // The module's state and the random state, if the body touched them, are
         // more parameters: the host fills their blocks like any resource's.
-        if (this.moduleLocal) bound.push(this.moduleLocal);
+        bound.push(...this.moduleLocals.values());
         if (this.randomLocal) bound.push(this.randomLocal);
         bound.push(...this.callLocals);
         // A resource only ever called is a service: no slot, nothing to mirror.
@@ -1032,9 +1116,20 @@ class SystemLowerer {
         }
         if (!ts.isIdentifier(cur) || links.length === 0) return null;
         const recv = this.tryLookup(cur.text);
-        if (!recv) return null;
         let receiver: CallSite['receiver'];
-        if (recv.type.k === 'res') {
+        // `Material.setUniform(m, 'u_flash', s)`: a namespace of the engine's module, by the name it was imported under.
+        const namespace = recv ? undefined : this.engineImports.get(cur.text);
+        if (namespace !== undefined) {
+            const methods = engine().calls?.[namespace];
+            if (!methods) return null;
+            if (links.length !== 1 || !methods.includes(links[0]!.method)) {
+                throw new NotInSubset(node, `${namespace}.${links[0]!.method}() is not one of the engine calls compiled `
+                    + `code makes: ${methods.map((m) => `${namespace}.${m}`).join(', ')}`);
+            }
+            receiver = { kind: 'engine', name: namespace };
+        } else if (!recv) {
+            return null;
+        } else if (recv.type.k === 'res') {
             if (links[0]!.method === 'modify') return null;
             receiver = { kind: 'resource', name: recv.type.name };
         } else if (recv.type.k === 'channel' && recv.type.channel === 'commands') {
@@ -1094,7 +1189,7 @@ class SystemLowerer {
         const channel: Local = { id: this.next++, name: `%${name}`, type: { k: 'channel', name, channel: 'event' } };
         this.locals.push(channel);
         this.callLocals.push(channel);
-        if (recv.type.k === 'res') this.receivers.add(recv.id);
+        if (recv?.type.k === 'res') this.receivers.add(recv.id);
         return { s: 'emit', channel: { p: 'local', id: channel.id }, record: 'send', args: values };
     }
 
@@ -1705,7 +1800,7 @@ class SystemLowerer {
         let base = target;
         while (base.p === 'field') base = base.base;
         const local = this.locals.find((l) => l.id === base.id);
-        if (local?.type.k !== 'res' || local === this.moduleLocal) return;
+        if (local?.type.k !== 'res' || [...this.moduleLocals.values()].includes(local)) return;
         throw new NotInSubset(node, `'${local.name}' is a resource, and a bare write to one is a `
             + 'no-op in the interpreter — write it as '
             + `${local.name}.modify((v) => { ... }), which both roads lower the same`);
@@ -1717,10 +1812,8 @@ class SystemLowerer {
             if (this.consts.has(node.text) && !this.scopes.some((sc) => sc.has(node.text))) {
                 throw new NotInSubset(node, `'${node.text}' is a constant and cannot be assigned`);
             }
-            if (!this.tryLookup(node.text)) {
-                const shared = this.moduleField(node.text);
-                if (shared) return shared;
-            }
+            const shared = this.moduleField(node);
+            if (shared) return shared;
             return { p: 'local', id: this.lookup(node, node.text).id };
         }
         if (!ts.isPropertyAccessExpression(node)) {
@@ -1736,6 +1829,16 @@ class SystemLowerer {
         const viewed = this.resourceGet(cur);
         if (viewed) return { p: 'field', base: { p: 'local', id: viewed.id }, path };
         if (!ts.isIdentifier(cur)) throw new NotInSubset(node, 'a dotted path must start at a declared name');
+        // `session.paused`: a member of a module object, one field of its module's resource.
+        if (this.isShared(cur)) {
+            let first: ts.Expression = node;
+            while (ts.isPropertyAccessExpression(first) && first.expression !== cur) first = first.expression;
+            const shared = ts.isPropertyAccessExpression(first) && ts.isIdentifier(first.name) ? this.moduleField(cur, first.name) : null;
+            if (shared) {
+                if (path.length > 1) throw new NotInSubset(node, `'${cur.text}.${path[0]}' is a number or a boolean, with no fields`);
+                return shared;
+            }
+        }
         if (this.consts.has(cur.text) && !this.scopes.some((sc) => sc.has(cur.text))) {
             throw new NotInSubset(node, `'${cur.text}' is a constant and cannot be assigned`);
         }
@@ -1893,11 +1996,19 @@ class SystemLowerer {
                     ? `'${callee.text}' cannot be lowered: ${why}`
                     : `'${callee.text}' is not a function this subset lowers`);
             }
-            if (node.arguments.length !== target.params.length) {
+            // The module resources it reaches come last, and the caller passes its own.
+            const declared = target.params.filter((p) => p.type.k !== 'res');
+            if (node.arguments.length !== declared.length) {
                 throw new NotInSubset(node,
-                    `${target.name} takes ${target.params.length} argument(s), not ${node.arguments.length}`);
+                    `${target.name} takes ${declared.length} argument(s), not ${node.arguments.length}`);
             }
-            const args = node.arguments.map((a) => this.expr(a));
+            const args = [
+                ...node.arguments.map((a) => this.expr(a)),
+                ...target.params.slice(declared.length).map((p): Expr => {
+                    const resource = (p.type as { readonly name: string }).name;
+                    return { e: 'read', place: { p: 'local', id: this.sharedLocal(node, resource).id }, type: p.type };
+                }),
+            ];
             args.forEach((a, i) => {
                 const want = target.params[i]!.type;
                 if (!sameType(a.type, want)) {
@@ -2148,7 +2259,7 @@ class SystemLowerer {
         }
         // The global NaN and Infinity, unless a name of the program's own hides them.
         if (ts.isIdentifier(node) && (node.text === 'NaN' || node.text === 'Infinity') && !this.tryLookup(node.text)
-            && !this.consts.has(node.text) && !this.moduleField(node.text)) {
+            && !this.consts.has(node.text) && !this.isShared(node)) {
             return { e: 'const', value: node.text === 'NaN' ? NaN : Infinity, type: F64 };
         }
         if (ts.isPropertyAccessExpression(node) && this.types) {
@@ -2592,8 +2703,60 @@ export function lowerProgram(
             if (!helpers.some((h) => h.name === name)) helpers.push({ name, decl, body });
         });
     }
+    // Module state by declaration: a name resolves, through the import it came by, to the binding it names.
+    const sharedDecls = new Map<ts.Node, SharedBinding>();
+    for (const [sf, state] of moduleStates) {
+        for (const st of sf.statements) {
+            if (!ts.isVariableStatement(st)) continue;
+            for (const d of st.declarationList.declarations) {
+                if (!ts.isIdentifier(d.name)) continue;
+                const name = d.name.text;
+                if (state.objects.includes(name)) sharedDecls.set(d, { state, name, object: true });
+                else if (state.fields.some(([f]) => f === name)) sharedDecls.set(d, { state, name, object: false });
+            }
+        }
+    }
+    const shared: SharedResolver = (id) => {
+        let symbol = checker.getSymbolAtLocation(id);
+        if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+        const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+        return decl ? sharedDecls.get(decl) ?? null : null;
+    };
+    // What each helper reaches of module state, what it calls included: its callers pass those resources in.
+    const helperNames = new Set(helpers.map((h) => h.name));
+    const reaches = new Map<string, Set<string>>();
+    const calls = new Map<string, Set<string>>();
+    for (const h of helpers) {
+        const mine = new Set<string>();
+        const callees = new Set<string>();
+        const visit = (n: ts.Node): void => {
+            if (ts.isIdentifier(n)) {
+                const hit = shared(n);
+                if (hit) mine.add(hit.state.resource);
+            }
+            if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && helperNames.has(n.expression.text)) {
+                callees.add(n.expression.text);
+            }
+            ts.forEachChild(n, visit);
+        };
+        visit(h.body);
+        reaches.set(h.name, mine);
+        calls.set(h.name, callees);
+    }
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const [name, mine] of reaches) {
+            for (const callee of calls.get(name)!) {
+                for (const r of reaches.get(callee) ?? []) if (!mine.has(r)) { mine.add(r); changed = true; }
+            }
+        }
+    }
     const signatures = new Map<string, EirFn>();
-    const make = (): SystemLowerer => new SystemLowerer(comps, bindings, consts, signatures, fnFailures, events, eventBindings, unpayloaded);
+    const make = (helper?: string): SystemLowerer => {
+        const lowerer = new SystemLowerer(comps, bindings, consts, signatures, fnFailures, events, eventBindings, unpayloaded, shared);
+        if (helper) lowerer.sharedParams = [...reaches.get(helper) ?? []].sort();
+        return lowerer;
+    };
     for (const h of helpers) {
         const sig = checker.getSignatureFromDeclaration(h.decl);
         const ret = sig ? types.of(checker.getReturnTypeOfSignature(sig)) : null;
@@ -2602,9 +2765,9 @@ export function lowerProgram(
             continue;
         }
         try {
-            const signature = make();
+            const signature = make(h.name);
             signature.types = types;
-            signatures.set(h.name, { name: h.name, params: signature.bindParams(h.decl.parameters), locals: [], body: [], ret });
+            signatures.set(h.name, { name: h.name, params: signature.signatureParams(h.decl), locals: [], body: [], ret });
         } catch (e) {
             if (!(e instanceof NotInSubset)) throw e;
             fnFailures.set(h.name, e.message);
@@ -2640,7 +2803,7 @@ export function lowerProgram(
                     throw new NotInSubset(node, 'defineSystem takes a parameter array and an arrow function');
                 }
                 const lowerer = new SystemLowerer(comps, bindings, consts, fns, fnFailures, events,
-                    eventBindings, unpayloaded, moduleStates.get(sf) ?? null);
+                    eventBindings, unpayloaded, shared);
                 if (opts.collect) lowerer.collected = [];
                 lowerer.callRegistry = callRegistry;
                 lowerer.engineImports = engineImportsOf(sf);
@@ -2713,11 +2876,11 @@ function calleesOf(fn: EirFn): Set<string> {
  */
 function lowerHelper(
     name: string, decl: ts.SignatureDeclaration, body: ts.ConciseBody, ret: EirType,
-    make: () => SystemLowerer, types: ReturnType<typeof moduleTypes>,
+    make: (helper: string) => SystemLowerer, types: ReturnType<typeof moduleTypes>,
 ): EirFn {
     let one: EirFn | null = null;
     try {
-        one = make().lowerFn(name, decl.parameters, body);
+        one = make(name).lowerFn(name, decl.parameters, body);
     } catch (e) {
         if (!(e instanceof NotInSubset)) throw e;
     }
@@ -2725,7 +2888,7 @@ function lowerHelper(
         if (!sameType(one.ret, ret)) throw new NotInSubset(decl, `returns a ${typeName(one.ret)} where its signature says ${typeName(ret)}`);
         return one;
     }
-    const lowerer = make();
+    const lowerer = make(name);
     lowerer.types = types;
     lowerer.helper = true;
     const f = lowerer.lowerBody(name, decl.parameters, body, ret);
@@ -3087,11 +3250,102 @@ function moduleConsts(sources: readonly ts.SourceFile[]): Map<string, ConstValue
         resolved.set(name, agreed);
         return agreed;
     };
+    const touched = touchedObjects(sources);
     for (const name of initializers.keys()) {
         const v = named(name);
-        if (v !== null) out.set(name, v);
+        // An object is one place the host can change: its members fold only where nothing could.
+        if (v !== null && !(typeof v === 'object' && (touched.has(name) || touched.has(EVERY_OBJECT)))) out.set(name, v);
     }
     return out;
+}
+
+/**
+ * The names some file writes a member of, or hands on whole — `cfg.speed = 2`,
+ * `tweak(cfg)`, `const c = cfg` — so that what it holds is not its initializer.
+ * By name, as constants fold, so a name some file touches folds in none: a
+ * miss here folds a value the host changed, which is a wrong answer.
+ */
+/** In touchedObjects' answer: some file may have written any of them. */
+const EVERY_OBJECT = '*';
+
+function touchedObjects(sources: readonly ts.SourceFile[]): Set<string> {
+    const out = new Set<string>();
+    // `import { toast as shown }` writes `toast` as `shown`; `import * as st` writes it as `st.toast`.
+    const aliases = new Map<string, string[]>();
+    const namespaces = new Set<string>();
+    const handed = new Set<string>();
+    const through: [string, string][] = [];
+    const rootOf = (node: ts.Expression): string | null => {
+        let member: string | null = null;
+        while (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
+            || ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) {
+            if (ts.isPropertyAccessExpression(node)) member = node.name.text;
+            node = node.expression;
+        }
+        if (!ts.isIdentifier(node)) return null;
+        if (member) through.push([node.text, member]);
+        return node.text;
+    };
+    const isWrite = (op: ts.SyntaxKind): boolean =>
+        op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment;
+    const visit = (node: ts.Node, parent: ts.Node | null): void => {
+        if (ts.isBinaryExpression(node) && isWrite(node.operatorToken.kind) && !ts.isIdentifier(node.left)) {
+            const root = rootOf(node.left);
+            if (root) out.add(root);
+        } else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+            && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+            && !ts.isIdentifier(node.operand)) {
+            const root = rootOf(node.operand);
+            if (root) out.add(root);
+        } else if (ts.isDeleteExpression(node)) {
+            const root = rootOf(node.expression);
+            if (root) out.add(root);
+        } else if (ts.isIdentifier(node) && parent && handsOn(node, parent)) {
+            out.add(node.text);
+            handed.add(node.text);
+        } else if (ts.isShorthandPropertyAssignment(node)) {
+            out.add(node.name.text);
+        } else if ((ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) && node.propertyName) {
+            const list = aliases.get(node.name.text);
+            if (list) list.push(node.propertyName.text); else aliases.set(node.name.text, [node.propertyName.text]);
+        } else if (ts.isNamespaceImport(node)) {
+            namespaces.add(node.name.text);
+        }
+        // `tweak(st.cfg)`: a namespace's member handed on whole.
+        if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && parent && handsOn(node, parent)) {
+            through.push([node.expression.text, node.name.text]);
+        }
+        ts.forEachChild(node, (c) => visit(c, node));
+    };
+    for (const sf of sources) visit(sf, null);
+    for (const [root, member] of through) if (namespaces.has(root)) out.add(member);
+    // A namespace handed on whole hands on every member of its module, which is any of them.
+    if ([...namespaces].some((n) => handed.has(n))) out.add(EVERY_OBJECT);
+    for (let grew = true; grew;) {
+        grew = false;
+        for (const [local, names] of aliases) {
+            if (!out.has(local)) continue;
+            for (const n of names) if (!out.has(n)) { out.add(n); grew = true; }
+        }
+    }
+    return out;
+}
+
+/** Whether `id` stands for its value whole, where it is: not `id.member`, a name being declared, or a type. */
+function handsOn(id: ts.Expression, parent: ts.Node): boolean {
+    // `id.member` reads through it; `x.id` is a member's name, not the binding.
+    if (ts.isPropertyAccessExpression(parent)) return false;
+    // A declaration's NAME is no use of the value; its initializer is.
+    const init = (parent as { readonly initializer?: ts.Node }).initializer;
+    if (ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent) || ts.isBindingElement(parent)
+        || ts.isParameter(parent) || ts.isPropertyDeclaration(parent) || ts.isEnumMember(parent)) return init === id;
+    return !(ts.isFunctionDeclaration(parent) || ts.isClassDeclaration(parent) || ts.isInterfaceDeclaration(parent)
+        || ts.isTypeAliasDeclaration(parent) || ts.isEnumDeclaration(parent) || ts.isPropertySignature(parent)
+        || ts.isMethodSignature(parent) || ts.isMethodDeclaration(parent) || ts.isGetAccessor(parent)
+        || ts.isSetAccessor(parent) || ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent)
+        || ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isImportClause(parent)
+        || ts.isNamespaceImport(parent) || ts.isQualifiedName(parent) || ts.isTypeReferenceNode(parent)
+        || ts.isTypeQueryNode(parent) || ts.isExpressionWithTypeArguments(parent));
 }
 
 function commonDirectory(files: readonly string[]): string {

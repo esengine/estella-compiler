@@ -171,6 +171,8 @@ export const fixtureEngine: EngineFacts = {
         fnv1a64,
     },
     strings: { id: stringId },
+    // A namespace of setters, as the engine's material table is.
+    calls: { FixtureMaterial: ['setUniform', 'setCull'] },
     random: {
         resource: 'fixture:random',
         next: (state) => (state + 0x6d2b79f5) | 0,

@@ -34,7 +34,8 @@ export type EirType =
     /** A resource, addressed by field like a component. */
     /** `mut` is `ResMut`: the host has to write the block back after the call. */
     | { readonly k: 'res'; readonly name: string; readonly mut: boolean }
-    | { readonly k: 'query'; readonly args: readonly QueryArg[] }
+    /** `without`: components a row must NOT have, as `Query(...).without(X)` says. Absent is none. */
+    | { readonly k: 'query'; readonly args: readonly QueryArg[]; readonly without?: readonly string[] }
     /**
      * A resource the system only CALLS (`tween.to(...)`): it is never read as
      * memory, so it has no slot in the ctx; the calls reach it as deferred
@@ -462,8 +463,9 @@ export const HOST_ENC: LeafEnc = 'f64';
  */
 export interface CallSite {
     readonly name: string;
-    /** What the first method is called on: a resource by name, or the system's Commands. */
-    readonly receiver: { readonly kind: 'resource'; readonly name: string } | { readonly kind: 'commands' };
+    /** What the first method is called on: a resource by name, the system's Commands, or a namespace of the engine. */
+    readonly receiver: { readonly kind: 'resource'; readonly name: string } | { readonly kind: 'commands' }
+        | { readonly kind: 'engine'; readonly name: string };
     /** Each method in turn, called on what the one before returned. */
     readonly chain: readonly { readonly method: string; readonly args: readonly CallArg[] }[];
     /** How to read each payload value back: a string slot carries the engine's id for it. */

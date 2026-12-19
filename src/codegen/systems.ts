@@ -348,6 +348,8 @@ export interface ModuleDeclaration {
     readonly name: string;
     readonly symbol: string;
     readonly queries: { comp: string; mut: boolean }[][];
+    /** Per query, the components its rows must lack. Absent where no query has a filter. */
+    readonly queryWithout?: string[][];
     readonly resources: { name: string; mut: boolean; fields?: string[]; strings?: string[] }[];
     readonly readers: { slot: number; event: string; fields: string[] }[];
     readonly writers: { slot: number; event: string; fields: string[] }[];
@@ -371,6 +373,8 @@ export function moduleDeclarations(
             name: sys.name,
             symbol: cSymbol(sys.name),
             queries: plan.queries.map((q) => q.map((a) => ({ comp: a.comp, mut: a.mut }))),
+            // Only where some query has one: a manifest without them reads as it did before filters.
+            ...(plan.without.some((w) => w.length > 0) ? { queryWithout: plan.without.map((w) => [...w]) } : {}),
             // An ENGINE resource's shape is `engineAbi`'s; only a project's own
             // travels here, because only the build knows its field order.
             resources: plan.resources.map((r) => {

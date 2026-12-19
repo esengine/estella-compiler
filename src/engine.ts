@@ -158,6 +158,13 @@ export interface EngineFacts {
     readonly random?: EngineRandom;
     /** The engine's numeric enums by the name its module exports: each member's value, a compile-time constant. */
     readonly enums?: Readonly<Record<string, Readonly<Record<string, number>>>>;
+    /**
+     * Namespaces the engine's module exports whose methods a compiled system may
+     * call, and which: each sets state no compiled code reads and never throws,
+     * so the host making the call once the system returns, in order with its
+     * other deferred calls, is the call made where it was written.
+     */
+    readonly calls?: Readonly<Record<string, readonly string[]>>;
 }
 
 let installed: EngineFacts | null = null;

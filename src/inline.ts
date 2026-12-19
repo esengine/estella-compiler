@@ -139,6 +139,8 @@ class Inliner {
                 if (!only || only.s !== 'return' || !only.value || this.inlining.has(def.name)) return { ...e, args };
                 const subst = new Map<number, Expr>();
                 def.params.forEach((p, i) => {
+                    // A module resource is the caller's own local, read through, not a value to copy.
+                    if (p.type.k === 'res') { subst.set(p.id, args[i]!); return; }
                     const tmp = this.mint(p.name, p.type);
                     this.hoisted.push({ s: 'let', id: tmp.id, value: args[i]! });
                     subst.set(p.id, { e: 'read', place: { p: 'local', id: tmp.id }, type: p.type });
@@ -160,7 +162,8 @@ function substitute(e: Expr, subst: ReadonlyMap<number, Expr>): Expr {
     switch (e.e) {
         case 'const': case 'str': return e;
         case 'read':
-            return e.place.p === 'local' ? (subst.get(e.place.id) ?? e) : e;
+            if (e.place.p === 'local') return subst.get(e.place.id) ?? e;
+            return { ...e, place: rebase(e.place, subst) };
         // A service question is asked of a PARAMETER, which inlining never
         // rebinds — a module function cannot take one.
         case 'svc': return e;
@@ -181,6 +184,16 @@ function substitute(e: Expr, subst: ReadonlyMap<number, Expr>): Expr {
         case 'len': return { ...e, arr: substitutePlace(e.arr, subst) };
         case 'object': return { ...e, fields: e.fields.map(([k, v]) => [k, substitute(v, subst)] as const) };
     }
+}
+
+/** A field of a resource parameter, as the same field of the resource local the call passed. */
+function rebase(p: Place, subst: ReadonlyMap<number, Expr>): Place {
+    if (p.p === 'local') return substitutePlace(p, subst);
+    if (p.p !== 'field' || p.base.p !== 'local') return p;
+    const to = subst.get(p.base.id);
+    if (!to) return p;
+    if (to.e !== 'read' || to.place.p !== 'local') throw new Error('inline: a resource argument must be a resource local');
+    return { ...p, base: to.place };
 }
 
 /** An array parameter rebound to the array local the call passed. */

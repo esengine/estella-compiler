@@ -239,6 +239,8 @@ export interface SysPlan {
     readonly system: string;
     /** One entry per declared `Query`, in declaration order. */
     readonly queries: readonly (readonly QueryArg[])[];
+    /** Per query, the components its rows must lack: `Query(...).without(X)`. Empty for most. */
+    readonly without: readonly (readonly string[])[];
     /** One entry per declared `Res`/`ResMut`, in declaration order. `mut` is
      *  what tells a mirroring host to write the block back after the call. */
     readonly resources: readonly ResourceArg[];
@@ -258,6 +260,7 @@ export interface SysPlan {
 
 export function planFor(sys: EirSystem): SysPlan {
     const queries: (readonly QueryArg[])[] = [];
+    const without: (readonly string[])[] = [];
     const resources: ResourceArg[] = [];
     const channels: string[] = [];
     const readers: { slot: number; event: string }[] = [];
@@ -268,6 +271,7 @@ export function planFor(sys: EirSystem): SysPlan {
             case 'query':
                 slots.set(p.id, { table: 'query', slot: queries.length });
                 queries.push(p.type.args);
+                without.push(p.type.without ?? []);
                 break;
             case 'res':
                 slots.set(p.id, { table: 'res', slot: resources.length });
@@ -279,6 +283,7 @@ export function planFor(sys: EirSystem): SysPlan {
                 slots.set(p.id, { table: 'query', slot: queries.length });
                 readers.push({ slot: queries.length, event: p.type.name });
                 queries.push([{ comp: p.type.name, mut: false }]);
+                without.push([]);
                 break;
             // Called, never read: no table, the calls are records on a channel.
             case 'service':
@@ -292,7 +297,7 @@ export function planFor(sys: EirSystem): SysPlan {
                 throw new Error(`ABI: '${p.name}' is a ${p.type.k}, which SysCtx has no table for`);
         }
     }
-    return { system: sys.name, queries, resources, channels, readers, writers, slots };
+    return { system: sys.name, queries, without, resources, channels, readers, writers, slots };
 }
 
 /** A materialised call: where the ctx is, and where its count word lives. */
@@ -331,6 +336,7 @@ export function materialize(mem: AbiMemory, plan: SysPlan): AbiCall {
         for (const e of reader ? [] : mem.entities) {
             const binds = args.map((a) => mem.baseOf(a.comp, e));
             if (binds.some((b) => b === undefined)) continue;
+            if (plan.without[k]!.some((c) => mem.baseOf(c, e) !== undefined)) continue;
             matched.push(e, ...(binds as number[]));
         }
         const rows = mem.scratch(Math.max(4, matched.length * 4));
@@ -597,7 +603,8 @@ function contractLine(p: SysPlan): string {
     const channel = (c: { slot: number; event: string }) => `${c.slot}:${c.event}`;
     return [
         p.system,
-        p.queries.map((q) => q.map((a) => `${a.comp}${a.mut ? '!' : ''}`).join(',')).join(';'),
+        // A component a query excludes after its own: a module built without the filter matched other rows.
+        p.queries.map((q, k) => [...q.map((a) => `${a.comp}${a.mut ? '!' : ''}`), ...p.without[k]!.map((c) => `-${c}`)].join(',')).join(';'),
         p.resources.map((r) => `${r.name}${r.mut ? '!' : ''}`).join(','),
         p.readers.map(channel).join(','),
         p.writers.map(channel).join(','),

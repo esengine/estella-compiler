@@ -8,7 +8,7 @@
 import { defineSystem, Query, Mut, Transform, Unshaped } from 'esengine';
 
 export const openSystem = defineSystem(
-    [Query(Mut(Unshaped), Transform).without(Transform)],
+    [Query(Mut(Unshaped), Transform).with(Transform)],
     (query) => {
         for (const [, u, t] of query) {
             u.label = `at ${t.position.x}`;

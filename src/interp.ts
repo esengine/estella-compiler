@@ -30,7 +30,8 @@ export type Row = Record<string, unknown>;
  */
 export interface EirHost {
     /** Rows the query matches, each binding one opaque base per component. */
-    rows(args: readonly QueryArg[]): Iterable<{ entity: number; binds: readonly unknown[] }>;
+    /** The rows that have every component of `args` and none of `without`. */
+    rows(args: readonly QueryArg[], without?: readonly string[]): Iterable<{ entity: number; binds: readonly unknown[] }>;
     readField(base: unknown, comp: string, path: readonly string[]): number | boolean;
     writeField(base: unknown, comp: string, path: readonly string[], v: number | boolean): void;
     /** An opaque base for a resource, addressed by field like a component. */
@@ -303,8 +304,8 @@ function exec(
                 break;
             }
             case 'rowLoop': {
-                const q = readPlace(s.query, frame, host, owners) as { args: readonly QueryArg[] };
-                for (const row of host.rows(q.args)) {
+                const q = readPlace(s.query, frame, host, owners) as { args: readonly QueryArg[]; without?: readonly string[] };
+                for (const row of host.rows(q.args, q.without)) {
                     if (s.entity !== null) frame.set(s.entity, row.entity);
                     s.binds.forEach((id, i) => frame.set(id, row.binds[i]));
                     const out = exec(s.body, frame, fns, host, owners);
@@ -340,7 +341,7 @@ export function runSystemOn(sys: EirSystem, host: EirHost, fns: Fns = new Map())
     const frame = new Frame();
     const owners = ownersOf(sys);
     for (const p of sys.params) {
-        if (p.type.k === 'query') frame.set(p.id, { args: p.type.args });
+        if (p.type.k === 'query') frame.set(p.id, { args: p.type.args, without: p.type.without });
         else if (p.type.k === 'res') frame.set(p.id, host.resource(p.type.name));
         else if (p.type.k === 'channel' || p.type.k === 'service') frame.set(p.id, null);
         // A reader is walked exactly like a one-component query, and the host
@@ -368,7 +369,7 @@ export function runSystemOn(sys: EirSystem, host: EirHost, fns: Fns = new Map())
 export function jsHost(world: EirWorld): EirHost {
     const queued: Command[] = [];
     return {
-        *rows(args) {
+        *rows(args, without) {
             // An event reader is one "component" that is an EVENT: its rows are
             // this frame's payloads, and no entity carries them.
             const only = args.length === 1 ? args[0]!.comp : null;
@@ -379,6 +380,7 @@ export function jsHost(world: EirWorld): EirHost {
             }
             for (const e of world.entities) {
                 if (!args.every((a) => world.comps.get(a.comp)?.has(e))) continue;
+                if (without?.some((c) => world.comps.get(c)?.has(e))) continue;
                 yield { entity: e, binds: args.map((a) => world.comps.get(a.comp)!.get(e)!) };
             }
         },

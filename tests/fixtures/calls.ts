@@ -5,7 +5,7 @@
  * @brief   Calls a system makes on a service resource and on Commands, which
  *          compiled code defers to records the host replays.
  */
-import { defineComponent, defineSystem, Query, Mut, Res, Commands, Transform, FixtureTweens } from 'esengine';
+import { defineComponent, defineSystem, Query, Mut, Res, Commands, Transform, FixtureTweens, FixtureMaterial as Mats } from 'esengine';
 
 export const Mark = defineComponent('FixtureMark', { hits: 0, kind: 'a' });
 
@@ -23,4 +23,25 @@ export const callSystem = defineSystem(
         }
     },
     { name: 'FixtureCalls' },
+);
+
+/** Setters on a namespace of the engine, under the name this file imported it as. */
+export const engineCallSystem = defineSystem(
+    [Query(Mark)],
+    (query) => {
+        for (const [, m] of query) {
+            if (m.hits > 1) Mats.setCull(m.hits, 2);
+            Mats.setUniform(m.hits, 'u_flash', m.hits * 0.5);
+        }
+    },
+    { name: 'FixtureEngineCalls' },
+);
+
+/** A method the engine does not list: it may read back or throw, so it is made where it is written. */
+export const unlistedCallSystem = defineSystem(
+    [Query(Mark)],
+    (query) => {
+        for (const [, m] of query) Mats.release(m.hits);
+    },
+    { name: 'FixtureUnlistedCall' },
 );
