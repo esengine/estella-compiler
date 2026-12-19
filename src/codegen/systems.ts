@@ -348,7 +348,7 @@ export interface ModuleDeclaration {
     readonly name: string;
     readonly symbol: string;
     readonly queries: { comp: string; mut: boolean }[][];
-    readonly resources: { name: string; mut: boolean; fields?: string[] }[];
+    readonly resources: { name: string; mut: boolean; fields?: string[]; strings?: string[] }[];
     readonly readers: { slot: number; event: string; fields: string[] }[];
     readonly writers: { slot: number; event: string; fields: string[] }[];
     /** Whether the body appends a command record, which a host has to flush. */
@@ -373,9 +373,13 @@ export function moduleDeclarations(
             queries: plan.queries.map((q) => q.map((a) => ({ comp: a.comp, mut: a.mut }))),
             // An ENGINE resource's shape is `engineAbi`'s; only a project's own
             // travels here, because only the build knows its field order.
-            resources: plan.resources.map((r) => (module.userResources.has(r.name)
-                ? { name: r.name, mut: r.mut, fields: fieldsOf(module.comps, r.name) }
-                : { name: r.name, mut: r.mut })),
+            resources: plan.resources.map((r) => {
+                if (!module.userResources.has(r.name)) return { name: r.name, mut: r.mut };
+                const shape = module.comps.get(r.name);
+                const strings = [...(shape?.fields ?? [])].filter(([, f]) => f.type.k === 'str').map(([n]) => n);
+                return strings.length === 0 ? { name: r.name, mut: r.mut, fields: fieldsOf(module.comps, r.name) }
+                    : { name: r.name, mut: r.mut, fields: fieldsOf(module.comps, r.name), strings };
+            }),
             readers: plan.readers.map((r) => ({
                 slot: r.slot, event: r.event, fields: fieldsOf(module.events, r.event),
             })),

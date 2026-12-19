@@ -1717,7 +1717,7 @@ class SystemLowerer {
             const f = shape?.fields.get(key);
             if (!f && shape?.declared?.includes(place.path[0]!)) {
                 throw new NotInSubset(node, `resource '${base.type.name}' keeps '${place.path[0]}' on the host: `
-                    + 'only its number and boolean fields are in the block compiled code reads');
+                    + 'only its number, boolean and string fields are in the block compiled code reads');
             }
             if (!f) throw new NotInSubset(node, `resource '${base.type.name}' has no field '${key}'`);
             return this.leafType(node, `${base.type.name}.${key}`, f);
@@ -2183,8 +2183,8 @@ function eventLeaf(t: ts.TypeNode): FieldSpec | null {
 }
 
 /**
- * `defineResource<T>({ value: 0 }, 'Score')` -> a shape: each field whose default is a literal number or boolean,
- * one f64 in the block the host mirrors. Any other field (a string, an object) has no fixed width and stays on the
+ * `defineResource<T>({ value: 0 }, 'Score')` -> a shape: each field whose default is a literal number, boolean or
+ * string, one f64 in the block the host mirrors. Any other field (an object, a computed value) stays on the
  * host, named only in `declared`: the host copies a block by field name, so it is never touched, and a system that names it is
  * refused there.
  */
@@ -2200,7 +2200,11 @@ function resourceShapeOf(call: ts.CallExpression, name: string): CompShape | nul
             ? prop.initializer.operand : prop.initializer;
         declared.push(prop.name.text);
         if (ts.isNumericLiteral(init)) fields.set(prop.name.text, { type: F64, enc: HOST_ENC, offset: null });
-        else if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) {
+        else if ((ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init))
+            && init === prop.initializer && engine().strings) {
+            // The engine's id for it, as a component's string field holds it: the host turns it into one and back.
+            fields.set(prop.name.text, { type: STR, enc: HOST_ENC, offset: null });
+        } else if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) {
             fields.set(prop.name.text, { type: BOOL, enc: HOST_ENC, offset: null });
         }
     }
