@@ -29,7 +29,7 @@ const lowered = lowerProgram([FIXTURE], builtinShapes());
 function system(): EirSystem {
     const sys = lowered.module.systems.find((s) => s.name === 'FixtureModuleTicker');
     if (!sys) throw new Error(JSON.stringify(lowered.diagnostics));
-    expect(verifySystem(sys, lowered.module.comps, lowered.module.fns)).toEqual([]);
+    expect(verifySystem(sys, lowered.module.comps, lowered.module.fns, lowered.module.structs)).toEqual([]);
     return inlineSystem(sys, lowered.module.fns);
 }
 

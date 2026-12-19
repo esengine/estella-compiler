@@ -35,6 +35,12 @@ import { moduleStateOf, type ModuleState } from './moduleState';
  * name, a local that shadows one included.
  */
 export type SharedResolver = (id: ts.Identifier) => SharedBinding | null;
+
+/**
+ * A module constant table, as a name names it: `const COLORS = [...]` at the top of a file, every element a literal
+ * the compiler folds, and no file writing it or handing it on. Its array literal, which a body makes once per call.
+ */
+export type TableResolver = (id: ts.Identifier) => { readonly name: string; readonly init: ts.ArrayLiteralExpression } | null;
 export interface SharedBinding {
     readonly state: ModuleState;
     /** The name it was DECLARED under, which the field is named for. */
@@ -205,6 +211,13 @@ const CONST_ARITH: ReadonlyMap<ts.SyntaxKind, (a: number, b: number) => number> 
     [ts.SyntaxKind.AsteriskToken, (a, b) => a * b],
     [ts.SyntaxKind.SlashToken, (a, b) => a / b],
     [ts.SyntaxKind.PercentToken, (a, b) => a % b],
+    // The bitwise ones, which JS defines exactly on the int32 or uint32 of each side: `RED | GROUND`.
+    [ts.SyntaxKind.BarToken, (a, b) => a | b],
+    [ts.SyntaxKind.AmpersandToken, (a, b) => a & b],
+    [ts.SyntaxKind.CaretToken, (a, b) => a ^ b],
+    [ts.SyntaxKind.LessThanLessThanToken, (a, b) => a << b],
+    [ts.SyntaxKind.GreaterThanGreaterThanToken, (a, b) => a >> b],
+    [ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken, (a, b) => a >>> b],
 ]);
 
 /**
@@ -402,6 +415,30 @@ class SystemLowerer {
     private sealedShared = false;
     /** The module resources a helper being lowered reaches, its callees' included. */
     sharedParams: readonly string[] = [];
+    /** Which names are module constant tables. */
+    tables: TableResolver | null = null;
+    /** Each table the body reads, as the local it is made into at the body's start. */
+    private readonly tableLocals = new Map<ts.ArrayLiteralExpression, Local>();
+    /** The statements that make them, which go before the body. */
+    private readonly prelude: Stmt[] = [];
+
+    /**
+     * The local a module constant table is read through: made from its literal once, at the start of the call. The
+     * table is never written (touchedObjects), so a copy per call answers as the one array JS keeps.
+     */
+    private tableLocal(id: ts.Identifier): Local | null {
+        if (!this.types || this.tryLookup(id.text)) return null;
+        const table = this.tables?.(id);
+        if (!table) return null;
+        const known = this.tableLocals.get(table.init);
+        if (known) return known;
+        const value = this.expr(table.init);
+        const local: Local = { id: this.next++, name: `%table_${table.name}`, type: value.type };
+        this.locals.push(local);
+        this.tableLocals.set(table.init, local);
+        this.prelude.push({ s: 'let', id: local.id, value });
+        return local;
+    }
     /**
      * Set to collect every refusal instead of stopping at the first: a refused
      * statement is dropped and the next one lowered, and a refused parameter is
@@ -566,6 +603,7 @@ class SystemLowerer {
         const stmts = ts.isBlock(body)
             ? this.scoped(() => body.statements.flatMap((st) => this.stmt(st)))
             : [this.returnOf(body)];
+        stmts.unshift(...this.prelude);
         // C has no `undefined` to fall off the end with, and JS would return one.
         if (ret.k !== 'void' && !alwaysReturns(stmts)) {
             throw new NotInSubset(body, `'${name}' can reach its end without returning a ${typeName(ret)}`);
@@ -790,6 +828,7 @@ class SystemLowerer {
             ? fn.body.statements.flatMap((s) => this.stmt(s))
             : (() => { throw new NotInSubset(fn, 'the callback must have a block body'); })();
         this.checkIntegerWrites(body, fn);
+        body.unshift(...this.prelude);
         // The module's state and the random state, if the body touched them, are
         // more parameters: the host fills their blocks like any resource's.
         bound.push(...this.moduleLocals.values());
@@ -1164,7 +1203,7 @@ class SystemLowerer {
             }
             const e = this.expr(n);
             if (e.e === 'const') return { k: 'value', value: e.value };
-            if (e.e === 'str') return { k: 'value', value: e.value };
+            if (e.e === 'str' || e.e === 'text') return { k: 'value', value: e.value };
             const kind = e.type.k === 'f64' || e.type.k === 'entity' ? 'number'
                 : e.type.k === 'bool' ? 'boolean' : e.type.k === 'str' ? 'string' : null;
             if (!kind) throw new NotInSubset(n, `a ${e.type.k} cannot be passed to a deferred call`);
@@ -1346,10 +1385,20 @@ class SystemLowerer {
         while (ts.isParenthesizedExpression(right)) right = right.expression;
         // An object held by reference is pointed at a new one; a component's composite field is filled.
         if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isObjectLiteralExpression(right)
-            && !(this.types && this.literalType(right)?.k === 'obj')) {
+            && (this.inHostRow(node.left) || !(this.types && this.literalType(right)?.k === 'obj'))) {
             return this.compositeAssign(node, right);
         }
         return [this.plainAssignment(node)];
+    }
+
+    /** Whether `target` is a field of a component row or a resource: memory the host lays out, filled field by field. */
+    private inHostRow(target: ts.Expression): boolean {
+        let root: ts.Expression = target;
+        while (ts.isPropertyAccessExpression(root)) root = root.expression;
+        if (this.resourceGet(root)) return true;
+        if (!ts.isIdentifier(root)) return false;
+        const local = this.tryLookup(root.text);
+        return local !== null && (local.type.k === 'comp' || local.type.k === 'res' || this.views.has(local));
     }
 
     /**
@@ -1529,6 +1578,7 @@ class SystemLowerer {
     /** A value as JS's `+` and `${}` make it a string: ToString of a number or a boolean. */
     private toText(node: ts.Node, e: Expr): Expr {
         if (e.type.k === 'string') return e;
+        if (e.type.k === 'str') throw new NotInSubset(node, "a string field's text is not in compiled memory: only its id is");
         if (e.type.k === 'f64') return { e: 'strop', op: 'fromNumber', args: [e], type: STRING };
         if (e.type.k === 'bool') return { e: 'strop', op: 'fromBool', args: [e], type: STRING };
         throw new NotInSubset(node, `a ${typeName(e.type)} made a string`);
@@ -1712,7 +1762,8 @@ class SystemLowerer {
         if (targetType.k === 'struct' || targetType.k === 'array') {
             throw new NotInSubset(node, `${targetType.k === 'struct' ? 'an object' : 'an array'} is not replaced whole; assign its fields`);
         }
-        const value = this.expr(node.right);
+        const written = this.expr(node.right);
+        const value = targetType.k === 'str' ? fieldString(written) : written;
         if (targetType.k === 'str' && target.p === 'field' && !isLiteralString(value)) {
             throw new NotInSubset(node, 'a string field is assigned something other than a literal; '
                 + 'compiled code never copies a string, so the engine can drop one no field holds', 'permanent');
@@ -1762,7 +1813,7 @@ class SystemLowerer {
         const temps = new Map<string, number>();
         for (const [member, value] of given) {
             const want = this.placeTypeOf(node.left, base, `${key}.${member}`);
-            const v = this.expr(value);
+            const v = want.k === 'str' ? fieldString(this.expr(value)) : this.expr(value);
             if (v.type.k !== want.k) throw new NotInSubset(value, `'${key}.${member}' takes a ${want.k}, not a ${v.type.k}`);
             const temp = this.define(`_${member}${this.next}`, v.type);
             out.push({ s: 'let', id: temp.id, value: v });
@@ -1814,6 +1865,8 @@ class SystemLowerer {
             }
             const shared = this.moduleField(node);
             if (shared) return shared;
+            const table = this.tableLocal(node);
+            if (table) return { p: 'local', id: table.id };
             return { p: 'local', id: this.lookup(node, node.text).id };
         }
         if (!ts.isPropertyAccessExpression(node)) {
@@ -2179,8 +2232,10 @@ class SystemLowerer {
                     : { e: 'oop', op: 'isUndefined', args: [x], field: '', type: BOOL };
                 return op === '==' ? test : { e: 'not', v: test, type: BOOL };
             }
-            const l = this.expr(node.left);
-            const r = this.expr(node.right);
+            let l = this.expr(node.left);
+            let r = this.expr(node.right);
+            // A field's string against a literal: the literal's id.
+            if (l.type.k === 'str' || r.type.k === 'str') { l = fieldString(l); r = fieldString(r); }
             if (l.type.k === 'string' || r.type.k === 'string') return this.textBinary(node, op, l, r);
             if (l.type.k === 'obj' || r.type.k === 'obj') {
                 // === asks whether two names hold one object.
@@ -2275,6 +2330,21 @@ class SystemLowerer {
         // has no allocation.
         throw new NotInSubset(node, `${ts.SyntaxKind[node.kind]} is not an expression this subset lowers`, 'permanent');
     }
+}
+
+/**
+ * A string as a string field holds it, the engine's id, where the compiler knows its text: a literal, or a choice
+ * between literals. The one place heap text meets a field's id; anything else is left as it is, for the caller's
+ * refusal to name.
+ */
+function fieldString(e: Expr): Expr {
+    if (e.e === 'text') return { e: 'str', value: e.value, type: STR };
+    if (e.e === 'select' && e.type.k === 'string') {
+        const then = fieldString(e.then);
+        const otherwise = fieldString(e.otherwise);
+        if (then.type.k === 'str' && otherwise.type.k === 'str') return { ...e, then, otherwise, type: STR };
+    }
+    return e;
 }
 
 /**
@@ -2581,7 +2651,8 @@ export function lowerProgram(
     // Constants and components first: a system in one file names both from another.
     // Only top-level `const`: a module `let` is state another system writes, folding it compiles a stale value.
     // A name two files declare folds only when both give the same value: a system names it unqualified.
-    for (const [name, v] of moduleConsts(sources)) consts.set(name, v);
+    const touched = touchedObjects(sources);
+    for (const [name, v] of moduleConsts(sources, touched)) consts.set(name, v);
     // Interfaces first: an event's payload may name one declared in another file.
     const interfaces = new Map<string, ts.InterfaceDeclaration>();
     for (const sf of sources) {
@@ -2703,6 +2774,19 @@ export function lowerProgram(
             if (!helpers.some((h) => h.name === name)) helpers.push({ name, decl, body });
         });
     }
+    // And the shapes system bodies and module constant arrays hold, before anything is lowered: whether a shape is
+    // held by reference is decided over all of them at once.
+    for (const sf of sources) {
+        walkTop(sf, (node) => {
+            if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'defineSystem'
+                && node.arguments[1] && ts.isArrowFunction(node.arguments[1])) types.scan(node.arguments[1]);
+        });
+        for (const st of sf.statements) {
+            if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const) {
+                for (const d of st.declarationList.declarations) if (d.initializer && ts.isArrayLiteralExpression(d.initializer)) types.scan(d.initializer);
+            }
+        }
+    }
     // Module state by declaration: a name resolves, through the import it came by, to the binding it names.
     const sharedDecls = new Map<ts.Node, SharedBinding>();
     for (const [sf, state] of moduleStates) {
@@ -2716,11 +2800,36 @@ export function lowerProgram(
             }
         }
     }
-    const shared: SharedResolver = (id) => {
+    // What a name is declared as, through the import it came by.
+    const declOf = (id: ts.Identifier): ts.Declaration | undefined => {
         let symbol = checker.getSymbolAtLocation(id);
         if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
-        const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+        return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+    };
+    const shared: SharedResolver = (id) => {
+        const decl = declOf(id);
         return decl ? sharedDecls.get(decl) ?? null : null;
+    };
+    // Module constant tables: a top-level `const` array of literals nothing writes or hands on, of a type the
+    // language layer has.
+    const tableDecls = new Map<ts.Node, { name: string; init: ts.ArrayLiteralExpression }>();
+    for (const sf of sources) {
+        for (const st of sf.statements) {
+            if (!ts.isVariableStatement(st) || (st.declarationList.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const) continue;
+            for (const d of st.declarationList.declarations) {
+                if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+                let init: ts.Expression = d.initializer;
+                while (ts.isParenthesizedExpression(init)) init = init.expression;
+                if (!ts.isArrayLiteralExpression(init) || touched.has(d.name.text) || touched.has(EVERY_OBJECT)) continue;
+                if (init.elements.some((e) => constValue(e, (n) => consts.get(n) ?? null) === null)) continue;
+                if (types.of(checker.getTypeAtLocation(init))?.k !== 'list') continue;
+                tableDecls.set(d, { name: d.name.text, init });
+            }
+        }
+    }
+    const tables: TableResolver = (id) => {
+        const decl = declOf(id);
+        return decl ? tableDecls.get(decl) ?? null : null;
     };
     // What each helper reaches of module state, what it calls included: its callers pass those resources in.
     const helperNames = new Set(helpers.map((h) => h.name));
@@ -2754,14 +2863,17 @@ export function lowerProgram(
     const signatures = new Map<string, EirFn>();
     const make = (helper?: string): SystemLowerer => {
         const lowerer = new SystemLowerer(comps, bindings, consts, signatures, fnFailures, events, eventBindings, unpayloaded, shared);
+        lowerer.tables = tables;
         if (helper) lowerer.sharedParams = [...reaches.get(helper) ?? []].sort();
         return lowerer;
     };
     for (const h of helpers) {
+        // What a module function may return, a helper may: a system body holds the same values.
         const sig = checker.getSignatureFromDeclaration(h.decl);
-        const ret = sig ? types.of(checker.getReturnTypeOfSignature(sig)) : null;
-        if (!ret || (ret.k !== 'f64' && ret.k !== 'bool')) {
-            fnFailures.set(h.name, 'a helper a system calls returns a number or a boolean');
+        const rt = sig ? checker.getReturnTypeOfSignature(sig) : null;
+        const ret = !rt ? null : rt.flags & ts.TypeFlags.Void ? VOID : types.of(rt);
+        if (!ret) {
+            fnFailures.set(h.name, 'a helper returns a value the language layer has no type for');
             continue;
         }
         try {
@@ -2807,6 +2919,9 @@ export function lowerProgram(
                 if (opts.collect) lowerer.collected = [];
                 lowerer.callRegistry = callRegistry;
                 lowerer.engineImports = engineImportsOf(sf);
+                // One language for a system body and a helper: the heap the helpers have, a system has.
+                lowerer.types = types;
+                lowerer.tables = tables;
                 const sys = lowerer.lower(name, params, fn);
                 const collected = lowerer.collected ?? [];
                 if (collected.length === 0) systems.push(sys);
@@ -2891,10 +3006,7 @@ function lowerHelper(
     const lowerer = make(name);
     lowerer.types = types;
     lowerer.helper = true;
-    const f = lowerer.lowerBody(name, decl.parameters, body, ret);
-    const odd = f.params.find((p) => p.type.k !== 'f64' && p.type.k !== 'bool');
-    if (odd) throw new NotInSubset(decl, `parameter '${odd.name}' is a ${typeName(odd.type)}: a system passes numbers and booleans`);
-    return f;
+    return lowerer.lowerBody(name, decl.parameters, body, ret);
 }
 
 /**
@@ -3034,9 +3146,12 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     const note = (t: ts.Type): string | null => {
         const key = keyOf(t);
         if (!key || !key.startsWith('{') || seen.has(key)) return key;
+        // A key of fields read off something with none of its own (an intersection, a mapped type): nothing to note.
+        const props = fieldsOf(t);
+        if (!props) return key;
         const info = { arrays: false, inside: [] as string[] };
         seen.set(key, info);
-        for (const p of fieldsOf(t)!) {
+        for (const p of props) {
             let ft = checker.getTypeOfSymbol(p);
             // A string is counted, as an array is: a shape holding one is held by reference.
             if (stringLike(ft)) info.arrays = true;
@@ -3223,7 +3338,7 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
 
 /** Module-level `const`s whose value is a literal, by name. A name two files
  *  declare folds only when both give the same value. */
-function moduleConsts(sources: readonly ts.SourceFile[]): Map<string, ConstValue> {
+function moduleConsts(sources: readonly ts.SourceFile[], touched: ReadonlySet<string> = touchedObjects(sources)): Map<string, ConstValue> {
     const out = new Map<string, ConstValue>();
     const initializers = new Map<string, ts.Expression[]>();
     for (const sf of sources) {
@@ -3250,7 +3365,6 @@ function moduleConsts(sources: readonly ts.SourceFile[]): Map<string, ConstValue
         resolved.set(name, agreed);
         return agreed;
     };
-    const touched = touchedObjects(sources);
     for (const name of initializers.keys()) {
         const v = named(name);
         // An object is one place the host can change: its members fold only where nothing could.
@@ -3333,8 +3447,9 @@ function touchedObjects(sources: readonly ts.SourceFile[]): Set<string> {
 
 /** Whether `id` stands for its value whole, where it is: not `id.member`, a name being declared, or a type. */
 function handsOn(id: ts.Expression, parent: ts.Node): boolean {
-    // `id.member` reads through it; `x.id` is a member's name, not the binding.
+    // `id.member` and `id[k]` read through it (a write through one is caught as a write); `x.id` is a member's name.
     if (ts.isPropertyAccessExpression(parent)) return false;
+    if (ts.isElementAccessExpression(parent) && parent.expression === id) return false;
     // A declaration's NAME is no use of the value; its initializer is.
     const init = (parent as { readonly initializer?: ts.Node }).initializer;
     if (ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent) || ts.isBindingElement(parent)

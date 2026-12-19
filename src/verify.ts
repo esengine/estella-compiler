@@ -459,8 +459,10 @@ export function verifySystem(
     sys: EirSystem,
     comps: ReadonlyMap<string, CompShape>,
     fns: ReadonlyMap<string, EirFn> = new Map(),
+    /** The program's object shapes (`EirModule.structs`): a system body holds objects as a function does. */
+    structs: ReadonlyMap<string, StructDef> = new Map(),
 ): VerifyError[] {
-    const v = new Verifier(sys, comps, fns);
+    const v = new Verifier(sys, comps, fns, undefined, structs);
     for (const s of sys.body) v.stmt(s);
     return v.errors;
 }

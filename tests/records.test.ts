@@ -22,7 +22,7 @@ const COUNT = 900;
 
 function system() {
     const sys = lowered.module.systems.find((s) => s.name === 'FixtureCool')!;
-    expect(verifySystem(sys, lowered.module.comps, lowered.module.fns)).toEqual([]);
+    expect(verifySystem(sys, lowered.module.comps, lowered.module.fns, lowered.module.structs)).toEqual([]);
     return inlineSystem(sys, lowered.module.fns);
 }
 

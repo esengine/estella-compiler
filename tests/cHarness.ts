@@ -146,6 +146,13 @@ int main(int argc, char **argv) {
         if (t) fprintf(stderr, "ES_THROWN %d %u\\n", t, (unsigned)es_thrown_field_id());
     }
 #endif
+#if defined(ES_REF_COUNT)
+    /* The values counted by reference still alive: what the call made and did not let go of. */
+    {
+        extern long es_ref_live;
+        fprintf(stderr, "ES_LIVE %ld\\n", es_ref_live);
+    }
+#endif
     return 0;
 }
 `;
@@ -158,7 +165,7 @@ int main(int argc, char **argv) {
  */
 export type Addressing = 'offset' | 'pointer';
 
-export function build(dir: string, cModule: CModule, symbol: string, how: Addressing = 'offset'): string {
+export function build(dir: string, cModule: CModule, symbol: string, how: Addressing = 'offset', counted = false): string {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'estella_abi.h'), cModule.header);
     writeFileSync(join(dir, 'estella_offsets.h'), cModule.offsets);
@@ -171,6 +178,7 @@ export function build(dir: string, cModule: CModule, symbol: string, how: Addres
         ...(cModule.symbols.includes('es_take_thrown') ? ['-DES_THROWS'] : []),
         ...(cModule.symbols.includes('es_records_free') ? ['-DES_APPENDS'] : []),
         `-DES_ENTRY=${symbol}`,
+        ...(counted ? ['-DES_REF_COUNT'] : []),
         '-o', exe,
         join(dir, 'main.c'), join(dir, 'systems.c'),
         '-lm',
@@ -181,6 +189,9 @@ export function build(dir: string, cModule: CModule, symbol: string, how: Addres
     expect(out.stderr.trim(), 'the generated C must compile without a warning').toBe('');
     return exe;
 }
+
+/** After a frame of an executable built `counted`: the values counted by reference it left alive. */
+export let lastLive: number | null = null;
 
 /** What a call threw: 1 a field of undefined read, 2 one written, and the field by its number in `throwNames`. */
 export interface CThrown { readonly kind: number; readonly field: number }
@@ -208,6 +219,8 @@ export function frameOfC(exe: string, mem: AbiMemory, sys: EirSystem): CThrown |
     // The commands a pointer host read from the buffer the system grew.
     for (const m of String(run.stderr).matchAll(/ES_SPILL (\d+) (\d+)/g)) call.spill.commands.push([Number(m[1]), Number(m[2]), 0, 0]);
     flushCommands(mem, call);
+    const live = /ES_LIVE (-?\d+)/.exec(String(run.stderr));
+    lastLive = live ? Number(live[1]) : null;
     const thrown = /ES_THROWN (\d+) (\d+)/.exec(String(run.stderr));
     return thrown ? { kind: Number(thrown[1]), field: Number(thrown[2]) } : null;
 }

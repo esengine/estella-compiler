@@ -34,7 +34,7 @@ describe('a resource the engine defines in script', () => {
         const lowered = lowerProgram([FIXTURE], builtinShapes());
         const sys = lowered.module.systems.find((s) => s.name === 'FixtureOverlayToggle');
         expect(sys, JSON.stringify(lowered.diagnostics)).toBeDefined();
-        expect(verifySystem(sys!, lowered.module.comps, lowered.module.fns)).toEqual([]);
+        expect(verifySystem(sys!, lowered.module.comps, lowered.module.fns, lowered.module.structs)).toEqual([]);
         const decl = moduleDeclarations(lowered.module, [inlineSystem(sys!, lowered.module.fns)])[0]!;
         expect(decl.resources).toEqual([{ name: 'FixtureOverlay', mut: true, fields: ['enabled', 'scale'] }]);
     });
@@ -53,7 +53,7 @@ describe('a component the engine defines in script', () => {
         const lowered = lowerProgram([FIXTURE], builtinShapes());
         const sys = lowered.module.systems.find((s) => s.name === 'FixtureVitalsDrain');
         expect(sys, JSON.stringify(lowered.diagnostics)).toBeDefined();
-        expect(verifySystem(sys!, lowered.module.comps, lowered.module.fns)).toEqual([]);
+        expect(verifySystem(sys!, lowered.module.comps, lowered.module.fns, lowered.module.structs)).toEqual([]);
         const byEir = world();
         const byNode = world();
         for (let f = 0; f < 12; f++) {

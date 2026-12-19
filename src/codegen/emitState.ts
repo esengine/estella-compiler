@@ -94,6 +94,11 @@ export abstract class EmitterState {
     protected decls: string[] = [];
     /** The module function's string and array locals, released before it returns. */
     protected refLocals: readonly Local[] = [];
+    /**
+     * Where a `return` goes instead of returning: a system's one exit, which lets go of what it holds and writes back
+     * what it appended. Null in a function, whose `return` returns.
+     */
+    protected exitLabel: string | null = null;
     /** The function's locals that borrow what they hold (ownership.ts): written with no count, let go of never. */
     protected borrows: ReadonlySet<number> = new Set();
     /** Where a throw in the current lines goes: their handler, which releases their temps; named when first used. */

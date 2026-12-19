@@ -8,10 +8,10 @@ import { moduleEffects } from '../effects';
 import { moduleFacts, type FnFacts } from '../facts';
 import { allocRuntime, recordsRuntime, THROWN_EXPORTS } from '../runtime';
 import { abiHandshake, planFor, type AbiHandshake, type AbiLayout, type SysPlan } from '../abi';
-import type { CallSite, CompShape, EirModule, EirSystem } from '../eir';
+import { VOID, type CallSite, type CompShape, type EirFn, type EirModule, type EirSystem } from '../eir';
 import { ADDR_MIX, runtimeHeader } from './abiHeader';
 import { cSymbol, fnSignature, structTypedefs } from './ctypes';
-import { calledFns, callsAny, hasEmit, stringsOf, writesCommands } from './walk';
+import { calledFns, hasEmit, stringsOf, writesCommands } from './walk';
 import { moduleState } from './literals';
 import { counted as holdsCounted, refPartsOf, refRuntimeOf } from './refParts';
 import type { Unit } from './emitState';
@@ -93,10 +93,20 @@ export interface CModule {
 function helpersOf(module: EirModule, systems: readonly EirSystem[]) {
     const called = calledFns(module, systems);
     const helperFns = called.map((name) => module.fns.get(name)!);
-    const shown = JSON.stringify(helperFns);
+    // A system body holds what a helper holds, so the runtime parts and the effects are asked of both.
+    const bodies = systems.map(asFn);
+    const shown = JSON.stringify([helperFns, bodies]);
     const boxed = [...(module.structs?.values() ?? [])].filter((d) => d.boxed && shown.includes(`"name":"${d.name}"`));
-    const parts = refPartsOf(helperFns, boxed);
-    return { called, helperFns, parts, effects: moduleEffects(new Map(called.map((n) => [n, module.fns.get(n)!])), parts.stringLists) };
+    const parts = refPartsOf([...helperFns, ...bodies], boxed);
+    const effects = moduleEffects(new Map([...helperFns, ...bodies].map((f) => [f.name, f])), parts.stringLists);
+    /** Whether a call of `sys` may end in a TypeError: its own body's, or a helper's it calls. */
+    const throws = (sys: EirSystem): boolean => effects.throws.has(asFn(sys).name);
+    return { called, helperFns, parts, effects, throws, shown };
+}
+
+/** A system body as the function it is to the analyses that walk functions, under a name no function has. */
+function asFn(sys: EirSystem): EirFn {
+    return { name: `%system:${sys.name}`, params: sys.params, locals: sys.locals, body: sys.body, ret: VOID };
 }
 
 export function emitC(
@@ -116,11 +126,10 @@ export function emitC(
     // Module functions first: a system may call one, and C wants it declared
     // before the call. Only the ones still reachable after the inliner ran are
     // emitted, because an unreferenced static would warn.
-    const { called, helperFns, parts, effects } = helpersOf(module, systems);
+    const { called, parts, effects, throws: throwsOf, shown } = helpersOf(module, systems);
     const allShapes = [...(module.structs?.values() ?? [])];
     // The object shapes they hold, then each helper declared: one compiled whole may call another, or itself.
     // All of them when any is used: one may hold another, and a typedef nothing names costs nothing.
-    const shown = JSON.stringify(helperFns);
     const shapes = /"k":"(struct|obj)"/.test(shown) ? allShapes.filter((d) => !d.boxed || parts.objects) : [];
     if (shapes.length > 0) bodies.push(...structTypedefs(shapes));
     if (called.length > 0) bodies.push(...called.map((name) => `${fnSignature(module.fns.get(name)!)};`), '');
@@ -145,20 +154,21 @@ export function emitC(
         e.fn(module.fns.get(name)!, facts.get(name) ?? null);
         helpers.push(e.text);
     }
+    // The systems before the module state, which holds every literal a helper or a system body names.
+    const systemTexts = systems.map((sys, i) => {
+        const e = new SystemEmitter(unit, plans[i]!);
+        e.system(sys);
+        return e.text;
+    });
     // A system that appends records (commands, events) grows them in memory of the module's own (records.h).
     const appends = systems.some((sys) => hasEmit(sys.body));
     if (appends) bodies.unshift(...(counted ? [] : [allocRuntime()]), recordsRuntime(), '');
     if (counted) {
         bodies.unshift(refRuntimeOf(parts), '#ifdef ES_REF_COUNT', 'long es_ref_live = 0;', '#endif', ...moduleState(literals), '');
     }
-    bodies.push(...helpers);
-    systems.forEach((sys, i) => {
-        const e = new SystemEmitter(unit, plans[i]!);
-        e.system(sys);
-        bodies.push(e.text);
-    });
+    bodies.push(...helpers, ...systemTexts);
     // A system that may throw leaves it for its host to take after the call, with what it wrote before.
-    const throws = systems.some((sys) => callsAny(sys.body, effects.throws));
+    const throws = systems.some(throwsOf);
     if (throws) bodies.push(THROWN_EXPORTS);
     // The state's size and its writer, and where the loader sets the stack's limits, whose base the state is.
     const moduleExports = [
@@ -366,7 +376,7 @@ export function moduleDeclarations(
 ): ModuleDeclaration[] {
     const fieldsOf = (table: ReadonlyMap<string, CompShape>, name: string): string[] =>
         [...(table.get(name)?.fields.keys() ?? [])];
-    const throwers = helpersOf(module, systems).effects.throws;
+    const throwsOf = helpersOf(module, systems).throws;
     return systems.map((sys) => {
         const plan = planFor(sys);
         return {
@@ -391,7 +401,7 @@ export function moduleDeclarations(
                 slot: w.slot, event: w.event, fields: fieldsOf(module.events, w.event),
             })),
             commands: writesCommands(sys, plan),
-            throws: callsAny(sys.body, throwers),
+            throws: throwsOf(sys),
         };
     });
 }

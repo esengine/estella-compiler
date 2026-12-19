@@ -9,7 +9,7 @@ import { engine } from '../engine';
 import { parallelRows } from '../parallel';
 import type { SysPlan } from '../abi';
 import { F64, type EirSystem, type Stmt } from '../eir';
-import { cName, coerce, cSymbol, cType, decl } from './ctypes';
+import { cName, coerce, cSymbol, cType, decl, isRef, refFns } from './ctypes';
 import { hasEmit, loopBound, readsOf } from './walk';
 import type { Unit } from './emitState';
 import { FnEmitter } from './emitFn';
@@ -211,10 +211,17 @@ export class SystemEmitter extends FnEmitter {
             this.line(1, `unsigned char *${cName(p)} = ES_PTR(es_resources[${slot.slot}]);`);
         }
         this.declare(sys.locals.filter((l) => !bound.has(l.id)), reads, 1);
+        // What the body holds on the heap, released at its one exit, which every return goes to.
+        this.refLocals = sys.locals.filter((l) => isRef(l.type) && !bound.has(l.id));
+        this.exitLabel = 'es_done';
         this.stmts(sys.body, 1);
+        this.exitLabel = null;
+        if (this.lines.slice(head).some((l) => l.includes('goto es_done;'))) this.line(0, 'es_done:;');
         // Where a helper's throw ends the call (es_thrown set): what was appended is handed over first, as the
         // interpreter's Commands and events are flushed when a system throws, and the host throws after.
         if (this.lines.slice(head).some((l) => l.includes('goto es_unwind;'))) this.line(0, 'es_unwind:;');
+        for (const l of this.refLocals) this.line(1, `${refFns(l.type).release}(${cName(l)});`);
+        this.refLocals = [];
         // The count, and where the records went if they outgrew the host's buffer: the header is written back.
         if (emits) {
             this.line(1, '*es_cmd_at = es_cmd_n;');

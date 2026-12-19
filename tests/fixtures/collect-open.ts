@@ -11,7 +11,8 @@ export const openSystem = defineSystem(
     [Query(Mut(Unshaped), Transform).with(Transform)],
     (query) => {
         for (const [, u, t] of query) {
-            u.label = `at ${t.position.x}`;
+            const far = Math.hypot(t.position.x, t.position.y);
+            u.label = far;
         }
     },
     { name: 'FixtureOpen' },

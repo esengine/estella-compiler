@@ -142,6 +142,12 @@ export class FnEmitter extends LoopEmitter {
                 break;
             }
             case 'return':
+                // A system leaves by its one exit, which lets go of its locals and hands over its records.
+                if (this.exitLabel) {
+                    this.releaseTemps(indent);
+                    this.line(indent, `goto ${this.exitLabel};`);
+                    break;
+                }
                 if (s.value?.type.k === 'struct') {
                     // Into the caller's storage: the object is new, so the copy is it.
                     if (s.value.e === 'call') {

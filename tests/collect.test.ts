@@ -22,7 +22,7 @@ describe('collecting every refusal', () => {
             expect.stringMatching(/query filter \.with\(\) is not lowered yet/),
             expect.stringMatching(/no declared shape for component 'Unshaped'/),
             // What the body needs as well — hidden while the parameter was refused whole.
-            expect.stringMatching(/TemplateExpression/),
+            expect.stringMatching(/Math\.hypot/),
         ]);
         // Without collecting, the first refusal is the whole answer, as before.
         expect(lowerProgram([OPEN], builtinShapes()).diagnostics[0]?.message).toMatch(/query filter/);
