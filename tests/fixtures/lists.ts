@@ -131,3 +131,9 @@ export function pushReads(xs: number[]): number[] {
     xs.push(xs.length, xs.length * 10, xs.pop()! | 0);
     return xs;
 }
+
+/** A slice from past a length just set: GCC once read the copy as past the grown block (fuzz seed 4240). */
+export function sliceAfterLength(xs: number[]): number[] {
+    xs.length = 2;
+    return xs.slice(7);
+}

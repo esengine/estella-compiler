@@ -65,7 +65,9 @@ static inline void ES_RL_F(release_made)(ES_RL *l) { ES_RL_F(release)(l); }
 
 /* Room for n elements, holes from the old length up to n. */
 static inline void ES_RL_F(grow)(ES_RL *l, uint32_t n) {
-    uint32_t i;
+    /* The length read before the reallocation, a call GCC must take as changing *l: one read after lost what it
+       knew, and let a later slice look past the new block (fuzz seed 4240). */
+    uint32_t i, len = l->len;
     if (n > l->cap) {
         uint64_t c = (uint64_t)l->cap * 2u;
         ES_RL_ELEM **d;
@@ -76,8 +78,8 @@ static inline void ES_RL_F(grow)(ES_RL *l, uint32_t n) {
         l->data = d;
         l->cap = (uint32_t)c;
     }
-    for (i = l->len; i < n; i++) l->data[i] = NULL;
-    if (n > l->len) l->len = n;
+    for (i = len; i < n; i++) l->data[i] = NULL;
+    if (n > len) l->len = n;
 }
 
 static inline ES_RL_F(kv) *ES_RL_F(prop)(ES_RL *l, double k) {
