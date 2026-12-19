@@ -67,3 +67,13 @@ export function oneSide(xs: Float64Array, x: number): number {
     if (k >= 0 || k < xs.length) return xs[k]!;
     return 0;
 }
+
+/** A number as a condition: true unless 0, -0 or NaN, through `if` and through `!`. */
+export function truthy(x: number, xs: Float64Array): number {
+    const k = x | 0;
+    let n = 0;
+    if (x) n = n + 1;
+    if (!x) n = n + 2;
+    if (!k && k < xs.length) n = n + 4;
+    return n;
+}

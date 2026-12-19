@@ -34,7 +34,7 @@ import {
     BOOL, ENTITY, F64, HOST_ENC, NUMBERS, STR, STRING, VOID, type ListOp, type StrOp,
     type CompShape, type EirModule, type EirSystem, type EirType,
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
-    type FieldSpec, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
+    type FieldSpec, type LeafEnc, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
     type MathFn, typeName, ARRAY_CTORS, type StructDef, sameType,
 } from './eir';
@@ -330,6 +330,33 @@ class NotInSubset extends Error {
     ) { super(message); }
 }
 
+/** What a file imports from the engine's module (`esengine`, `esengine/...`): its local name to the exported one. */
+function engineImportsOf(sf: ts.SourceFile): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const st of sf.statements) {
+        if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier)) continue;
+        const from = st.moduleSpecifier.text;
+        if (from !== 'esengine' && !from.startsWith('esengine/')) continue;
+        const named = st.importClause?.namedBindings;
+        if (!named || !ts.isNamedImports(named)) continue;
+        for (const el of named.elements) if (!el.isTypeOnly) out.set(el.name.text, (el.propertyName ?? el.name).text);
+    }
+    return out;
+}
+
+/** The whole numbers a value is shown to lie in. */
+type Span = readonly [number, number];
+
+/** What each integer leaf holds. */
+const INT_RANGE: Partial<Record<LeafEnc, Span>> = { u8: [0, 255], u32: [0, 4294967295], i32: [-2147483648, 2147483647] };
+
+function joinSpan(a: Span | null | undefined, b: Span | null | undefined): Span | null | undefined {
+    if (a === undefined) return b;
+    if (b === undefined) return a;
+    if (a === null || b === null) return null;
+    return [Math.min(a[0], b[0]), Math.max(a[1], b[1])];
+}
+
 /** One refusal, kept by a lowerer that goes on past it (see `LowerOptions.collect`). */
 interface Collected {
     readonly node: ts.Node;
@@ -344,6 +371,10 @@ class SystemLowerer {
     private readonly scopes: Map<string, Local>[] = [new Map()];
     /** Depth inside a `res.modify` body, where writing the resource is the point. */
     private inModify = 0;
+    /** The names this file imports from the engine's module, each to the name the module exports it as. */
+    engineImports: ReadonlyMap<string, string> = new Map();
+    /** The source statement each lowered statement came from, for a refusal made after the body is lowered. */
+    private readonly origins = new Map<Stmt, ts.Node>();
     /**
      * The names `const v = res.get()` bound: the resource object itself, which the interpreter hands back and a
      * write through changes (the compiled road writes its block, copied back after the call, as for `modify`).
@@ -674,6 +705,7 @@ class SystemLowerer {
         const body = ts.isBlock(fn.body)
             ? fn.body.statements.flatMap((s) => this.stmt(s))
             : (() => { throw new NotInSubset(fn, 'the callback must have a block body'); })();
+        this.checkIntegerWrites(body, fn);
         // The module's state and the random state, if the body touched them, are
         // more parameters: the host fills their blocks like any resource's.
         if (this.moduleLocal) bound.push(this.moduleLocal);
@@ -698,8 +730,11 @@ class SystemLowerer {
         const outer = this.pending;
         this.pending = [];
         try {
-            const lowered = this.stmtBody(node);
-            return [...this.pending, ...lowered];
+            const body = this.stmtBody(node);
+            // After the body: lowering it is what adds its draws to `pending`.
+            const lowered = [...this.pending, ...body];
+            for (const s of lowered) if (!this.origins.has(s)) this.origins.set(s, node);
+            return lowered;
         } catch (e) {
             if (!this.collected || !(e instanceof NotInSubset)) throw e;
             if (!e.consequence) this.collected.push({ node: e.node, message: e.message, kind: e.kind });
@@ -876,8 +911,18 @@ class SystemLowerer {
         return this.assignment(node);
     }
 
+    /**
+     * `e` taken as a condition: a boolean as itself, a number read from a name as JS's truth of it (not 0, -0 or
+     * NaN). A number computed is refused rather than computed twice.
+     */
+    private truth(node: ts.Node, e: Expr): Expr {
+        if (e.type.k === 'bool' || e.type.k !== 'f64' || (e.e !== 'read' && e.e !== 'const')) return e;
+        const zero: Expr = { e: 'const', value: 0, type: F64 };
+        return { e: 'logic', op: '&&', l: { e: 'bin', op: '!=', l: e, r: zero, type: BOOL }, r: { e: 'bin', op: '==', l: e, r: e, type: BOOL }, type: BOOL };
+    }
+
     private ifStmt(node: ts.IfStatement): Stmt {
-        const cond = this.expr(node.expression);
+        const cond = this.truth(node.expression, this.expr(node.expression));
         if (cond.type.k !== 'bool') throw new NotInSubset(node.expression, 'an if condition must be a boolean');
         const then = this.scoped(() => this.stmt(node.thenStatement));
         const otherwise = node.elseStatement ? this.scoped(() => this.stmt(node.elseStatement!)) : [];
@@ -1656,6 +1701,7 @@ class SystemLowerer {
         let root: ts.Expression = node;
         while (ts.isPropertyAccessExpression(root)) root = root.expression;
         if (ts.isIdentifier(root)) { const bound = this.tryLookup(root.text); if (bound && this.views.has(bound)) return; }
+        if (this.resourceGet(root)) return;
         let base = target;
         while (base.p === 'field') base = base.base;
         const local = this.locals.find((l) => l.id === base.id);
@@ -1686,6 +1732,9 @@ class SystemLowerer {
             path.unshift(cur.name.text);
             cur = cur.expression;
         }
+        // `time.get().scale`: the resource object itself, as `const t = time.get()` binds it.
+        const viewed = this.resourceGet(cur);
+        if (viewed) return { p: 'field', base: { p: 'local', id: viewed.id }, path };
         if (!ts.isIdentifier(cur)) throw new NotInSubset(node, 'a dotted path must start at a declared name');
         if (this.consts.has(cur.text) && !this.scopes.some((sc) => sc.has(cur.text))) {
             throw new NotInSubset(node, `'${cur.text}' is a constant and cannot be assigned`);
@@ -1742,12 +1791,85 @@ class SystemLowerer {
      * is undefined where JS wraps.
      */
     private leafType(node: ts.Node, where: string, f: FieldSpec): EirType {
-        if (f.enc === 'i32' || f.enc === 'u32' || f.enc === 'u8') {
-            throw new NotInSubset(node,
-                `'${where}' is stored as ${f.enc}, and this subset has no integer type`
-                + ' — reading it as a double could not be reproduced bit-for-bit');
-        }
+        void node; void where;
+        // An integer leaf reads as the double it is, exactly; what may be written to one is checked once the whole
+        // body is lowered (`checkIntegerWrites`).
         return f.type;
+    }
+
+    /** The leaf a field place names, or null for a local or a place no declared shape has. */
+    private leafOf(place: Place): FieldSpec | null {
+        if (place.p !== 'field' || place.base.p !== 'local') return null;
+        const id = place.base.id;
+        const base = this.locals.find((l) => l.id === id);
+        if (base?.type.k !== 'comp' && base?.type.k !== 'res') return null;
+        return this.comps.get(base.type.name)?.fields.get(place.path.join('.')) ?? null;
+    }
+
+    /**
+     * Every write to an integer leaf (u8, u32, i32) is of a whole number the body shows is in the leaf's range: an
+     * integer leaf's own value, a literal, or a local holding only those, through `?:`. Each road converts any
+     * other number its own way (a typed array's wrap, a binding's check), so the compiled code writes none of them.
+     */
+    private checkIntegerWrites(body: readonly Stmt[], fn: ts.Node): void {
+        const writes = new Map<number, (Expr | null)[]>();
+        const stores: { s: Stmt & { s: 'assign' }; leaf: FieldSpec }[] = [];
+        const walk = (list: readonly Stmt[]): void => {
+            for (const s of list) {
+                switch (s.s) {
+                    case 'let': writes.set(s.id, [...(writes.get(s.id) ?? []), s.value]); break;
+                    case 'random': writes.set(s.id, [...(writes.get(s.id) ?? []), null]); break;
+                    case 'assign': {
+                        if (s.target.p === 'local') { writes.set(s.target.id, [...(writes.get(s.target.id) ?? []), s.value]); break; }
+                        const leaf = this.leafOf(s.target);
+                        if (leaf && INT_RANGE[leaf.enc]) stores.push({ s, leaf });
+                        break;
+                    }
+                    case 'if': walk(s.then); walk(s.otherwise); break;
+                    case 'while': case 'rowLoop': walk(s.body); break;
+                    default: break;
+                }
+            }
+        };
+        walk(body);
+        if (stores.length === 0) return;
+        // Bottom (no write seen yet) is absent; null is "not shown to be a whole number in any range".
+        const span = new Map<number, Span | null>();
+        const of = (e: Expr): Span | null | undefined => {
+            switch (e.e) {
+                case 'const': return typeof e.value === 'number' && Number.isInteger(e.value) && !Object.is(e.value, -0) ? [e.value, e.value] : null;
+                case 'read': {
+                    if (e.place.p === 'local') return span.has(e.place.id) ? span.get(e.place.id) : writes.has(e.place.id) ? undefined : null;
+                    const leaf = this.leafOf(e.place);
+                    return (leaf && INT_RANGE[leaf.enc]) ?? null;
+                }
+                case 'select': return joinSpan(of(e.then), of(e.otherwise));
+                default: return null;
+            }
+        };
+        for (let changed = true; changed;) {
+            changed = false;
+            for (const [id, values] of writes) {
+                let now: Span | null | undefined;
+                for (const v of values) now = joinSpan(now, v === null ? null : of(v));
+                if (now === undefined) continue;
+                const had = span.has(id);
+                const old = span.get(id);
+                const merged = had ? joinSpan(old, now)! : now;
+                if (!had || (merged === null) !== (old === null) || (merged && old && (merged[0] !== old[0] || merged[1] !== old[1]))) {
+                    span.set(id, merged);
+                    changed = true;
+                }
+            }
+        }
+        for (const { s, leaf } of stores) {
+            const [lo, hi] = INT_RANGE[leaf.enc]!;
+            const r = of(s.value);
+            if (r && r[0] >= lo && r[1] <= hi) continue;
+            throw new NotInSubset(this.origins.get(s) ?? fn, `'${s.target.p === 'field' ? s.target.path.join('.') : ''}' is stored as `
+                + `${leaf.enc}, and compiled code writes one only a whole number in [${lo}, ${hi}] it can show: an integer `
+                + 'field\'s value, a literal, or a local holding only those — each road converts any other its own way');
+        }
     }
 
     /**
@@ -1870,6 +1992,10 @@ class SystemLowerer {
         if (cur.text === 'Math' && path.length === 1 && MATH_CONSTS.includes(path[0]!)) {
             return { e: 'const', value: (Math as unknown as Record<string, number>)[path[0]!]!, type: F64 };
         }
+        // `UIDisplay.None`: a member of an enum the engine's module exports, by the name it was imported under.
+        const imported = this.engineImports.get(cur.text);
+        const member = imported !== undefined && path.length === 1 ? engine().enums?.[imported]?.[path[0]!] : undefined;
+        if (member !== undefined) return { e: 'const', value: member, type: F64 };
         const v = this.constAt(cur.text, path);
         if (v === null || typeof v === 'object') return null;
         if (typeof v === 'string') return this.types ? { e: 'text', value: v, type: STRING } : stringLiteral(node, v);
@@ -1922,7 +2048,7 @@ class SystemLowerer {
             return v;
         }
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
-            return { e: 'not', v: this.expr(node.operand), type: BOOL };
+            return { e: 'not', v: this.truth(node.operand, this.expr(node.operand)), type: BOOL };
         }
         if (ts.isBinaryExpression(node)) {
             const logic = LOGIC_OPS.get(node.operatorToken.kind);
@@ -2517,6 +2643,7 @@ export function lowerProgram(
                     eventBindings, unpayloaded, moduleStates.get(sf) ?? null);
                 if (opts.collect) lowerer.collected = [];
                 lowerer.callRegistry = callRegistry;
+                lowerer.engineImports = engineImportsOf(sf);
                 const sys = lowerer.lower(name, params, fn);
                 const collected = lowerer.collected ?? [];
                 if (collected.length === 0) systems.push(sys);

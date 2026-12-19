@@ -156,6 +156,8 @@ export interface EngineFacts {
     readonly strings?: EngineStrings;
     /** Absent when the engine gives compiled code no random state: `Math.random` is then refused. */
     readonly random?: EngineRandom;
+    /** The engine's numeric enums by the name its module exports: each member's value, a compile-time constant. */
+    readonly enums?: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
 
 let installed: EngineFacts | null = null;

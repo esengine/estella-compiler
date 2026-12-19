@@ -197,7 +197,9 @@ function load(mem: AbiMemory, at: number, enc: LeafEnc): number | boolean {
         case 'f64': return mem.f64[at >> 3]!;
         case 'f32': return mem.f32[at >> 2]!;
         case 'bool8': return mem.u8[at] !== 0;
-        default: throw new Error(`ABI: nothing reads a ${enc} leaf yet`);
+        case 'u8': return mem.u8[at]!;
+        case 'u32': return mem.u32[at >> 2]!;
+        case 'i32': return mem.u32[at >> 2]! | 0;
     }
 }
 
@@ -213,7 +215,11 @@ function store(mem: AbiMemory, at: number, enc: LeafEnc, v: number | boolean | s
         case 'f64': mem.f64[at >> 3] = typeof v === 'boolean' ? (v ? 1 : 0) : v; break;
         case 'f32': mem.f32[at >> 2] = typeof v === 'boolean' ? (v ? 1 : 0) : v; break;
         case 'bool8': mem.u8[at] = v ? 1 : 0; break;
-        default: throw new Error(`ABI: nothing writes a ${enc} leaf yet`);
+        // As the SDK's pointer access stores them: a typed array's conversion. Compiled code writes only whole
+        // numbers in range (frontend.ts checkIntegerWrites), where every conversion is the number itself.
+        case 'u8': mem.u8[at] = typeof v === 'boolean' ? (v ? 1 : 0) : v; break;
+        case 'u32': mem.u32[at >> 2] = typeof v === 'boolean' ? (v ? 1 : 0) : v; break;
+        case 'i32': mem.u32[at >> 2] = (typeof v === 'boolean' ? (v ? 1 : 0) : v) | 0; break;
     }
 }
 

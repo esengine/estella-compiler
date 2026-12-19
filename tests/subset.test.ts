@@ -36,7 +36,7 @@ describe('the subset refuses, and says why', () => {
         ['FixtureTrig', /Math\.sin is implementation-defined.*call exact\.sin instead/],
         ['FixtureCalling', /'damp' cannot be lowered: parameter 'v' needs a type annotation/],
         ['FixtureWritesConst', /'LIMIT' is a constant and cannot be assigned/],
-        ['FixtureIntegerField', /'Camera\.priority' is stored as i32, and this subset has no integer type/],
+        ['FixtureIntegerField', /'priority' is stored as i32, and compiled code writes one only a whole number in \[-2147483648, 2147483647\]/],
         ['FixturePartialWhole', /'transform\.position' is written whole but 'z' is not given/],
     ])('refuses %s', (name, why) => {
         const d = diagOf(name);

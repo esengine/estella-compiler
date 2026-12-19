@@ -171,9 +171,12 @@ export function coerce(text: string, from: EirType, to: EirType): string {
  * because the frontend refuses those leaves; if one reaches here it is a
  * compiler bug, and an undefined index says so louder than a wrong load.
  */
-export const LOAD: Partial<Record<LeafEnc, string>> = { f32: 'es_f32', f64: 'es_f64', bool8: 'es_bool' };
-export const STORE: Partial<Record<LeafEnc, string>> = {
-    f32: 'es_set_f32', f64: 'es_set_f64', bool8: 'es_set_bool',
+export const LOAD: Record<LeafEnc, string> = {
+    f32: 'es_f32', f64: 'es_f64', bool8: 'es_bool', u8: 'es_get_u8', u32: 'es_get_u32', i32: 'es_get_i32',
+};
+/** An integer leaf's store is of a whole number in its range (frontend.ts checkIntegerWrites): a cast, defined. */
+export const STORE: Record<LeafEnc, string> = {
+    f32: 'es_set_f32', f64: 'es_set_f64', bool8: 'es_set_bool', u8: 'es_put_u8', u32: 'es_put_u32', i32: 'es_put_i32',
 };
 
 /** The integer operators, each a helper of the math runtime (runtime/math.h). */
