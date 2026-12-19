@@ -344,6 +344,11 @@ class SystemLowerer {
     private readonly scopes: Map<string, Local>[] = [new Map()];
     /** Depth inside a `res.modify` body, where writing the resource is the point. */
     private inModify = 0;
+    /**
+     * The names `const v = res.get()` bound: the resource object itself, which the interpreter hands back and a
+     * write through changes (the compiled road writes its block, copied back after the call, as for `modify`).
+     */
+    private readonly views = new WeakSet<Local>();
 
     /** The resource local the module's own `let`s are read through, once one is. */
     private moduleLocal: Local | null = null;
@@ -786,9 +791,17 @@ class SystemLowerer {
 
     /** `const x = expr` — the local takes the initializer's type; there is none to declare. */
     private declarations(list: ts.VariableDeclarationList): Stmt[] {
-        return list.declarations.map((d) => {
+        return list.declarations.flatMap((d) => {
             if (!ts.isIdentifier(d.name)) throw new NotInSubset(d, 'a declaration must bind a plain name');
             if (!d.initializer) throw new NotInSubset(d, 'a local must be initialized where it is declared');
+            const viewed = this.resourceGet(d.initializer);
+            if (viewed) {
+                if (!(list.flags & ts.NodeFlags.Const)) throw new NotInSubset(d, `a resource from ${viewed.name}.get() is held by a const, not a let`);
+                const view: Local = { ...viewed };
+                this.views.add(view);
+                this.scopes[this.scopes.length - 1]!.set(d.name.text, view);
+                return [];
+            }
             const value = this.freshExpr(d.initializer);
             if (value.type.k === 'struct') {
                 // A `let` could be pointed at another object later, and one made
@@ -807,6 +820,18 @@ class SystemLowerer {
             }
             return { s: 'let', id: this.define(d.name.text, value.type).id, value } as Stmt;
         });
+    }
+
+    /** The `ResMut` local `node` reads as `res.get()`, or null; a type assertion around it changes no value. */
+    private resourceGet(node: ts.Expression): Local | null {
+        while (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isParenthesizedExpression(node)
+            || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+        if (!ts.isCallExpression(node) || node.arguments.length !== 0 || !ts.isPropertyAccessExpression(node.expression)
+            || node.expression.name.text !== 'get' || !ts.isIdentifier(node.expression.expression)) return null;
+        const target = this.tryLookup(node.expression.expression.text);
+        if (target?.type.k !== 'res') return null;
+        if (!target.type.mut) throw new NotInSubset(node, `'${target.name}' is a Res, read as itself; only a ResMut has .get()`);
+        return target;
     }
 
     /** Lower `fn` as the body of a loop whose `continue` runs `step` first. */
@@ -1628,6 +1653,9 @@ class SystemLowerer {
      */
     private refuseBareResourceWrite(node: ts.Expression, target: Place): void {
         if (this.inModify > 0) return;
+        let root: ts.Expression = node;
+        while (ts.isPropertyAccessExpression(root)) root = root.expression;
+        if (ts.isIdentifier(root)) { const bound = this.tryLookup(root.text); if (bound && this.views.has(bound)) return; }
         let base = target;
         while (base.p === 'field') base = base.base;
         const local = this.locals.find((l) => l.id === base.id);
@@ -1687,6 +1715,10 @@ class SystemLowerer {
         if (base.type.k === 'res') {
             const shape = this.comps.get(base.type.name);
             const f = shape?.fields.get(key);
+            if (!f && shape?.declared?.includes(place.path[0]!)) {
+                throw new NotInSubset(node, `resource '${base.type.name}' keeps '${place.path[0]}' on the host: `
+                    + 'only its number and boolean fields are in the block compiled code reads');
+            }
             if (!f) throw new NotInSubset(node, `resource '${base.type.name}' has no field '${key}'`);
             return this.leafType(node, `${base.type.name}.${key}`, f);
         }
@@ -2151,25 +2183,29 @@ function eventLeaf(t: ts.TypeNode): FieldSpec | null {
 }
 
 /**
- * `defineResource<T>({ value: 0 }, 'Score')` -> a shape. The same rule a
- * component's defaults meet, for the same reason: every field is one f64, and
- * anything else has no fixed width.
+ * `defineResource<T>({ value: 0 }, 'Score')` -> a shape: each field whose default is a literal number or boolean,
+ * one f64 in the block the host mirrors. Any other field (a string, an object) has no fixed width and stays on the
+ * host, named only in `declared`: the host copies a block by field name, so it is never touched, and a system that names it is
+ * refused there.
  */
 function resourceShapeOf(call: ts.CallExpression, name: string): CompShape | null {
     const defaults = call.arguments[0];
     if (!defaults || !ts.isObjectLiteralExpression(defaults)) return null;
     const fields = new Map<string, FieldSpec>();
+    const declared: string[] = [];
     for (const prop of defaults.properties) {
         if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name)) return null;
         const init = ts.isPrefixUnaryExpression(prop.initializer)
             && prop.initializer.operator === ts.SyntaxKind.MinusToken
             ? prop.initializer.operand : prop.initializer;
+        declared.push(prop.name.text);
         if (ts.isNumericLiteral(init)) fields.set(prop.name.text, { type: F64, enc: HOST_ENC, offset: null });
         else if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) {
             fields.set(prop.name.text, { type: BOOL, enc: HOST_ENC, offset: null });
-        } else return null;
+        }
     }
-    return fields.size === 0 ? null : { name, storage: 'host', fields };
+    if (fields.size === 0) return null;
+    return fields.size === declared.length ? { name, storage: 'host', fields } : { name, storage: 'host', fields, declared };
 }
 
 /** Two declarations of one name are the same component only if every field matches. */
@@ -2329,8 +2365,8 @@ export function lowerProgram(
                 if (!shape) {
                     diagnostics.push({
                         file: sf.fileName, line: lineOf(sf, node), kind: 'permanent', severity: 'note',
-                        message: `defineResource('${named.text}') has a default that is not a literal `
-                            + 'number or boolean',
+                        message: `defineResource('${named.text}') has no field whose default is a literal `
+                            + 'number or boolean, or defaults that are not an object literal of plain names',
                     });
                     return;
                 }

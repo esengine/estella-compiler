@@ -445,6 +445,11 @@ export interface CompShape {
     readonly storage: Storage;
     /** `position.x` -> its spec. Order is the declaration order EHT would give. */
     readonly fields: ReadonlyMap<string, FieldSpec>;
+    /**
+     * Every field a project resource's value holds, in declaration order, where some are not in `fields`: a string
+     * or an object stays on the host, never in the block. What the shape digest names, as the runtime reads its keys.
+     */
+    readonly declared?: readonly string[];
 }
 
 /** What a host record's numbers are: JS objects, so f64 throughout. */

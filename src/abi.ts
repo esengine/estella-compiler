@@ -563,7 +563,7 @@ export function abiHandshake(
         const shape = comps.get(name);
         // Engine components are covered by `engineAbi`, from EHT's own table.
         if (!shape || shape.storage !== 'host') continue;
-        shapes.push({ name, fields: [...shape.fields.keys()] });
+        shapes.push({ name, fields: [...(shape.declared ?? shape.fields.keys())] });
     }
     const { abi } = engine();
     const engineAbi = abi.engineAbiDigest(addressBytes);
