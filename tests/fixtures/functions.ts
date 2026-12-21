@@ -68,7 +68,7 @@ function magnitude(x: number): number {
 }
 
 /** A parameter it never reads still compiles without a warning. */
-export function ignores(x: number, unused: number): number {
+export function ignores(x: number, _unused: number): number {
     return x + 1;
 }
 

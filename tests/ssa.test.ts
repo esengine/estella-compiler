@@ -10,7 +10,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildSsa, callFn, lowerModule, printSsa, uninstallEngine, type FnArg, type ModuleLowering, type SsaFn } from '../src/index';
+import { buildSsa, callFn, lowerModule, printSsa, uninstallEngine, type ModuleLowering, type SsaFn } from '../src/index';
 import { answerOf, codec, copyArgs } from './differential';
 import { generateModule } from './fuzz/generate';
 import { runSsa } from './ssaInterp';

@@ -20,7 +20,7 @@ import {
     packLayout, runOnAbi, runSystem, verifySystem, STR,
     type EirSystem, type EirWorld, type LowerResult, type Row,
 } from '../src/index';
-import { bleedSystem, unitSystem } from './fixtures/strings';
+import { unitSystem } from './fixtures/strings';
 import { fixtureEngine } from './fixtureEngine';
 import { build, frameOfC } from './cHarness';
 import type { StubSystem } from './stubs/esengine';

@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
     analyzeModule, buildSsa, lowerModule, uninstallEngine,
-    type FnArg, type ModuleLowering, type Range, type Ranges, type SsaFn,
+    type ModuleLowering, type Range, type Ranges, type SsaFn,
 } from '../src/index';
 import { answerOf, codec, copyArgs } from './differential';
 import { generateModule } from './fuzz/generate';

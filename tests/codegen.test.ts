@@ -34,7 +34,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-    lowerProgram, verifySystem, inlineSystem, builtinShapes, AbiMemory, flushCommands, materialize, packLayout, planFor, runOnAbi, CFLAGS, compilerFlags, cSymbol, emitC, type CModule, findHostCC, abiHashFor, F64, type EirSystem, builtinShapes as shapesForPins,
+    lowerProgram, verifySystem, inlineSystem, builtinShapes, AbiMemory, materialize, packLayout, planFor, runOnAbi, CFLAGS, compilerFlags, cSymbol, emitC, findHostCC, abiHashFor, F64, type EirSystem, builtinShapes as shapesForPins,
 } from '../src/index';
 import type { AbiLayout } from '../src';
 import type { Row } from '../src';

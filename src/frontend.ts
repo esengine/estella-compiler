@@ -1043,14 +1043,14 @@ class SystemLowerer {
      * `e` taken as a condition: a boolean as itself, a number read from a name as JS's truth of it (not 0, -0 or
      * NaN). A number computed is refused rather than computed twice.
      */
-    private truth(node: ts.Node, e: Expr): Expr {
+    private truth(e: Expr): Expr {
         if (e.type.k === 'bool' || e.type.k !== 'f64' || (e.e !== 'read' && e.e !== 'const')) return e;
         const zero: Expr = { e: 'const', value: 0, type: F64 };
         return { e: 'logic', op: '&&', l: { e: 'bin', op: '!=', l: e, r: zero, type: BOOL }, r: { e: 'bin', op: '==', l: e, r: e, type: BOOL }, type: BOOL };
     }
 
     private ifStmt(node: ts.IfStatement): Stmt {
-        const cond = this.truth(node.expression, this.expr(node.expression));
+        const cond = this.truth(this.expr(node.expression));
         if (cond.type.k !== 'bool') throw new NotInSubset(node.expression, 'an if condition must be a boolean');
         const then = this.scoped(() => this.stmt(node.thenStatement));
         const otherwise = node.elseStatement ? this.scoped(() => this.stmt(node.elseStatement!)) : [];
@@ -2360,7 +2360,7 @@ class SystemLowerer {
             return v;
         }
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
-            return { e: 'not', v: this.truth(node.operand, this.expr(node.operand)), type: BOOL };
+            return { e: 'not', v: this.truth(this.expr(node.operand)), type: BOOL };
         }
         if (ts.isBinaryExpression(node)) {
             const logic = LOGIC_OPS.get(node.operatorToken.kind);
