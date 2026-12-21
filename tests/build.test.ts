@@ -343,6 +343,18 @@ describe('build', () => {
         expect((throwing(-3) as Error).message).toBe('negative: -3');
         expect([throwing(200), throwing(7), throwing(4)]).toEqual(['too big', 7, 3]);
         expect(() => (errors as unknown as Record<string, (n: number) => unknown>)['custom']!(5)).toThrow(expect.objectContaining({ name: 'Coded', message: 'code 5' }));
+        // One of a class of the module's own is of that class, with its fields.
+        const inheritFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/inherit.ts');
+        const inheritOut = mkdtempSync(join(tmpdir(), 'estella-build-inherit-'));
+        expect(build({ files: [inheritFile], out: inheritOut, target: 'wasm' }).kept.map((k) => k.name)).toEqual([]);
+        const inherit = (await import(pathToFileURL(join(inheritOut, 'inherit.js')).href)) as Record<string, (...a: unknown[]) => unknown> & { Coded: new (n: number) => Error };
+        const failing = (...a: unknown[]): unknown => { try { return inherit['thrown']!(...a); } catch (e) { return e; } };
+        const coded = failing(20, 'words') as Error & { code: number; twice: number };
+        expect(coded).toBeInstanceOf(inherit.Coded);
+        expect([coded.name, coded.message, coded.code, coded.twice]).toEqual(['Coded', 'words', 20, 40]);
+        expect(failing(7, '')).toBeInstanceOf(RangeError);
+        expect(failing(3, '')).toBe(3);
+        expect(inherit['described']!(1)).toMatch(/^box:shape:/);
         // A module's variables and classes, call after call, each seeing what the ones before it left.
         const classFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/classes.ts');
         const classOut = mkdtempSync(join(tmpdir(), 'estella-build-classes-'));

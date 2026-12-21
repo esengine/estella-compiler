@@ -70,6 +70,20 @@ function firstOf<T>(xs: T[], is: (x: T) => boolean, d: T): T { for (const x of x
 function mapOf<T, U>(xs: T[], f: (x: T) => U): U[] { const out: U[] = []; for (const x of xs) out.push(f(x)); return out; }
 class Box<T> { was: T | null = null; seen = 0; constructor(public value: T) {} swap(v: T): this { this.was = this.value; this.value = v; this.seen++; return this; } }
 function checked(n: number): number { if (n > 1e6) throw new Error('big ' + (n > 1e9 ? 'very' : '')); if (n < -1e6) throw n; return n; }
+abstract class Pet { tricks: number[] = []; constructor(readonly n: number, protected name = 'p') { this.tricks.push(n); } abstract speak(k: number): number; get loud(): number { return this.name.length; } }
+class Cat extends Pet { lives = 9; constructor(n: number) { super(n, 'cat'); } speak(k: number): number { this.lives--; return this.lives + (k > 0 ? k : 0); } }
+class Dog extends Pet { constructor(n: number, name?: string) { super(n > 0 ? n : 1, name); } speak(k: number, twice?: boolean): number { return this.tricks.length + (twice ? 2 : 1) * (k < 1e6 && k > -1e6 ? k : 1); } override get loud(): number { return super.loud * 10; } }
+class Pup extends Dog { toy: string | null = null; constructor(n: number) { super(n, 'pup'); if (n > 2) this.toy = 'ball'; } override speak(k: number): number { return super.speak(k, true) + (this.toy?.length ?? 0.5); } }
+function pet(n: number): Pet { return n > 100 ? new Pup(n) : n > 0 ? new Dog(n) : new Cat(n); }
+const tags = new WeakMap<Pet, { hits: number; last: Pet }>();
+const recent: Pet[] = [];
+function tagged(p: Pet): number { recent.push(p); if (recent.length > 3) recent.shift(); let t = 0; for (const q of recent) { const was = tags.get(q); if (was) was.hits++; else tags.set(q, { hits: 1, last: recent[0]! }); t += tags.get(q)!.hits; } return t; }
+class Ledger { total = 0; note(n: number): number { this.total += n > -1e6 && n < 1e6 ? 1 : 2; return this.total; } }
+const ledger = new Ledger();
+ledger.note(5);
+for (let i = 0; i < 3; i++) recent.push(pet(i * 60));
+class Coded extends Error { constructor(readonly code: number, m?: string) { super(m); } }
+function caughtCode(n: number): number { try { if (n > 0) throw new Coded(n > 9 ? 9 : 3, 'c'); if (n < -50) throw new RangeError('low'); return 0; } catch (e) { return e instanceof Coded ? e.code + e.message.length : e instanceof RangeError ? 100 : -1; } }
 class Keep { all: unknown[] = []; by: Record<string, unknown> = {}; put(v: unknown): this { this.by['k' + this.all.length] = v; this.all.push(v); return this; } total(): number { let t = 0; for (const v of this.all) t += gauge(v); for (const k in this.by) t += this.by[k] === this.all[0] ? 1 : 0; return t; } }
 function gauge(v: unknown): number { if (typeof v === 'number') return v > -1e6 && v < 1e6 ? v : 1; if (typeof v === 'string') return v.length; if (v === null || v === undefined) return v === null ? 2 : 3; if (typeof v === 'boolean') return v ? 4 : 5; if (typeof v === 'function') return 6; if (v instanceof Keep) return v.all.length + 10; return Array.isArray(v) ? 7 : 8; }
 function safe<T>(f: () => T, d: T): T { try { return f(); } catch { return d; } }
@@ -548,7 +562,7 @@ class Generator {
     private genericNumber(sc: Scope, depth: number): string {
         const x = this.known(sc, depth + 1);
         return this.pick([`firstOf([${x}, 1], (v) => v > 0, 2)`, `firstOf(['a', ${this.lit()}], (v) => v.length > 0, 'zz').length`, `mapOf([${x}, 2], (v) => \`\${v}\`).join('').length`, `mapOf(['q', ${this.lit()}], (s) => s.length).length`,
-            `new Box(${x}).swap(3).value`, `(new Box(${this.lit()}).swap('b').was ?? '').length`, `new Box<number | null>(null).swap(${x}).seen`, `safe(() => checked(${x}), -1)`, `safe(() => checked(${x}) > 0 ? 'y' : 'no', 'none').length`]);
+            `new Box(${x}).swap(3).value`, `pet(${x}).speak(${x})`, `pet(${x}).loud`, `tagged(pet(${x}))`, `new Pup(${x}).speak(2)`, `(pet(${x}) instanceof Dog ? 1 : 2)`, `ledger.note(${x})`, `caughtCode(${x})`, `(new Box(${this.lit()}).swap('b').was ?? '').length`, `new Box<number | null>(null).swap(${x}).seen`, `safe(() => checked(${x}), -1)`, `safe(() => checked(${x}) > 0 ? 'y' : 'no', 'none').length`]);
     }
 
     /** A value of any type, told apart by what it is, kept beside others and taken for what it was. */

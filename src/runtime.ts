@@ -119,16 +119,17 @@ export const anyListRuntime = (): string => writtenFor(ANY, 'reflist.h');
 export const collRuntime = (): string => RUNTIME['coll.h'];
 
 /**
- * A Set's or a Map's key, `n` a number, `s` a string, `o` an object or `m` any other, and a Map's value: `o` an object held by reference, `b` a
+ * A Set's or a Map's key, `n` a number, `s` a string, `o` an object, `w` one it does not hold (a WeakMap's) or `m` any other, and a Map's value: `o` an object held by reference, `b` a
  * boolean, `l`, `L` and `S` an array of numbers, objects and strings, `B` a typed array, `m` one of several types.
  */
-export type CollKey = 'n' | 's' | 'o' | 'm';
+export type CollKey = 'n' | 's' | 'o' | 'm' | 'w';
 export type CollVal = 'n' | 's' | 'o' | 'b' | 'l' | 'L' | 'S' | 'B' | 'm';
 
 const KEYS: Readonly<Record<CollKey, readonly string[]>> = {
     n: ['double', 'es_key_num_hash(k)', 'es_key_num_eq((a), (b))', 'es_key_num(k)', '(k)', '((void)(k))'],
     s: ['es_str *', 'es_str_hash(k)', 'es_str_eq((a), (b))', '(k)', 'es_retain(k)', 'es_release(k)'],
     o: ['es_obj *', 'es_key_ptr_hash(k)', '((a) == (b))', '(k)', '((es_obj *)es_obj_retain(k))', 'es_obj_release(k)'],
+    w: ['es_obj *', 'es_key_ptr_hash(k)', '((a) == (b))', '(k)', 'es_weak_key(k)', '((void)(k))'],
     m: ['es_any', 'es_key_any_hash(k)', 'es_any_same((a), (b))', 'es_key_any(k)', 'es_any_retain(k)', 'es_any_release(k)'],
 };
 const VALUES: Readonly<Record<CollVal, readonly string[]>> = {
@@ -159,13 +160,14 @@ export function cycleKinds(lists: boolean, any: boolean, colls: boolean): string
 }
 
 /** A key or a value of `kind` as es_node_contents asks of it (cycle.h); in a module with no cycles, let go of. */
-const visited = (kind: string, x: string, release: string): string => (kind === 'm' ? `es_any_contents((${x}), (mode))`
+const visited = (kind: string, x: string, release: string): string => (kind === 'w' ? `((void)(${x}), (void)(mode))` : kind === 'm' ? `es_any_contents((${x}), (mode))`
     : kind === 'o' || kind === 'L' ? `do { if ((mode) == 1) es_seen(${x}); else if ((mode) == 0) { ${release}; } } while (0)` : `do { if ((mode) != 1) { ${release}; } } while (0)`);
 
 /** collection.h written in for a Set of `key` (value null) or a Map of `key` to `value`: es_set_n, es_map_so, ... */
 export function collectionRuntime(key: CollKey, value: CollVal | null): string {
     const [K, hash, eq, norm, retain, release] = KEYS[key];
     return [
+        ...(key === 'w' ? ['#define ES_CL_WEAK 1'] : []),
         `#define ES_CL ${value === null ? `es_set_${key}` : `es_map_${key}${value}`}`,
         `#define ES_CL_KEY ${K}`,
         `#define ES_CL_KEY_HASH(k) ${hash}`,

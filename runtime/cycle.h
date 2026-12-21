@@ -26,7 +26,7 @@ typedef struct es_node { uint32_t rc; uint32_t mark; } es_node;
 #define ES_BUFFERED 0x04000000u
 #define ES_CYCLIC 0x08000000u
 #define ES_KIND(k) ((uint32_t)(k) << 28)
-#define ES_KIND_OF(m) ((m) >> 28)
+#define ES_KIND_OF(m) ((m) >> 28 & 3u)
 
 typedef struct es_nodes { es_node **at; size_t n, cap; } es_nodes;
 static es_nodes es_roots, es_stack, es_later;
@@ -56,6 +56,23 @@ static inline void es_nodes_push(es_nodes *v, es_node *n) {
 static void es_node_contents(es_node *n, int mode);
 /* The value's own memory. */
 static void es_node_head(es_node *n);
+#ifdef ES_WEAK
+/* Objects some WeakMap has, let go of: taken out of each once what is being let go of is. */
+static es_nodes es_keys_gone;
+static void es_weak_gone(void *key);
+#endif
+static inline void es_was_key(es_node *n) {
+#ifdef ES_WEAK
+    if (n->mark & 0x40000000u) es_nodes_push(&es_keys_gone, n);
+#else
+    (void)n;
+#endif
+}
+static inline void es_keys_out(void) {
+#ifdef ES_WEAK
+    while (es_keys_gone.n > 0) es_weak_gone(es_keys_gone.at[--es_keys_gone.n]);
+#endif
+}
 
 static inline void es_paint(es_node *n, uint32_t color) { n->mark = (n->mark & ~ES_COLOR) | color; }
 
@@ -78,8 +95,12 @@ static void es_node_free(es_node *n) {
 #ifdef ES_REF_COUNT
     n->rc = ES_DEAD;
 #endif
+    es_was_key(n);
     if (!(n->mark & ES_BUFFERED)) es_node_head(n);
-    if (--es_letting_go == 0) while (es_later.n > 0) es_node_free(es_later.at[--es_later.n]);
+    if (--es_letting_go == 0) {
+        while (es_later.n > 0) es_node_free(es_later.at[--es_later.n]);
+        es_keys_out();
+    }
 }
 /* n's count fell to more than 0: it may be all that is left of a cycle. */
 static inline void es_node_suspect(es_node *n) {
@@ -154,8 +175,9 @@ static void es_collect(void) {
     es_roots.n = 0;
     /* Each holds the others by no count: only what is in no cycle is let go of. */
     for (i = 0; i < es_later.n; i++) { ES_REF_FREED(); es_node_contents(es_later.at[i], 2); }
-    for (i = 0; i < es_later.n; i++) es_node_head(es_later.at[i]);
+    for (i = 0; i < es_later.n; i++) { es_was_key(es_later.at[i]); es_node_head(es_later.at[i]); }
     es_later.n = 0;
+    es_keys_out();
     /* In step with what a try costs, so a module of many live values is not looked through again and again. */
     es_root_limit = es_visited * 2u > ES_ROOTS_LEAST ? es_visited * 2u : ES_ROOTS_LEAST;
 #ifdef ES_REF_COUNT

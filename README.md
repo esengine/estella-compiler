@@ -139,21 +139,31 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
 - **Module variables**: `let` and `const` at the top of a file, of any type held
   here, read and written by functions; each is given its first
   value before the first call that needs one. `es_module_end()` puts them back
-  and lets go of what they held. One that code run as the module loads may touch
-  too is refused, unless nothing anywhere writes it or anything it holds
-  (`moduleNames.ts` unchanging): a table of constants. In a wasm build they are apart from the JS module's, so the
+  and lets go of what they held. What statements at the top of a file change
+  (`register('stone', 2)`) is changed here by running them too, in their order
+  (`moduleNames.ts` changers); a variable one that does not compile may change is refused. In a wasm build they are apart from the JS module's, so the
   functions reaching a variable are compiled all together or not at all;
 - **Exceptions**: `throw`, `try`, `catch` and `finally`, with a `return` or a jump out
   of any of them. What is thrown is a number, a string, a boolean or an `Error`
   (`TypeError`, `RangeError`, ...) with its `name` and `message`; what the language
   itself throws is caught as JS's error is, its message in words of its own. One
-  that leaves the module reaches JS as JS would have it. Not yet: a class that
-  extends `Error`, an error's `stack` and `cause`;
+  that leaves the module reaches JS as JS would have it. A class that
+  extends `Error` is caught, tested and thrown to JS as itself, where it is exported.
+  Not yet: an error's `stack` and `cause`;
 - **Generic functions and classes**: compiled once for each set of types they are
   used with (`uses.ts`), each as if written for those (`bound.ts`). Not from JS,
   which says no types, and not one that uses itself with an ever larger type;
 - **Labels**: `break outer`, `continue outer`, and `break` out of a block by name;
-- **Classes** without `extends`: fields, initializers, a
+- **Inheritance**: `extends`, `super(...)`, `super.m()`, `override`, `abstract`,
+  `instanceof`, a generic class extended with its types said. Classes that extend one
+  another are one shape with every field any has and the number of the one an object
+  is of; a method more than one of them gives a body is picked by that number. An
+  object is not to be used whole before its own fields have values. Not yet: a class
+  that extends one from outside the module or an expression, and a generic one that
+  extends another;
+- **`WeakMap` and `WeakSet`** keyed by objects: what is kept for an object goes with it.
+  One whose value holds its own key keeps both, as long as the map is there;
+- **Classes**: fields, initializers, a
   constructor (its parameters that are fields too), methods, static methods,
   accessors and `#private` names. An instance is one object, counted. A
   constructor may use `this` whole once every field has its value. An
@@ -352,6 +362,7 @@ pnpm typecheck
 - `nested.test.ts` — collections of anything, the three ways; `constants.test.ts` — which module constants code run as the module loads may read too;
 - `tables.test.ts`, `lib.test.ts` — objects used as tables, spreads, and the methods written in the language, the three ways and beside JS's own;
 - `errors.test.ts` — `throw`, `try`, `finally` and labels, what leaves the module compared; `generics.test.ts` — generic functions and classes, the three ways;
+- `inherit.test.ts`, `weak.test.ts` — classes that extend others, WeakMaps; `loading.test.ts` — variables that code run as the module loads changes, the three ways;
 - `unknowns.test.ts` — values of any type, the three ways, and the casts refused;
 - `unions.test.ts` — unions, `switch` and spreads, the three ways;
 - `nil.test.ts` — undefined and null in every kind of value, the three ways;

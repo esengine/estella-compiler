@@ -31,16 +31,22 @@ describe('a constant read as the module loads', () => {
         expect(compiles('const K = [{ a: 1 }];', 'K[0]!.a + n', '', 'K.map((x) => x.a).length')).toBe(true);
     });
 
-    it('is left to JS where something may write it', () => {
+    it('is compiled where only what runs later writes it', () => {
+        expect(compiles('const K = [1, 2];', 'K[0]!', 'export function g(): void { K.push(3); }', 'K.length')).toBe(true);
+        expect(compiles('let K = 1;', 'K')).toBe(true);
+        // build.ts keeps to JS what anyone outside may write.
+        expect(compiles('export const K = { a: [1] };', 'K.a[0]!', '', 'K.a.length')).toBe(true);
+        expect(compiles('const K = [{ a: 1 }];', 'K[0]!.a', 'export function g(): void { for (const x of K) x.a = 2; }', 'K.length')).toBe(true);
+    });
+
+    it('is left to JS where what runs as the module loads may write it, and does not compile', () => {
         // What it is handed to is not here to be read.
         expect(compiles('const K = [1, 2];', 'K[0]!')).toBe(false);
-        expect(compiles('const K = [1, 2];', 'K[0]!', 'export function g(): void { K.push(3); }', 'K.length')).toBe(false);
-        expect(compiles('const K = { a: 1 };', 'K.a', 'const other = K;\nexport function g(): void { other.a = 2; }', 'K.a')).toBe(false);
-        expect(compiles('const K = [{ a: 1 }];', 'K[0]!.a', 'export function g(): void { for (const x of K) x.a = 2; }', 'K.length')).toBe(false);
-        expect(compiles('const K = [{ a: 1 }];', 'K[0]!.a', 'const put = (x: { a: number }): void => { x.a = 3; };\nexport function g(): void { put(K[0]!); }', 'K.length')).toBe(false);
-        // Anyone may write one exported with nothing said against it.
-        expect(compiles('export const K = { a: [1] };', 'K.a[0]!', '', 'K.a.length')).toBe(false);
-        expect(compiles('let K = 1;', 'K')).toBe(false);
+        expect(compiles('const K = { a: 1 };', 'K.a', 'const other = K;', 'other')).toBe(false);
+        expect(compiles('const K = { a: 1 };', 'K.a', 'const other = [K];', 'other[0]!.a = 5')).toBe(false);
+        expect(compiles('const from = [{ a: 1 }];\nconst K = from[0]!;', 'K.a', '', 'from.push({ a: 2 })')).toBe(false);
+        expect(compiles('const K = [{ a: 1 }];', 'K[0]!.a', 'const put = (x: { a: number }): number => { x.a = 3; return 1; };', 'put(K[0]!)')).toBe(false);
+        expect(compiles('let K = 1;', 'K', '', 'K++')).toBe(false);
     });
 });
 

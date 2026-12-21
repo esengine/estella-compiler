@@ -31,10 +31,17 @@ typedef struct es_obj { uint32_t rc; uint32_t size; union { void (*drop)(void *,
 
 /* Which of the module's shapes an object is, from 1, where it has values of any type to ask it of (ES_SHAPES): beside its
    size, which is then under 4096. */
+#ifdef ES_WEAK
+/* An object some WeakMap or WeakSet has (coll.h), told of its end. */
+#define ES_WEAK_KEY 0x40000000u
+static void es_weak_gone(void *key);
+#endif
 #ifdef ES_SHAPES
 #define ES_OBJ_SIZE(s) ((s) & 0xFFFu)
 #define ES_SHAPE_OF(o) (((es_obj *)(o))->size >> 12 & 0xFFFu)
 #define ES_SHAPED(n) ((uint32_t)(n) << 12)
+#elif defined(ES_WEAK)
+#define ES_OBJ_SIZE(s) ((s) & 0x00FFFFFFu)
 #else
 #define ES_OBJ_SIZE(s) (s)
 #endif
@@ -90,6 +97,9 @@ static inline void es_obj_release(void *p) {
         o->rc = ES_DEAD;
         if (o->d.drop) o->d.drop(o, 0);
         memset((unsigned char *)o + 16u, 0xFF, ES_OBJ_SIZE(o->size) - 16u);
+#ifdef ES_WEAK
+        if (o->size & ES_WEAK_KEY) es_weak_gone(o);
+#endif
     }
 }
 #endif
@@ -100,7 +110,17 @@ static inline void es_obj_release(void *p) { if ((uintptr_t)p > (uintptr_t)ES_UN
 #else
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
-    if ((uintptr_t)o > (uintptr_t)ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o, 0); es_small_free(o, ES_OBJ_SIZE(o->size)); }
+    if ((uintptr_t)o > (uintptr_t)ES_UNDEF && --o->rc == 0) {
+#ifdef ES_WEAK
+        uint32_t weak = o->size & ES_WEAK_KEY;
+#endif
+        ES_REF_FREED();
+        if (o->d.drop) o->d.drop(o, 0);
+        es_small_free(o, ES_OBJ_SIZE(o->size));
+#ifdef ES_WEAK
+        if (weak) es_weak_gone(o);
+#endif
+    }
 }
 #endif
 #endif

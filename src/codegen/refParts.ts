@@ -32,6 +32,8 @@ export interface RefParts {
     readonly cycles: boolean;
     /** Typed arrays held by reference. */
     readonly bufs: boolean;
+    /** WeakMaps and WeakSets: an object let go of leaves them. */
+    readonly weak: boolean;
     /** Values of any type: an object says which shape it is. */
     readonly open: boolean;
     /** Each kind of Set (`n`, `s`) and Map (`nn`, `so`, ...) held: a key, then a Map's value. */
@@ -63,6 +65,7 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
         // An array or a Map of values of any type may hold itself with no object between.
         cycles: cyclicShapes(new Map(boxed.map((d) => [d.name, d]))).size > 0 || (open && (anyLists || collections.length > 0)),
         open,
+        weak: shown.includes('"weak":true'),
         bufs: shown.includes('"k":"buf"'),
         collections,
         tables: [],
@@ -122,6 +125,7 @@ export function mayThrow(p: RefParts): boolean {
 export function refRuntimeOf(p: RefParts): string {
     return [
         p.open ? '#define ES_SHAPES 1\n' : '',
+        p.weak ? '#define ES_WEAK 1\n' : '',
         counted(p) || p.objectLists ? allocRuntime() + refRuntime() : '',
         p.cycles ? cycleRuntime() : '',
         p.strings ? stringRuntime() : '',

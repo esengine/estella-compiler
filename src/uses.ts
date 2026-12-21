@@ -23,7 +23,7 @@ export class Uses {
 
     /** The type parameters `e` is written with: its class's, then its own. */
     private params(e: Entry): readonly ts.TypeParameterDeclaration[] {
-        const own = e.kind === 'new' ? [] : (e.decl as ts.SignatureDeclaration).typeParameters ?? [];
+        const own = e.kind === 'new' || e.kind === 'init' ? [] : (e.decl as ts.SignatureDeclaration).typeParameters ?? [];
         return [...(e.kind === 'static' ? [] : e.cls?.typeParameters ?? []), ...own];
     }
 
@@ -38,7 +38,7 @@ export class Uses {
             const at = work.pop()!;
             this.bound.within(at.binding, () => {
                 const visit = (n: ts.Node): void => {
-                    if (ts.isTypeNode(n)) return;
+                    if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
                     for (const e of this.named(n)) {
                         if (!this.generic(e)) continue;
                         const use = this.of(n, e);
@@ -62,8 +62,30 @@ export class Uses {
             return e?.kind === 'fn' ? [e] : [];
         }
         if (ts.isPropertyAccessExpression(n)) return [this.names.entry(n.name), this.names.setter(n.name)].flatMap((e) => (e?.cls ? [e] : []));
-        if (ts.isNewExpression(n)) { const e = this.names.maker(n.expression); return e ? [e] : []; }
+        if (ts.isNewExpression(n)) { const e = this.names.maker(n.expression); const i = e && this.names.initOf(e.cls!); return e ? i ? [e, i] : [e] : []; }
+        // Making one makes one of what it extends, whichever of its members may then be called.
+        if (ts.isExpressionWithTypeArguments(n) && ts.isHeritageClause(n.parent) && n.parent.token === ts.SyntaxKind.ExtendsKeyword) { const e = this.names.maker(n.expression); const i = e && this.names.initOf(e.cls!); return i ? [i, ...this.names.entries.filter((x) => x.cls === e.cls && x.kind !== 'new' && x.kind !== 'static' && x !== i)] : []; }
         return [];
+    }
+
+    /** `t`, an instance of a class, as one of `cls`, which it is or extends. */
+    as(t: ts.Type, cls: ts.ClassDeclaration): ts.Type {
+        const { checker } = this.bound;
+        for (let at: ts.Type | undefined = t; at; at = checker.getBaseTypes(at as ts.InterfaceType)[0]) {
+            if (at.getSymbol()?.declarations?.includes(cls)) return at;
+            if (!at.isClassOrInterface()) break;
+        }
+        return t;
+    }
+
+    /** The function `e`, a member of a class, is compiled as for an instance of type `t`. */
+    nameOn(t: ts.Type, e: Entry): string | null {
+        if (!this.generic(e)) return e.name;
+        const params = this.params(e);
+        const { checker } = this.bound;
+        const args = checker.getTypeArguments(this.as(t, e.cls!) as ts.TypeReference).slice(0, params.length);
+        if (args.length !== params.length) return null;
+        return this.made.get(`${e.name}<${args.map((a) => this.keyOf(a)).join('; ')}>`)?.name ?? null;
     }
 
     private shown(use: Binding, e: Entry): string {
@@ -86,9 +108,10 @@ export class Uses {
         if (cls > 0) {
             let on = bound.checker.getNonNullableType(bound.checker.getTypeAtLocation(ts.isPropertyAccessExpression(n) ? n.expression : n));
             if ((on as { readonly isThisType?: boolean }).isThisType) on = bound.checker.getBaseConstraintOfType(on) ?? on;
+            on = this.as(on, e.cls!);
             given.push(...bound.checker.getTypeArguments(on as ts.TypeReference).slice(0, cls));
         }
-        const own = e.kind === 'new' ? 0 : (e.decl as ts.SignatureDeclaration).typeParameters?.length ?? 0;
+        const own = e.kind === 'new' || e.kind === 'init' ? 0 : (e.decl as ts.SignatureDeclaration).typeParameters?.length ?? 0;
         if (own > 0) {
             let at: ts.Node = n;
             while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;

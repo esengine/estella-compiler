@@ -80,8 +80,8 @@ function crossable(f: EirFn, structs: ReadonlyMap<string, StructDef>): boolean {
         switch (t.k) {
             case 'f64': case 'bool': case 'array': case 'buf': case 'string': return true;
             case 'list': return value(t.elem, seen);
-            case 'set': return value(t.key, seen);
-            case 'map': return value(t.key, seen) && value(t.value, seen);
+            case 'set': return !t.weak && value(t.key, seen);
+            case 'map': return !t.weak && value(t.key, seen) && value(t.value, seen);
             // One of any type crosses as what it is only where nothing held by reference may come back in it.
             case 'mix': return !t.open && t.of.every((x) => value(x, seen));
             case 'obj': {
@@ -185,7 +185,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
     /** Whether every field of a shape may cross. */
     const shapeCrosses = (name: string, seen: readonly string[] = []): boolean => {
         const d = structs.get(name)!;
-        const may = (t: EirType): boolean => (t.k === 'mix' && t.open ? false : t.k === 'obj' ? seen.includes(t.name) || shapeCrosses(t.name, [...seen, name]) : heldBy(t, structs).every(may));
+        const may = (t: EirType): boolean => ((t.k === 'mix' && t.open) || ((t.k === 'set' || t.k === 'map') && t.weak) ? false : t.k === 'obj' ? seen.includes(t.name) || shapeCrosses(t.name, [...seen, name]) : heldBy(t, structs).every(may));
         return !d.cls && !d.error && !d.fn && !d.own && d.fields.every(([, t]) => may(t));
     };
     const boxedKind = (t: EirType): unknown => (t.k === 'mix' ? fieldKind(t) : { m: [fieldKind(t)] });
@@ -438,15 +438,26 @@ ${boxed.length > 0 || throws || hasBufs || hasTables || hasMix ? OBJECT_HELPERS 
 ${hasBufs ? bufHelpers(name) : ''}
 ${hasMix ? MIX_HELPERS : ''}
 ${hasTables ? TABLE_HELPERS : ''}
-${throwsValues ? ERROR_HELPERS : throws ? 'const __estella_error_taken = () => undefined;' : ''}
+${throwsValues ? errorHelpers([...structs.values()].find((d) => d.error)) : throws ? 'const __estella_error_taken = () => undefined;' : ''}
 ${boxed.length > 0 ? `const __estella_shapes = ${JSON.stringify(shapes)};` : ''}
 
 ${functions.join('\n\n')}
 `;
 }
 
+/** The fields of the module's own errors that cross, numbers, booleans and strings, each by its place in the shape. */
+function errorFields(error: StructDef | undefined): (readonly [string, string, number])[] {
+    return (error?.errors ? error.fields : []).flatMap(([n, t], k): (readonly [string, string, number])[] => {
+        const kind = t.k === 'f64' ? 'n' : t.k === 'bool' ? 'b' : t.k === 'string' ? 's' : null;
+        return kind && k > 3 && !n.startsWith('#') ? [[n, kind, k]] : [];
+    });
+}
+
 /** The wrapper's half of what the module throws of its own. */
-const ERROR_HELPERS = `const __estella_thrown_at = __estella_wasm.malloc(8) >>> 0;
+const errorHelpers = (error: StructDef | undefined): string => `/** The module's own classes of error, as they are exported, by number from 1; and their fields. */
+const __estella_errors = ${JSON.stringify([null, ...(error?.errors ?? [])])};
+const __estella_error_fields = ${JSON.stringify(errorFields(error))};
+const __estella_thrown_at = __estella_wasm.malloc(8) >>> 0;
 
 /** What the module threw, as JS has it: an Error of its class, or the value. */
 function __estella_error_taken() {
@@ -460,6 +471,16 @@ function __estella_error_taken() {
         out = new globalThis[__estella_text_read(cls)](__estella_text_read(message));
         const named = __estella_text_read(name);
         if (out.name !== named) out.name = named;
+        const kind = __estella_errors.length > 1 ? __estella_num_get(lo + 40) : 0;
+        if (kind > 0) {
+            // One of a class nothing outside can name is the library's error it extends.
+            if (__estella_errors[kind]) Object.setPrototypeOf(out, __estella_js[__estella_errors[kind]].prototype);
+            for (const [n, k, j] of __estella_error_fields) {
+                const slot = lo + 16 + 8 * j;
+                const v = k === 'n' ? __estella_num_get(slot) : k === 'b' ? __estella_flag_of(new Int32Array(__estella_wasm.memory.buffer, slot, 1)[0]) : __estella_text_read(new Uint32Array(__estella_wasm.memory.buffer, slot, 1)[0]);
+                if (v !== undefined) out[n] = v;
+            }
+        }
     } else {
         out = tag === 0x7ff9 ? undefined : tag === 0x7ffa ? null : tag === 0x7ffb ? lo === 1 : tag === 0x7ffc ? __estella_text_read(lo)
             : new Float64Array(__estella_wasm.memory.buffer, __estella_thrown_at, 1)[0];

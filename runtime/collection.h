@@ -56,6 +56,9 @@ static void ES_CL_F(own)(void *p, int mode) {
 #endif
     }
     if (mode == 1) return;
+#ifdef ES_CL_WEAK
+    es_weak_drop(&c->h);
+#endif
     if (c->keys) ES_DISCARD(c->keys, (size_t)c->cap * sizeof(ES_CL_KEY));
 #if ES_CL_HAS_VALUE
     if (c->vals) ES_DISCARD(c->vals, (size_t)c->cap * sizeof(ES_CL_VAL));
@@ -70,6 +73,9 @@ static void ES_CL_F(own)(void *p, int mode) {
 #endif
 #endif
 }
+#ifdef ES_CL_WEAK
+static int ES_CL_F(forget)(void *c, void *key);
+#endif
 ES_ALLOC_FN ES_CL *ES_CL_F(new)(void) {
     ES_CL *c = (ES_CL *)es_alloc(sizeof(ES_CL));
     memset(c, 0, sizeof(ES_CL));
@@ -77,6 +83,9 @@ ES_ALLOC_FN ES_CL *ES_CL_F(new)(void) {
     c->h.own = ES_CL_F(own);
 #ifdef ES_CYCLES
     c->h.mark = ES_CYCLIC | ES_KIND(2);
+#endif
+#ifdef ES_CL_WEAK
+    es_weak_add(&c->h, ES_CL_F(forget));
 #endif
     ES_REF_MADE();
     return c;
@@ -160,6 +169,10 @@ static inline int ES_CL_F(delete)(ES_CL *c, ES_CL_KEY k) {
 #endif
     return 1;
 }
+
+#ifdef ES_CL_WEAK
+static int ES_CL_F(forget)(void *c, void *key) { return ES_CL_F(delete)((ES_CL *)c, (es_obj *)key); }
+#endif
 
 /* clear: every entry left empty, as the spec leaves them; a key added after goes after them. */
 static inline void ES_CL_F(clear)(ES_CL *c) {
@@ -252,3 +265,6 @@ static inline void ES_CL_F(add)(ES_CL *c, ES_CL_KEY k) {
 #undef ES_CL_VAL_UNDEF
 #undef ES_CL_VAL_VISIT
 #undef ES_CL_KEY_PLACE
+#ifdef ES_CL_WEAK
+#undef ES_CL_WEAK
+#endif

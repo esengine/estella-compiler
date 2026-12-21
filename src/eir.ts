@@ -76,7 +76,8 @@ export type EirType = (
      * A JS `Set`, held by reference and counted as an array is. `key` is a number or a string; keys are equal by
      * SameValueZero and kept in the order first added (collection.h).
      */
-    | { readonly k: 'set'; readonly key: EirType }
+    /** `weak`: a WeakSet, whose keys are held by what else holds them alone. */
+    | { readonly k: 'set'; readonly key: EirType; readonly weak?: true }
     /**
      * A typed array held by reference: made here, kept in a field or a variable, or returned. Counted; its length
      * never changes. One a function is only handed to read and write is an `array`, and a `const` bound to one of
@@ -92,7 +93,7 @@ export type EirType = (
      * A JS `Map` of number or string keys to any value held here but a Set or a Map; or, a `table`, a plain object of
      * whatever keys it is given (`Record<string, number>`), whose own keys it lists as an object does (`copy`).
      */
-    | { readonly k: 'map'; readonly key: EirType; readonly value: EirType; readonly table?: true }
+    | { readonly k: 'map'; readonly key: EirType; readonly value: EirType; readonly table?: true; readonly weak?: true }
     /**
      * An object a module function holds by reference, as JS holds every
      * object: two names, or a name and an array's element, are one object, and
@@ -225,6 +226,13 @@ export interface StructDef {
      * apart by the id. A call of one is a call of CALL + the shape's name, which calls the function the id says.
      */
     readonly fn?: { readonly params: readonly EirType[]; readonly ret: EirType; readonly envs: readonly FnEnv[] };
+    /**
+     * Of classes that extend one another: all one shape with every field any has, `KIND` the number of the class one is
+     * of. The fields every one of them has.
+     */
+    readonly common?: readonly string[];
+    /** The classes of the module that extend JS's Error, by number from 1: the name each is exported by, or null. */
+    readonly errors?: readonly (string | null)[];
     /** JS's Error, of whichever of its classes `%class` says: only a throw hands one to JS. */
     readonly error?: boolean;
     /** Made for the module's own ends, and no type of the program's: a function's environment, a shared local. */
@@ -324,7 +332,7 @@ export function collKind(t: EirType): string {
     const key = (x: EirType): string => (x.nil ? 'm' : x.k === 'f64' ? 'n' : x.k === 'string' ? 's' : x.k === 'obj' ? 'o' : 'm');
     const value = (x: EirType): string => (x.k === 'list' && nativeElem(x.elem) ? (x.elem.k === 'obj' ? 'L' : x.elem.k === 'string' ? 'S' : 'l')
         : x.k === 'string' ? 's' : x.k === 'obj' ? 'o' : x.k === 'bool' ? 'b' : x.k === 'buf' ? 'B' : x.k === 'f64' ? 'n' : 'm');
-    return t.k === 'set' || t.k === 'map' ? key(t.key) + (t.k === 'map' ? value(t.value) : '') : '';
+    return t.k === 'set' || t.k === 'map' ? (t.weak ? 'w' : key(t.key)) + (t.k === 'map' ? value(t.value) : '') : '';
 }
 
 /** The types a counted value of type `t` holds directly, and so may let go of: elements, keys, values, fields. */
@@ -333,8 +341,8 @@ export function heldBy(t: EirType, structs: ReadonlyMap<string, StructDef>): rea
         case 'list': return [t.elem];
         // One of any type may be any of the module's objects, and through them anything they hold.
         case 'mix': return t.open ? [...t.of, ...[...structs.values()].filter((d) => d.boxed && d.name !== STATE).map((d): EirType => ({ k: 'obj', name: d.name }))] : t.of;
-        case 'set': return [t.key];
-        case 'map': return [t.key, t.value];
+        case 'set': return t.weak ? [] : [t.key];
+        case 'map': return t.weak ? [t.value] : [t.key, t.value];
         case 'obj': {
             const def = structs.get(t.name);
             // A function's own fields are its environment's, whichever that is.
@@ -350,8 +358,8 @@ export function sameType(a: EirType, b: EirType): boolean {
     if ((a.k === 'array' && b.k === 'array') || (a.k === 'buf' && b.k === 'buf')) return a.elem === b.elem;
     if (a.k === 'list' && b.k === 'list') return sameType(a.elem, b.elem);
     if (a.k === 'mix' && b.k === 'mix') return a.open === b.open && a.of.length === b.of.length && a.of.every((t, i) => sameType(t, b.of[i]!));
-    if (a.k === 'set' && b.k === 'set') return sameType(a.key, b.key);
-    if (a.k === 'map' && b.k === 'map') return a.table === b.table && sameType(a.key, b.key) && sameType(a.value, b.value);
+    if (a.k === 'set' && b.k === 'set') return a.weak === b.weak && sameType(a.key, b.key);
+    if (a.k === 'map' && b.k === 'map') return a.table === b.table && a.weak === b.weak && sameType(a.key, b.key) && sameType(a.value, b.value);
     return true;
 }
 
@@ -870,8 +878,8 @@ export function typeName(t: EirType): string {
         case 'struct': return `struct<${t.name}>`;
         case 'string': return 'string';
         case 'list': return `${typeName(t.elem)}[]`;
-        case 'set': return `set<${typeName(t.key)}>`;
-        case 'map': return `${t.table ? 'table' : 'map'}<${typeName(t.key)}, ${typeName(t.value)}>`;
+        case 'set': return `${t.weak ? 'weak ' : ''}set<${typeName(t.key)}>`;
+        case 'map': return `${t.weak ? 'weak ' : ''}${t.table ? 'table' : 'map'}<${typeName(t.key)}, ${typeName(t.value)}>`;
         case 'obj': return `obj<${t.name}>`;
         case 'query': return `query<${t.args.map((a) => (a.mut ? `mut ${a.comp}` : a.comp)).join(', ')}>`;
         default: return t.k;
