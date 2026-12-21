@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { emitModuleC, lowerModule, uninstallEngine, verifyFn } from '../src/index';
+import { test } from '../src/codegen/ctypes';
 import { differential, type Native } from './differential';
 import * as source from './fixtures/conditions';
 
@@ -28,6 +29,16 @@ describe('comparisons under && || !', () => {
     it('every function lowers', () => {
         expect(lowered.diagnostics).toEqual([]);
         for (const f of lowered.fns.values()) expect(verifyFn(f, lowered.fns, lowered.structs), f.name).toEqual([]);
+    });
+
+    it('puts one pair of parentheses round a test, as clang asks of `==`', () => {
+        const c = emitModuleC(lowered.fns, [...lowered.fns.keys()]).source;
+        const tests = [...c.matchAll(/^\s*(?:if|while) \((.*)\) \{$/gm)].map((m) => m[1]!);
+        expect(tests.length).toBeGreaterThan(10);
+        expect(tests.filter((t) => /^\((?:[^()]|\([^()]*\))*\)$/.test(t))).toEqual([]);
+        expect(test('(a) == (b)')).toBe('(a) == (b)');
+        expect(test('((a) == (b))')).toBe('(a) == (b)');
+        expect(test('(((a == 0.0)))')).toBe('a == 0.0');
     });
 
     it('answers as TypeScript does, three ways', () => {

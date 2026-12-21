@@ -10,7 +10,7 @@ import { planLocals } from '../reprs';
 import type { FnFacts } from '../facts';
 import { num } from '../runtime';
 import { BOOL, F64, type EirFn, type Expr, type Stmt } from '../eir';
-import { cName, coerce, cType, decl, isRef, MATH_C, refFns, STORE, structC, WRAPS, zeroOf, fnSignature } from './ctypes';
+import { cName, coerce, cType, decl, isRef, MATH_C, refFns, STORE, structC, test, WRAPS, zeroOf, fnSignature } from './ctypes';
 import { readsOf, storedObjects } from './walk';
 import { seq } from './emitState';
 import { LoopEmitter } from './emitLoops';
@@ -270,7 +270,7 @@ export class FnEmitter extends LoopEmitter {
                     this.releaseTemps(indent);
                     cond = c;
                 }
-                this.line(indent, `if (${cond}) {`);
+                this.line(indent, `if (${test(cond)}) {`);
                 this.stmts(s.then, indent + 1);
                 if (s.otherwise.length > 0) {
                     this.line(indent, '} else {');

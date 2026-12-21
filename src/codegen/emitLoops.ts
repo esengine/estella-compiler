@@ -11,7 +11,7 @@ import type { Region } from '../facts';
 import { GUARD_BOUND } from '../ranges';
 import { num } from '../runtime';
 import { BOOL, F64, type Expr, type Local, type Stmt } from '../eir';
-import { cName, coerce, cType, isRef, refFns } from './ctypes';
+import { cName, coerce, cType, isRef, refFns, test } from './ctypes';
 import { holdsAny } from './walk';
 import { reprIn } from './emitState';
 import { C_TYPE } from '../reprs';
@@ -122,7 +122,7 @@ export abstract class LoopEmitter extends RefEmitter {
                 return;
             }
         }
-        const cond = `while (${coerce(this.expr(s.cond), s.cond.type, BOOL)}) {`;
+        const cond = `while (${test(coerce(this.expr(s.cond), s.cond.type, BOOL))}) {`;
         // The plain copy behind a fast one is written once, as it stands: its
         // statements are where a failed guard lands.
         const room = !this.landings && this.fast.length < 3;

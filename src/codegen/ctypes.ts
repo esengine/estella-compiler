@@ -160,6 +160,27 @@ export function structTypedefs(defs: readonly StructDef[]): string[] {
     return named.length > 0 ? [...named, '', ...out] : out;
 }
 
+/**
+ * `text`, an int, as the test an `if` or a `while` puts its own parentheses round. An expression comes with pairs of its own, and clang warns
+ * of a second round `==` (-Wparentheses-equality): it is how one says an assignment was meant. gcc does not.
+ */
+export function test(text: string): string {
+    let inner = text;
+    while (wrapped(inner)) inner = inner.slice(1, -1);
+    return inner;
+}
+
+/** Whether the first parenthesis of `text` closes at its last character. */
+function wrapped(text: string): boolean {
+    if (!text.startsWith('(')) return false;
+    let depth = 0;
+    for (let i = 0; i < text.length; i++) {
+        if (text[i] === '(') depth++;
+        else if (text[i] === ')' && --depth === 0) return i === text.length - 1;
+    }
+    return false;
+}
+
 /** Convert `text` from one EIR type's representation to another's. */
 export function coerce(text: string, from: EirType, to: EirType): string {
     const a = repr(from);
