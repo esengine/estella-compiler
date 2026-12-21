@@ -9,7 +9,7 @@
  *          only when every call in it does neither (no thread may write what another reads, or leave by a
  *          throw). Each function's own effects, then its callers', to a fixpoint: calls may go around a cycle.
  */
-import { COLL_WRITES, partsOf, STR_RECEIVER_OPS, type EirFn, type Expr, type Stmt } from './eir';
+import { BUF_THROWS, BUF_WRITES, COLL_WRITES, partsOf, STR_RECEIVER_OPS, type EirFn, type Expr, type Stmt } from './eir';
 
 /** The functions of a module that may write memory a caller sees, that may throw, and that do neither. */
 export interface Effects {
@@ -69,6 +69,10 @@ function ownEffects(f: EirFn, strings: boolean): Own {
                 if (e.op === 'set') o.writes = true;
                 break;
             case 'needs': o.throws = true; break;
+            case 'bop':
+                if (BUF_WRITES.has(e.op)) o.writes = true;
+                if (BUF_THROWS.has(e.op)) o.throws = true;
+                break;
             case 'strop':
                 if (strings && STR_RECEIVER_OPS.has(e.op)) o.throws = true;
                 break;
@@ -105,7 +109,7 @@ function walkExpr(e: Expr, visit: (x: Expr) => void): void {
         case 'select': visit(e.cond); visit(e.then); visit(e.otherwise); break;
         case 'index': visit(e.index); break;
         case 'object': e.fields.forEach(([, v]) => visit(v)); break;
-        case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': partsOf(e).forEach(visit); break;
+        case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'bop': partsOf(e).forEach(visit); break;
         case 'call': case 'strop': case 'lop': case 'cop': case 'oop': e.args.forEach(visit); break;
         default: break;
     }

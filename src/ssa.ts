@@ -17,7 +17,7 @@
  *          The analyses read this; the C is still emitted from the EIR.
  */
 import { isRef, STR_RECEIVER_OPS, type ArrayElem, type BinOp, type EirFn, type EirType, type Expr, type MathFn, type Place, type Stmt,
-    type StrOp, type ListOp, type ObjOp, type CollOp, type Nil } from './eir';
+    type StrOp, type ListOp, type ObjOp, type BufOp, type CollOp, type Nil } from './eir';
 
 export type ValueId = number;
 
@@ -41,6 +41,9 @@ export type SsaOp =
     | { readonly op: 'strop'; readonly fn: StrOp; readonly args: readonly ValueId[] }
     | { readonly op: 'lop'; readonly fn: ListOp; readonly args: readonly ValueId[] }
     | { readonly op: 'cop'; readonly fn: CollOp; readonly args: readonly ValueId[] }
+    | { readonly op: 'bop'; readonly fn: BufOp; readonly args: readonly ValueId[] }
+    /** args[0]'s elements, as an array a load and a store take. */
+    | { readonly op: 'view'; readonly args: readonly ValueId[] }
     | { readonly op: 'nil'; readonly which: 1 | 2; readonly args: readonly ValueId[] }
     /** The module's variables' object (eir.ts `state`). */
     | { readonly op: 'state'; readonly args: readonly ValueId[] }
@@ -308,10 +311,15 @@ class Builder {
                 const args = e.args.map((a) => this.expr(a));
                 return this.emit({ op: 'cop', fn: e.op, args }, e.type);
             }
+            case 'bop': {
+                const args = e.args.map((a) => this.expr(a));
+                return this.emit({ op: 'bop', fn: e.op, args }, e.type);
+            }
+            case 'view': return this.emit({ op: 'view', args: [this.expr(e.v)] }, e.type);
             case 'nil': return this.emit({ op: 'nil', which: e.which, args: [] }, e.type);
             case 'seq': this.expr(e.first); return this.expr(e.body);
             case 'state': return this.emit({ op: 'state', args: [] }, e.type);
-            case 'needs': return this.checked(e.v, this.expr(e.v), e.name);
+            case 'needs': return this.checked(e.v, this.expr(e.v), e.name, e.write);
             case 'as': return this.emit({ op: 'as', args: [this.expr(e.v)] }, e.type);
             case 'isnil': return this.emit({ op: 'isnil', which: e.which, args: [this.expr(e.v)] }, e.type);
             case 'nileq': {
@@ -446,7 +454,9 @@ class Builder {
         this.refined = [];
         switch (s.s) {
             // The value first: evaluating it may move on to another block.
-            case 'let': { const v = this.held(s.id, this.expr(s.value)); this.settle(); this.write(s.id, this.cur, v); note(this.writeValues, s, v); break; }
+            case 'let': {
+                const v = this.held(s.id, this.expr(s.value));
+                if (this.values[v]!.type.k === 'array') this.arrays.set(s.id, v); this.settle(); this.write(s.id, this.cur, v); note(this.writeValues, s, v); break; }
             case 'assign':
                 if (s.target.p === 'local') {
                     const v = this.held(s.target.id, this.expr(s.value));

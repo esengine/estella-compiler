@@ -4,10 +4,13 @@
  * @file    codegen/emitRefs.ts
  * @brief   Strings, arrays and objects: each borrowed for the statement, or owned by what receives it.
  */
-import { BOOL, F64, STR_RECEIVER_OPS, type Expr, type Local } from '../eir';
+import { BOOL, F64, STR_RECEIVER_OPS, type ArrayElem, type Expr, type Local } from '../eir';
 import { STATE_C, cField, cName, collC, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
 import { seq } from './emitState';
 import { PlaceEmitter } from './emitPlaces';
+
+/** Each element type's number in the runtime (buf.h). */
+const BUF_KIND: Readonly<Record<ArrayElem, number>> = { f64: 0, f32: 1, i32: 2, u32: 3, i16: 4, u16: 5, i8: 6, u8: 7, u8c: 8 };
 
 export abstract class RefEmitter extends PlaceEmitter {
     /** What a write gives local `l` (emitLoops.ts). */
@@ -58,6 +61,7 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'read': case 'select': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'lop': return this.listOwned(e);
             case 'cop': return this.collOwned(e);
+            case 'bop': return this.bufOwned(e);
             case 'object': return this.objectMade(e);
             // An array or object a field holds, counted once more for the receiver.
             case 'oop': return `${refFns(e.type).retain}(${this.objValue(e)})`;
@@ -89,7 +93,7 @@ export abstract class RefEmitter extends PlaceEmitter {
 
     /** `v`, what `e` reads, thrown for where it is nothing, unless the analysis knows it is something. */
     protected needed(e: Expr & { e: 'needs' }, v: string): string {
-        return this.mayBeUndefined(e.v) ? this.defined(v, e.type, 1, e.name) : v;
+        return this.mayBeUndefined(e.v) ? this.defined(v, e.type, e.write ? 2 : 1, e.name) : v;
     }
 
     /** undefined or null, as a value of its type holds it. */
@@ -241,6 +245,60 @@ export abstract class RefEmitter extends PlaceEmitter {
                 // An array is itself: said so, as C warns of a comparison with itself.
                 case 'same': return a[0] === a[1] ? `((void)${a[0]}, 1)` : `(${a[0]} == ${a[1]})`;
                 default: throw new Error(`codegen: list.${e.op} makes an array`);
+            }
+        })();
+        return seq(pre, body);
+    }
+
+    /** A held typed array's operation's arguments in order: arrays borrowed, numbers as doubles. */
+    protected bufArgs(e: Expr & { e: 'bop' }): { pre: string[]; vals: string[] } {
+        return this.ordered(e.args, (c, x) => (isRef(x.type) ? c : coerce(c, x.type, F64)), true);
+    }
+
+    /** Where `test` does not hold, a RangeError, its kind in es_thrown. */
+    private ranged(test: string, kind: 5 | 6): string {
+        return `if (!${test}) { es_throw(${kind}, 0u); goto ${this.throwTo()}; }`;
+    }
+
+    /** One that answers a typed array, as its receiver owns it. */
+    protected bufOwned(e: Expr & { e: 'bop' }): string {
+        const { pre, vals: a } = this.bufArgs(e);
+        const k = BUF_KIND[(e.type as { elem: ArrayElem }).elem];
+        const end = (at: number): string => `${a[at] ?? '0.0'}, ${a.length > at + 1 ? 1 : 0}, ${a[at + 1] ?? '0.0'}`;
+        const body = ((): string => {
+            switch (e.op) {
+                case 'make': { const n = this.temp('n'); return `({ double ${n} = ${a[0]}; ${this.ranged(`es_buf_ok(${n})`, 5)} es_buf_new(${k}, ${n}); })`; }
+                case 'copy': {
+                    const from = e.args[0]!.type;
+                    return from.k === 'buf' ? `es_buf_copy(${k}, ${BUF_KIND[from.elem]}, ${a[0]})` : `es_buf_of_list(${k}, ${a[0]})`;
+                }
+                case 'fill': return `es_buf_retain(es_buf_fill(${k}, ${a[0]}, ${a[1]}, ${end(2)}))`;
+                case 'slice': return `es_buf_slice(${k}, ${a[0]}, ${end(1)})`;
+                case 'subarray': return `es_buf_sub(${k}, ${a[0]}, ${end(1)})`;
+                default: throw new Error(`codegen: buf.${e.op} makes no typed array`);
+            }
+        })();
+        return seq(pre, body);
+    }
+
+    /** One that answers a number, a boolean or nothing. */
+    protected bufValue(e: Expr & { e: 'bop' }): string {
+        const { pre, vals: a } = this.bufArgs(e);
+        const { elem } = e.args[0]!.type as { elem: ArrayElem };
+        const body = ((): string => {
+            switch (e.op) {
+                case 'get': return `es_b${e.type.nil ? 'nil' : 'get'}_${elem}(${a[0]}, ${a[1]})`;
+                case 'set': return `es_bset_${elem}(${a.join(', ')})`;
+                case 'length': return `es_i2d(${a[0]}->len)`;
+                case 'same': return a[0] === a[1] ? `((void)${a[0]}, 1)` : `(${a[0]} == ${a[1]})`;
+                case 'setAll': {
+                    const from = e.args[1]!.type;
+                    const [b, src, at] = [this.temp('o'), this.temp('w'), this.temp('n')];
+                    const fits = this.ranged(`es_buf_fits(${b}, ${src}->len, ${at})`, 6);
+                    return `({ es_buf *${b} = ${a[0]}; ${cType(from)}${src} = ${a[1]}; double ${at} = ${a[2]}; ${fits} `
+                        + `${from.k === 'buf' ? `es_buf_set(${BUF_KIND[elem]}, ${b}, ${BUF_KIND[from.elem]}, ${src}, ${at})` : `es_buf_set_list(${BUF_KIND[elem]}, ${b}, ${src}, ${at})`}; })`;
+                }
+                default: throw new Error(`codegen: buf.${e.op} answers a typed array`);
             }
         })();
         return seq(pre, body);

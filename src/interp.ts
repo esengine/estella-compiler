@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { START, STR_RECEIVER_OPS, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { CTOR_OF, START, STR_RECEIVER_OPS, type ArrayElem, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -158,6 +158,25 @@ export class EirColl {
     }
 }
 
+/** A held typed array's operation, as JS's own does it. */
+export function bufOp(op: BufOp, a: readonly unknown[], type: EirType): unknown {
+    const b = a[0] as Float64Array;
+    const n = (i: number): number => a[i] as number;
+    const rest = a.slice(1) as [number, number];
+    const make = (from: unknown): unknown => new (globalThis as unknown as Record<string, new (x: unknown) => unknown>)[CTOR_OF[(type as { elem: ArrayElem }).elem]]!(from);
+    switch (op) {
+        case 'make': case 'copy': return make(a[0]);
+        case 'get': { const v = b[n(1)]; return v === undefined && !type.nil ? NaN : v; }
+        case 'set': b[n(1)] = n(2); return undefined;
+        case 'length': return b.length;
+        case 'setAll': b.set(a[1] as ArrayLike<number>, n(2)); return undefined;
+        case 'fill': return b.fill(...(a.slice(1) as [number, number, number]));
+        case 'slice': return b.slice(...rest);
+        case 'subarray': return b.subarray(...rest);
+        case 'same': return a[0] === a[1];
+    }
+}
+
 /** A Set's or a Map's operation on the interpreter's own (EirColl); exported for the SSA's interpreter in the tests. */
 export function collOp(op: CollOp, a: readonly unknown[], number: boolean): unknown {
     const c = a[0] as EirColl;
@@ -201,12 +220,14 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         }
         case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
         case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
+        case 'bop': return bufOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type) as number;
+        case 'view': return evalExpr(e.v, frame, fns, host, owners);
         case 'nil': return (e.which === 1 ? undefined : null) as unknown as number;
         case 'seq': evalExpr(e.first, frame, fns, host, owners); return evalExpr(e.body, frame, fns, host, owners);
         case 'state': return stateOf(fns) as unknown as number;
         case 'needs': {
             const v = evalExpr(e.v, frame, fns, host, owners) as unknown;
-            if (v === undefined || v === null) throw new TypeError(`Cannot read properties of ${String(v)} (reading '${e.name}')`);
+            if (v === undefined || v === null) throw new TypeError(e.write ? `Cannot set properties of ${String(v)} (setting '${e.name}')` : `Cannot read properties of ${String(v)} (reading '${e.name}')`);
             return v as number;
         }
         case 'as': {

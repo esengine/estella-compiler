@@ -89,7 +89,8 @@ describe('a module of plain functions, with no engine installed', () => {
     });
 
     it('refuses comparing two values that may both be a read from outside an array', () => {
-        // JS has undefined === undefined; compiled, both are NaN, which equals nothing.
+        // JS has undefined === undefined; compiled, both are NaN, which equals nothing. Held by a const of the function's
+        // own (`self`) it is told from NaN instead: fixtures/bufs.ts selfSame answers as JS.
         const dir = mkdtempSync(join(tmpdir(), 'estella-module-'));
         const file = join(dir, 'undefined.ts');
         writeFileSync(file, [
@@ -108,9 +109,9 @@ describe('a module of plain functions, with no engine installed', () => {
             'export function checked(a: Float64Array, i: number): boolean { const v = a[i]; return v < 10 ? v === a[0] : false; }',
         ].join('\n'));
         const r = lowerModule([file]);
-        expect(r.exports).toEqual(['oneSide', 'numbers', 'checked']);
+        expect(r.exports).toEqual(['self', 'oneSide', 'numbers', 'checked']);
         expect(r.diagnostics.map((d) => d.message.split(':')[0]).sort())
-            .toEqual(['passes', 'self', 'viaCall', 'viaChoice', 'viaField']);
+            .toEqual(['passes', 'viaCall', 'viaChoice', 'viaField']);
     });
 
     it('writes an element back through its own conversion', () => {

@@ -8,7 +8,7 @@
  *          their runtime from one answer, so a value one of them can hold the other can too.
  */
 import {
-    allocRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
+    allocRuntime, bufRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
     stringListRuntime, stringRuntime, type CollKey, type CollVal,
 } from '../runtime';
 import type { EirFn, StructDef } from '../eir';
@@ -22,6 +22,8 @@ export interface RefParts {
     readonly stringLists: boolean;
     /** A string may be undefined or null: an array of them lacks one, or a type says so. A method of one may throw. */
     readonly nilStrings: boolean;
+    /** Typed arrays held by reference. */
+    readonly bufs: boolean;
     /** Each kind of Set (`n`, `s`) and Map (`nn`, `so`, ...) held: a key, then a Map's value. */
     readonly collections: readonly string[];
 }
@@ -38,6 +40,7 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
         objectLists,
         stringLists: shown.includes('"k":"list","elem":{"k":"string"'),
         nilStrings: shown.includes('"k":"list","elem":{"k":"string"') || shown.includes('"k":"string","nil"'),
+        bufs: shown.includes('"k":"buf"'),
         collections: collectionsIn(shown),
     };
 }
@@ -53,12 +56,12 @@ function collectionsIn(shown: string): string[] {
 
 /** Whether the module holds any counted value, and so the state and runtime they need. */
 export function counted(p: RefParts): boolean {
-    return p.strings || p.lists || p.objects || p.collections.length > 0;
+    return p.strings || p.lists || p.objects || p.bufs || p.collections.length > 0;
 }
 
 /** Whether a function of the module may throw: an object's field, or a method of a string an array may lack. */
 export function mayThrow(p: RefParts): boolean {
-    return p.objects || p.nilStrings;
+    return p.objects || p.nilStrings || p.bufs;
 }
 
 /** The runtime C for those parts, in the order each needs the one before. */
@@ -70,6 +73,7 @@ export function refRuntimeOf(p: RefParts): string {
         mayThrow(p) ? objectRuntime() : '',
         p.objectLists ? objectListRuntime() : '',
         p.stringLists ? stringListRuntime() : '',
+        p.bufs ? bufRuntime(p.lists) : '',
         p.collections.length > 0 ? collectionKeysRuntime() : '',
         ...p.collections.map((c) => collectionRuntime(c[0] as CollKey, (c[1] ?? null) as CollVal | null)),
     ].join('');

@@ -450,7 +450,7 @@ class Generator {
 
     block(sc: Scope, n: number): string[] {
         const out: string[] = [];
-        const inner: Scope = { ...sc, reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites],
+        const inner: Scope = { ...sc, arrays: [...sc.arrays], reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites],
             lists: [...sc.lists], listWrites: [...sc.listWrites],
             objs: [...sc.objs], objWrites: [...sc.objWrites], items: [...sc.items], itemWrites: [...sc.itemWrites],
             bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words], sets: [...sc.sets], maps: [...sc.maps], nils: [...sc.nils], nilPts: [...sc.nilPts] };
@@ -563,7 +563,7 @@ class Generator {
 
     /** The declarations of the program's module variables, and their names by what they hold. */
     readonly declared: string[] = [];
-    private readonly held = { nums: [] as string[], nils: [] as string[], lists: [] as string[], pts: [] as string[], accs: [] as string[] };
+    private readonly held = { bufs: [] as string[], trios: [] as string[], nums: [] as string[], nils: [] as string[], lists: [] as string[], pts: [] as string[], accs: [] as string[] };
 
     /** The module's variables, some of each kind; written first, so every function may use them. */
     private declare(): void {
@@ -572,6 +572,10 @@ class Generator {
         add(this.held.nums, (n) => `let ${n} = ${this.pick(LITERALS)};`);
         add(this.held.nums, (n) => `let ${n} = ${this.held.nums[0]} * 2;`);
         add(this.held.accs, (n) => `let ${n} = new Acc(${this.pick(LITERALS)});`);
+        const type = this.pick(ARRAYS);
+        add(this.held.bufs, (n) => `let ${n} = new ${type}(${Math.floor(this.r() * 7)});`);
+        this.arrayTypes.set(this.held.bufs[0]!, type);
+        add(this.held.trios, (n) => `let ${n}: [number, number, boolean] = [${this.pick(LITERALS)}, ${this.pick(LITERALS)}, false];`);
         if (this.nothing) add(this.held.nils, (n) => `let ${n} = null as number | null | undefined;`);
         if (this.arrays) add(this.held.lists, (n) => `let ${n}: number[] = [1, ${this.pick(LITERALS)}];`);
         if (this.objects) add(this.held.pts, (n) => `let ${n}: Pt | null | undefined = ${this.chance(0.5) ? 'null' : '{ x: 1, y: 2, on: false }'};`);
@@ -584,6 +588,19 @@ class Generator {
 
     /** A number out of an assignment, an increment, or an object of a class. */
     private stateNumber(sc: Scope, depth: number): string {
+        if (this.chance(0.4)) {
+            const b = this.held.bufs[0]!, t = this.held.trios[0]!;
+            switch (this.pick(['get', 'len', 'trio', 'on', 'put', 'sub', 'made', 'dyn'])) {
+                case 'get': return `(${b}[${this.index(sc)}]! * 1)`;
+                case 'len': return `${b}.length`;
+                case 'trio': return this.pick([`${t}[0]`, `${t}[1]`, `(${t}[0] += ${this.known(sc, depth + 1)})`, `${t}[1]++`]);
+                case 'on': return `(${t}[2] ? 1 : 0)`;
+                case 'put': return `(${b}[${this.index(sc)}] = ${this.expr(sc, depth + 1)})`;
+                case 'sub': return `${b}.subarray(${this.index(sc)}, ${this.index(sc)}).length`;
+                case 'dyn': return `([${this.known(sc, depth + 1)}, ${this.known(sc, depth + 1)}] as [number, number])[${this.pick([0, 1])}]`;
+                default: return `(new ${this.pick(ARRAYS)}([${this.known(sc, depth + 1)}, 3])[${this.pick([0, 1, 2])}]! | 0)`;
+            }
+        }
         const acc = this.chance(0.7) ? this.pick(this.held.accs) : `new Acc(${this.known(sc, depth + 1)})`;
         if (sc.writes.length > 0 && this.chance(0.5)) {
             const v = this.pick(sc.writes);
@@ -599,6 +616,37 @@ class Generator {
     }
 
     private stateStmt(sc: Scope): string[] {
+        if (this.chance(0.45)) {
+            const b = this.held.bufs[0]!, t = this.held.trios[0]!;
+            switch (this.pick(['make', 'local', 'local', 'fill', 'store', 'apart', 'trio', 'swap', 'alias'])) {
+                case 'make': return [`if (${b}.length < 9) ${b}.fill(${this.known(sc, 1)}, ${this.index(sc)});`];
+                case 'local': {
+                    const a = this.fresh('a');
+                    const type = this.pick(ARRAYS);
+                    const line = `const ${a} = new ${type}((${this.known(sc, 1)} | 0) & 7);`;
+                    sc.arrays.push(a);
+                    this.arrayTypes.set(a, type);
+                    return [line];
+                }
+                case 'fill': return [`${b}.set([${this.known(sc, 1)}]${`.slice(${b}.length > 0 ? 0 : 1)`});`];
+                case 'store': return [`${b}[${this.index(sc)}] ${this.pick(['=', '+=', '*='])} ${this.expr(sc, 1)};`];
+                case 'apart': {
+                    const [x, y] = [this.fresh('v'), this.fresh('v')];
+                    const line = `let [${x}, ${y}] = [${this.known(sc, 1)}, ${this.known(sc, 1)}] as [number, number];`;
+                    sc.reads.push(x, y);
+                    sc.writes.push(x, y);
+                    return [line];
+                }
+                case 'trio': return [`${t} = [${this.known(sc, 1)}, ${t}[0], ${this.cond(sc, 1)}];`];
+                case 'swap': return sc.writes.length > 1 ? (() => { const x = this.pick(sc.writes), y = this.pick(sc.writes); return x === y ? [`${x} = 1 * ${y};`] : [`[${x}, ${y}] = [1 * ${y}, ${this.known(sc, 1)}];`]; })() : [`${t}[1] -= 1;`];
+                default: {
+                    const a = this.fresh('a');
+                    sc.arrays.push(a);
+                    this.arrayTypes.set(a, this.arrayTypes.get(b)!);
+                    return [`const ${a} = ${b};`];
+                }
+            }
+        }
         const acc = this.pick(this.held.accs);
         switch (this.pick(['value', 'new', 'add', 'local', 'last', 'cap'])) {
             case 'value': return [`${acc}.value = ${this.known(sc, 0)};`];
@@ -775,7 +823,7 @@ class Generator {
         const types = arrays.map(() => this.pick(ARRAYS));
         arrays.forEach((a, k) => this.arrayTypes.set(a, types[k]!));
         this.hasLoop = false;
-        const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays, texts: [...texts], textWrites: [], lists: [...lists], listWrites: [],
+        const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays: [...arrays], texts: [...texts], textWrites: [], lists: [...lists], listWrites: [],
             objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], words: [...words],
             sets: [], maps: [], walking: [], nils: [], nilPts: [], loop: null, depth: 0 };
         for (const b of bags) this.holdBag(sc, b);

@@ -14,7 +14,7 @@
  *          and what a wrapper leaves to JS decides which may be compiled at all (build.ts).
  */
 import ts from 'typescript';
-import { START } from './eir';
+import { ARRAY_CTORS, START } from './eir';
 
 /** One function the language layer compiles: a function, or a class's method, accessor or constructor. */
 export interface Entry {
@@ -197,6 +197,52 @@ export class ModuleNames {
         return { decl, symbol, why };
     }
 
+    private keeping: Set<ts.ParameterDeclaration> | null = null;
+
+    /**
+     * Whether `p`, a typed array, is used as a value and not only for its elements and length: kept, returned, given
+     * a method's name, or handed to a function that does. One that is not is a pointer and a length in C.
+     */
+    keeps(p: ts.ParameterDeclaration): boolean {
+        if (!this.keeping) {
+            const kept = this.keeping = new Set<ts.ParameterDeclaration>();
+            const handed: { readonly from: ts.ParameterDeclaration; readonly to: ts.ParameterDeclaration }[] = [];
+            const params = new Map<ts.Node, ts.ParameterDeclaration>();
+            for (const e of this.entries) for (const q of e.params) if (ts.isIdentifier(q.name)) params.set(q, q);
+            const visit = (n: ts.Node): void => {
+                if (ts.isIdentifier(n) && !isDeclaredName(n)) {
+                    const q = this.declared(n, params);
+                    if (q) this.use(n, q, kept, handed);
+                }
+                ts.forEachChild(n, visit);
+            };
+            for (const e of this.entries) { if (e.body) visit(e.body); for (const q of e.params) if (q.initializer) visit(q.initializer); }
+            for (let more = true; more;) {
+                more = false;
+                for (const { from, to } of handed) if (kept.has(to) && !kept.has(from)) { kept.add(from); more = true; }
+            }
+        }
+        return this.keeping.has(p);
+    }
+
+    private use(n: ts.Identifier, q: ts.ParameterDeclaration, kept: Set<ts.ParameterDeclaration>,
+        handed: { readonly from: ts.ParameterDeclaration; readonly to: ts.ParameterDeclaration }[]): void {
+        let at: ts.Node = n;
+        while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+        const p = at.parent;
+        if (ts.isElementAccessExpression(p) && p.expression === at) return;
+        if (ts.isPropertyAccessExpression(p) && p.name.text === 'length') return;
+        if (ts.isForOfStatement(p) && p.expression === at) return;
+        if (ts.isCallExpression(p) || ts.isNewExpression(p)) {
+            const i = p.arguments?.indexOf(at as ts.Expression) ?? -1;
+            const callee = ts.isPropertyAccessExpression(p.expression) ? p.expression.name : p.expression;
+            const to = i < 0 ? undefined : (ts.isNewExpression(p) ? this.maker(callee as ts.Expression) : this.entry(callee))?.params[i];
+            // One declared a typed array by name; any other holds what it is given.
+            if (to && ts.isIdentifier(to.name) && !to.questionToken && !to.initializer && to.type && isTypedArrayName(to.type)) { handed.push({ from: q, to }); return; }
+        }
+        kept.add(q);
+    }
+
     private links: Map<string, Set<string>> | null = null;
 
     /**
@@ -273,6 +319,11 @@ function isFunction(e: ts.Expression): e is ts.ArrowFunction | ts.FunctionExpres
 
 export function memberText(name: ts.PropertyName | ts.MemberName): string {
     return ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) ? name.text : '?';
+}
+
+/** `Float32Array`, as a type written. */
+function isTypedArrayName(t: ts.TypeNode): boolean {
+    return ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName) && Object.hasOwn(ARRAY_CTORS, t.typeName.text);
 }
 
 /** Whether `n` is the name of what its parent declares, rather than a use of one. */

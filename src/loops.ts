@@ -88,7 +88,7 @@ export function written(list: readonly Stmt[], out = new Set<number>()): Set<num
 export function invariant(e: Expr, changed: ReadonlySet<number>): boolean {
     switch (e.e) {
         case 'const': return true;
-        case 'len': return e.arr.p === 'local';
+        case 'len': return e.arr.p === 'local' && !changed.has(e.arr.id);
         case 'read': return e.place.p === 'local' && !changed.has(e.place.id) && e.type.k === 'f64';
         case 'neg': return invariant(e.v, changed);
         case 'bin': return ['+', '-', '*', '/'].includes(e.op) && invariant(e.l, changed) && invariant(e.r, changed);
@@ -100,10 +100,12 @@ export function invariant(e: Expr, changed: ReadonlySet<number>): boolean {
 /** Every array access in `list` indexed by `v + c`, as array local -> the range of c. */
 function uses(list: readonly Stmt[], v: number, ignore: (index: Expr) => boolean): Map<number, { min: number; max: number }> {
     const out = new Map<number, { min: number; max: number }>();
+    // An array bound in the body is another each pass: the entry test knows none of them.
+    const bound = written(list);
     const note = (arr: Place, index: Expr): void => {
         if (ignore(index)) return;
         const c = offsetOf(index, v);
-        if (c === null || arr.p !== 'local') return;
+        if (c === null || arr.p !== 'local' || bound.has(arr.id)) return;
         const r = out.get(arr.id);
         out.set(arr.id, r ? { min: Math.min(r.min, c), max: Math.max(r.max, c) } : { min: c, max: c });
     };
@@ -113,7 +115,7 @@ function uses(list: readonly Stmt[], v: number, ignore: (index: Expr) => boolean
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': partsOf(e).forEach(expr); break;
+            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'bop': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': e.args.forEach(expr); break;
             case 'object': e.fields.forEach(([, f]) => expr(f)); break;
             default: break;

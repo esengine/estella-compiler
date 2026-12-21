@@ -138,6 +138,15 @@ export function collectionRuntime(key: CollKey, value: CollVal | null): string {
     ].join('\n');
 }
 
+/** Typed arrays held by reference, and what fills one from an array of numbers where the module has those. */
+export const bufRuntime = (lists: boolean): string => RUNTIME['buf.h'] + (lists ? RUNTIME['buf_list.h'] : '');
+export const BUF_EXPORTS = RUNTIME['buf_exports.h'];
+export const BUF_DECLS = `ES_EXPORT es_buf *es_buf_make(uint32_t k, uint32_t n);
+ES_EXPORT void *es_buf_data(es_buf *b);
+ES_EXPORT uint32_t es_buf_length(es_buf *b);
+ES_EXPORT es_buf *es_buf_owner(es_buf *b);
+ES_EXPORT void es_buf_drop(es_buf *b);`;
+
 export const STRING_EXPORTS = RUNTIME['string_exports.h'];
 export const LIST_EXPORTS = RUNTIME['list_exports.h'];
 export const OBJECT_LIST_EXPORTS = writtenFor(OBJECTS, 'reflist_exports.h');

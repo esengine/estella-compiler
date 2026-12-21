@@ -27,6 +27,7 @@ export class FnEmitter extends LoopEmitter {
         if (e.e === 'lop') return this.listValue(e);
         if (e.e === 'cop') return this.collValue(e);
         if (e.e === 'oop') return this.objValue(e);
+        if (e.e === 'bop') return this.bufValue(e);
         switch (e.e) {
             case 'const':
                 return typeof e.value === 'boolean' ? (e.value ? '1' : '0') : num(e.value);
@@ -70,6 +71,7 @@ export class FnEmitter extends LoopEmitter {
             }
             case 'nil': return this.nothing(e);
             case 'seq': return `((void)${this.expr(e.first)}, ${this.expr(e.body)})`;
+            case 'view': throw new Error('codegen: a view that is no local\'s value nor a call\'s argument');
             case 'state': return `(&${STATE_C})`;
             case 'needs': return this.needed(e, this.expr(e.v));
             case 'as': return this.retyped(e);
@@ -138,6 +140,11 @@ export class FnEmitter extends LoopEmitter {
         switch (s.s) {
             case 'let': {
                 const l = this.local(s.id);
+                if (s.value.e === 'view') {
+                    const v = this.strBorrow(s.value.v);
+                    this.line(indent, `${cName(l)} = (${cType(l.type)})(${v})->data; ${cName(l)}_len = (${v})->len;`);
+                    break;
+                }
                 if (this.rawOf(l.id) !== undefined && s.value.e === 'index') {
                     this.line(indent, `${cName(l)} = ${this.rawRead(s.value)};`);
                     break;

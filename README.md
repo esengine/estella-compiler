@@ -111,8 +111,18 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   TypeError. `a + b` where neither side is surely a string (a number, or a
   string that may be undefined) is refused: JS adds those as numbers. A module
   without arrays of strings tests no string for it;
+- **Tuples and patterns**: `[number, string]` and the like, each element of its
+  own type and there: held as an object of as many fields, an array again to JS.
+  `const [a, , b] = t`, `{ x, y: z = 1 }`, a parameter written as a pattern,
+  `[x, y] = [y, x]`, `[...t, 1]`. An element written, and one read of a tuple of
+  several types, is at an index known in the source;
+- **Typed arrays as values**: `new Float32Array(n)`, of an array or another typed
+  array, kept in a field or a variable, returned, `set`, `fill`, `slice`,
+  `subarray` (which shares its elements) and `for...of`. A parameter only read and
+  written stays a pointer and a length; a `const` of one is read as fast. A length
+  or an offset that is none throws a RangeError. Not a view of an `ArrayBuffer`;
 - **Module variables**: `let` and `const` at the top of a file, of any type held
-  here but a typed array, read and written by functions; each is given its first
+  here, read and written by functions; each is given its first
   value before the first call that needs one. `es_module_end()` puts them back
   and lets go of what they held. One that code run as the module loads may touch
   is refused. In a wasm build they are apart from the JS module's, so the
@@ -271,6 +281,7 @@ pnpm typecheck
 - `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), half of them with strings and some with arrays of numbers or of objects, every function run the three ways, no string or array left alive; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more (a round costs one C build, so 200 functions in one is far quicker than eight of 25);
 - `text.test.ts` — strings, the three ways by code unit over inputs with surrogate pairs, lone halves and CJK, with no string left alive (`-DES_REF_COUNT`), and `String(x)` digit for digit over every power of two, random doubles and the ties where printf's rounding does not read back;
 - `lists.test.ts` — `number[]`, the three ways element by element with holes and keys that are not indices, no array left alive, and the refusals;
+- `tuples.test.ts`, `bufs.test.ts` — tuples and patterns, and typed arrays held by reference, the three ways;
 - `classes.test.ts` — module variables and classes through a sequence of calls, the three ways;
 - `nil.test.ts` — undefined and null in every kind of value, the three ways;
 - `words.test.ts` — `string[]`, the three ways with undefined joined, compared, searched for and its methods throwing;

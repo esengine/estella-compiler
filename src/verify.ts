@@ -180,6 +180,27 @@ class Verifier {
                 if (!sameType(e.type, gives) && !absent) this.fail(`list.${e.op} declared ${typeName(e.type)}`);
                 return e.type;
             }
+            case 'view': {
+                const t = this.exprType(e.v);
+                if (t && (t.k !== 'buf' || t.nil || e.type.k !== 'array' || t.elem !== e.type.elem)) this.fail(`a view of a ${typeName(t)} declared ${typeName(e.type)}`);
+                return e.type;
+            }
+            case 'bop': {
+                const ts = e.args.map((a) => this.exprType(a));
+                const buf = e.op === 'make' || e.op === 'copy' ? e.type : ts[0];
+                if (!buf || buf.k !== 'buf' || (buf.nil && e.op !== 'same')) { this.fail(`buf.${e.op} on a ${buf ? typeName(buf) : '?'}`); return e.type; }
+                const from = e.op === 'copy' ? 0 : e.op === 'setAll' ? 1 : -1;
+                ts.forEach((t, k) => {
+                    if (!t) return;
+                    const ok = k === from ? t.k === 'buf' || (t.k === 'list' && t.elem.k === 'f64') : e.op === 'same' || (k === 0 && e.op !== 'make') ? t.k === 'buf' : t.k === 'f64';
+                    if (!ok || (t.nil && e.op !== 'same')) this.fail(`buf.${e.op} given a ${typeName(t)}`);
+                });
+                const [lo, hi] = { make: [1, 1], copy: [1, 1], get: [2, 2], set: [3, 3], length: [1, 1], setAll: [3, 3], fill: [2, 4], slice: [1, 3], subarray: [1, 3], same: [2, 2] }[e.op] as [number, number];
+                if (e.args.length < lo || e.args.length > hi) this.fail(`buf.${e.op} with ${e.args.length} arguments`);
+                const gives: EirType = e.op === 'length' || e.op === 'get' ? F64 : e.op === 'set' || e.op === 'setAll' ? { k: 'void' } : e.op === 'same' ? { k: 'bool' } : buf;
+                if (!sameType(withNil(e.type, 0), gives) || (e.type.nil && e.op !== 'get')) this.fail(`buf.${e.op} declared ${typeName(e.type)}`);
+                return e.type;
+            }
             case 'cop': {
                 const ts = e.args.map((a) => this.exprType(a));
                 const coll = e.op === 'make' ? e.type : ts[0];
@@ -379,7 +400,7 @@ class Verifier {
                 break;
             }
             case 'do': {
-                if (s.value.e !== 'call' && s.value.e !== 'lop' && s.value.e !== 'cop' && !(s.value.e === 'oop' && s.value.op === 'set')) this.fail('only a call, an array or collection operation or a field written is made for what it does');
+                if (s.value.e !== 'call' && s.value.e !== 'lop' && s.value.e !== 'cop' && s.value.e !== 'bop' && !(s.value.e === 'oop' && s.value.op === 'set')) this.fail('only a call, an array or collection operation or a field written is made for what it does');
                 this.exprType(s.value);
                 break;
             }
@@ -548,7 +569,7 @@ export function verifyFn(
     const v = new Verifier({ name: fn.name, params: fn.params, locals: fn.locals, body: fn.body }, new Map(), fns, fn.ret, structs);
     for (const p of fn.params) {
         if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct' && p.type.k !== 'string' && p.type.k !== 'list' && p.type.k !== 'obj'
-            && p.type.k !== 'set' && p.type.k !== 'map') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
+            && p.type.k !== 'set' && p.type.k !== 'map' && p.type.k !== 'buf') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
     }
     for (const s of fn.body) v.stmt(s);
     return v.errors;

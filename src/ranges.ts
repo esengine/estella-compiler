@@ -16,7 +16,7 @@
  *          moved one double outward. tests/ranges.test.ts checks each value a
  *          run of random programs makes against what this says it can be.
  */
-import type { BinOp, EirType, MathFn } from './eir';
+import type { ArrayElem, BinOp, EirType, MathFn } from './eir';
 import type { SsaFn, SsaInst, ValueId } from './ssa';
 
 export interface Range {
@@ -439,6 +439,12 @@ export function analyzeRanges(
                 if (i.fn === 'push') return interval(0, 4294967295);
                 if (i.fn === 'indexOf') return interval(-1, 4294967294);
                 return NONE;
+            case 'view': return NONE;
+            case 'bop': {
+                if (i.fn === 'length') return { ...NONE, lo: 0, hi: 4294967295 };
+                const elem = (f.values[i.args[0]!]?.type as { elem?: ArrayElem } | undefined)?.elem;
+                return i.fn === 'get' && elem ? { ...LOADS[elem]!, nan: true, undef: true } : NONE;
+            }
             case 'cop':
                 // A key it lacks gets undefined; a stored key or value never is one (undefinedList refuses that).
                 if (i.fn === 'get') return i.type.k === 'f64' ? { ...TOP, undef: true } : mayBeUndefined(i.type) ? { ...NONE, undef: true } : NONE;
@@ -671,6 +677,11 @@ export function undefinedList(f: SsaFn, r: Ranges): string | null {
             }
             continue;
         }
+        // Left out, an end is the length; undefined is too, where NaN is 0.
+        if (inst.op === 'bop' && (inst.fn === 'slice' || inst.fn === 'subarray' || inst.fn === 'fill')) {
+            const end = inst.args[inst.fn === 'fill' ? 3 : 2];
+            if (end !== undefined && gone(r.of(end))) return `gives ${inst.fn} an end that may be undefined (JS: no end)`;
+        }
         if (inst.op !== 'lop') continue;
         // An array of strings or objects holds undefined as itself: only an array of numbers conflates it with NaN.
         const list = inst.fn === 'make' ? inst.type : f.values[inst.args[0]!]!.type;
@@ -732,14 +743,14 @@ export function mistakenPlain(f: SsaFn, r: Ranges): string | null {
             case 'as':
                 if (inst.type.nil && number(v(0)) && gone(r.of(inst.args[0]!))) return 'takes a value that may be undefined, though its type says not, as one that may';
                 // An array, a Set or a Map has no throwing read here: what is read as one must be one.
-                if (!inst.type.nil && v(0).type.nil && ['list', 'set', 'map'].includes(inst.type.k) && gone(r.of(inst.args[0]!))) {
+                if (!inst.type.nil && v(0).type.nil && ['list', 'set', 'map', 'buf'].includes(inst.type.k) && gone(r.of(inst.args[0]!))) {
                     return 'reads an array, a Set or a Map that may be undefined or null where it is read';
                 }
                 break;
             case 'isnil': if (number(v(0)) && gone(r.of(inst.args[0]!))) return 'asks whether a value is undefined that may be, though its type says not'; break;
             case 'nileq': if (inst.args.some((a, k) => number(v(k)) && gone(r.of(a)))) return 'compares a value that may be undefined, though its type says not'; break;
             // A key or an index made from null is 0 here and "null" in JS.
-            case 'lop': case 'cop': case 'load': case 'store': case 'strop':
+            case 'lop': case 'cop': case 'bop': case 'load': case 'store': case 'strop':
                 if (inst.args.some((a, k) => number(v(k)) && r.of(a).nul)) return 'uses a value that may be null as a number where JS would not';
                 break;
             default: break;

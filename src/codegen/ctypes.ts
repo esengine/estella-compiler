@@ -64,6 +64,7 @@ export function cType(t: EirType): string {
         case 'string': return 'es_str *';
         case 'list': return t.elem.k === 'obj' ? 'es_olist *' : t.elem.k === 'string' ? 'es_slist *' : 'es_list *';
         case 'set': case 'map': return `${collC(t)} *`;
+        case 'buf': return 'es_buf *';
         default: throw new Error(`codegen: a ${t.k} is not a C value`);
     }
 }
@@ -91,6 +92,7 @@ export function collC(t: EirType): string {
 export function refFns(t: EirType): { retain: string; release: string; made: string } {
     if (t.k === 'obj') return { retain: `(${cType(t)})es_obj_retain`, release: 'es_obj_release', made: 'es_obj_release_made' };
     if (t.k === 'set' || t.k === 'map') { const c = collC(t); return { retain: `${c}_retain`, release: `${c}_release`, made: `${c}_release_made` }; }
+    if (t.k === 'buf') return { retain: 'es_buf_retain', release: 'es_buf_release', made: 'es_buf_release_made' };
     if (t.k === 'list' && t.elem.k === 'obj') return { retain: 'es_olist_retain', release: 'es_olist_release', made: 'es_olist_release_made' };
     if (t.k === 'list' && t.elem.k === 'string') return { retain: 'es_slist_retain', release: 'es_slist_release', made: 'es_slist_release_made' };
     return t.k === 'list'
@@ -122,7 +124,7 @@ export const STATE_C = 'es_module_state';
 
 export function cField(name: string): string {
     const safe = name.replace(/^#/, 'priv_').replace(/[^A-Za-z0-9_]/g, '_');
-    return C_KEYWORDS.has(safe) || /^[0-9]/.test(safe) ? `${safe}_` : safe;
+    return C_KEYWORDS.has(safe) ? `${safe}_` : /^[0-9]/.test(safe) ? `at_${safe}` : safe;
 }
 
 /** `typedef struct es_s_Vec { double x; ... } es_s_Vec;` for each shape, one a field holds before it. */
@@ -224,7 +226,7 @@ export const MATH_C: Record<MathFn, string> = {
 
 export function zeroOf(t: EirType): string {
     if (t.k === 'string') return 'ES_STR_EMPTY';
-    if (t.k === 'list' || t.k === 'set' || t.k === 'map') return 'NULL';
+    if (t.k === 'list' || t.k === 'set' || t.k === 'map' || t.k === 'buf') return 'NULL';
     switch (repr(t)) {
         case 'double': return '0.0';
         case 'int': return '0';

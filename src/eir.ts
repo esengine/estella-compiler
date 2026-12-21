@@ -77,6 +77,12 @@ export type EirType = (
      * SameValueZero and kept in the order first added (collection.h).
      */
     | { readonly k: 'set'; readonly key: EirType }
+    /**
+     * A typed array held by reference: made here, kept in a field or a variable, or returned. Counted; its length
+     * never changes. One a function is only handed to read and write is an `array`, and a `const` bound to one of
+     * these is read and written through a `view` of it, which is an `array` too.
+     */
+    | { readonly k: 'buf'; readonly elem: ArrayElem }
     /** A JS `Map` of number or string keys to numbers, strings or objects held by reference. */
     | { readonly k: 'map'; readonly key: EirType; readonly value: EirType }
     /**
@@ -127,6 +133,8 @@ export interface StructDef {
     readonly fields: readonly (readonly [string, EirType])[];
     /** Held by reference (`obj`), because the module keeps the shape in arrays. */
     readonly boxed?: boolean;
+    /** Of a tuple: an array to JS, its fields its elements, `0`, `1`, ... */
+    readonly tuple?: boolean;
     /** Of a class: only its constructor makes one, and one handed to JS would lack its methods. */
     readonly cls?: boolean;
     /** The fields declared `f?`: undefined in one is the field not there, to what hands an object on to JS (build.ts). */
@@ -156,7 +164,7 @@ export const NUMBERS: EirType = { k: 'list', elem: { k: 'f64' } };
  * so a kind added here is owned, let go of and kept off threads everywhere at once.
  */
 export function isRef(t: EirType): boolean {
-    return t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map';
+    return t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map' || t.k === 'buf';
 }
 
 /** The types a counted value of type `t` holds directly, and so may let go of: elements, keys, values, fields. */
@@ -173,7 +181,7 @@ export function heldBy(t: EirType, structs: ReadonlyMap<string, StructDef>): rea
 export function sameType(a: EirType, b: EirType): boolean {
     if (a.k !== b.k || (a.nil ?? 0) !== (b.nil ?? 0)) return false;
     if ((a.k === 'struct' || a.k === 'obj') && (b.k === 'struct' || b.k === 'obj')) return a.name === b.name;
-    if (a.k === 'array' && b.k === 'array') return a.elem === b.elem;
+    if ((a.k === 'array' && b.k === 'array') || (a.k === 'buf' && b.k === 'buf')) return a.elem === b.elem;
     if (a.k === 'list' && b.k === 'list') return sameType(a.elem, b.elem);
     if (a.k === 'set' && b.k === 'set') return sameType(a.key, b.key);
     if (a.k === 'map' && b.k === 'map') return sameType(a.key, b.key) && sameType(a.value, b.value);
@@ -225,6 +233,38 @@ export type ListOp =
     | 'fill'
     /** (list, list) -> boolean: `a === b`, the same array */
     | 'same';
+
+/** What a module function does with a typed array it holds, each as ECMAScript says. */
+export type BufOp =
+    /** (number) -> buf: `new T(n)`, zeros; RangeError where n is no length */
+    | 'make'
+    /** (buf or list) -> buf: `new T(xs)`, its elements converted */
+    | 'copy'
+    /** (buf, number) -> number or undefined */
+    | 'get'
+    /** (buf, number, number) -> void */
+    | 'set'
+    /** (buf) -> number */
+    | 'length'
+    /** (buf, buf or list, number) -> void: `b.set(xs, at)`; RangeError where they do not fit */
+    | 'setAll'
+    /** (buf, number[, number[, number]]) -> buf: itself */
+    | 'fill'
+    /** (buf[, number[, number]]) -> buf: `subarray`'s elements are the first one's own */
+    | 'slice' | 'subarray'
+    /** (buf, buf) -> boolean: one object */
+    | 'same';
+
+/** The ones that change the typed array they are given. */
+export const BUF_WRITES: ReadonlySet<BufOp> = new Set<BufOp>(['set', 'setAll', 'fill']);
+/** The ones that may throw a RangeError. */
+export const BUF_THROWS: ReadonlySet<BufOp> = new Set<BufOp>(['make', 'setAll']);
+
+/** Each element type's constructor. */
+export const CTOR_OF: Readonly<Record<ArrayElem, string>> = {
+    f64: 'Float64Array', f32: 'Float32Array', i32: 'Int32Array', u32: 'Uint32Array', i16: 'Int16Array',
+    u16: 'Uint16Array', i8: 'Int8Array', u8: 'Uint8Array', u8c: 'Uint8ClampedArray',
+};
 
 /** What a module function does with a Set or a Map, each as ECMAScript says. None throws. */
 export type CollOp =
@@ -392,8 +432,12 @@ export type Expr =
     | { readonly e: 'seq'; readonly first: Expr; readonly body: Expr; readonly type: EirType }
     /** The module's variables, as one object: each is a field of it (`STATE`), so what holds of a field holds of one. */
     | { readonly e: 'state'; readonly type: EirType }
-    /** `v`, the receiver of a method named `name`: where it is nothing, JS's TypeError before the arguments are taken. */
-    | { readonly e: 'needs'; readonly v: Expr; readonly name: string; readonly type: EirType }
+    /** `v`, the receiver of a method named `name`: where it is nothing, JS's TypeError before the arguments are taken. `write` for an element written. */
+    | { readonly e: 'needs'; readonly v: Expr; readonly name: string; readonly write?: boolean; readonly type: EirType }
+    /** A held typed array's operation; the array is the first argument but for `make` and `copy`. */
+    | { readonly e: 'bop'; readonly op: BufOp; readonly args: readonly Expr[]; readonly type: EirType }
+    /** `v`, a held typed array, as an `array`: its elements and length. A local's value, or a call's argument. */
+    | { readonly e: 'view'; readonly v: Expr; readonly type: EirType }
     /** A Set's or a Map's operation; the collection is the first argument but for `make`. */
     | { readonly e: 'cop'; readonly op: CollOp; readonly args: readonly Expr[]; readonly type: EirType }
     /** `field` is the one `get` reads and `set` writes; `same` has none. */
@@ -616,6 +660,7 @@ export function typeName(t: EirType): string {
         case 'service': return `service<${t.name}>`;
         case 'channel': return `channel<${t.name}>`;
         case 'array': return `array<${t.elem}>`;
+        case 'buf': return CTOR_OF[t.elem];
         case 'struct': return `struct<${t.name}>`;
         case 'string': return 'string';
         case 'list': return `${typeName(t.elem)}[]`;
@@ -641,6 +686,8 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'text': return JSON.stringify(e.value);
         case 'strop': return `${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
         case 'lop': return `list.${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
+        case 'bop': return `buf.${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
+        case 'view': return `view(${exprText(e.v, locals)})`;
         case 'cop': return `coll.${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
         case 'oop':
             return e.op === 'get' ? `${exprText(e.args[0]!, locals)}.${e.field}`
@@ -757,13 +804,13 @@ export function eachExpr(e: Expr, visit: (x: Expr) => void): void {
 export function partsOf(e: Expr): readonly Expr[] {
     switch (e.e) {
         case 'bin': case 'logic': case 'nileq': return [e.l, e.r];
-        case 'neg': case 'not': case 'as': case 'isnil': case 'needs': return [e.v];
+        case 'neg': case 'not': case 'as': case 'isnil': case 'needs': case 'view': return [e.v];
         case 'bind': return [e.v, e.body];
         case 'seq': return [e.first, e.body];
         case 'select': return [e.cond, e.then, e.otherwise];
         case 'index': return [e.index];
         case 'object': return e.fields.map(([, v]) => v);
-        case 'call': case 'strop': case 'lop': case 'cop': case 'oop': return e.args;
+        case 'call': case 'strop': case 'lop': case 'cop': case 'oop': case 'bop': return e.args;
         case 'const': case 'str': case 'read': case 'len': case 'text': case 'svc': case 'nil': case 'state': return [];
     }
 }

@@ -23,7 +23,7 @@ import { C_TYPE, isInt, Reprs, type Held, type Repr as NumRepr } from '../reprs'
 import type { FnFacts, Region } from '../facts';
 import type { Range } from '../ranges';
 import type { AbiLayout } from '../abi';
-import { COLL_WRITES, type ArrayElem, type CollOp, type EirType, type Expr, type ListOp, type Local, type Place, type Stmt, type StructDef } from '../eir';
+import { BUF_THROWS, BUF_WRITES, COLL_WRITES, type ArrayElem, type BufOp, type CollOp, type EirType, type Expr, type ListOp, type Local, type Place, type Stmt, type StructDef } from '../eir';
 import { ARRAY_C, cName, cType, decl, MUTATES, refFns, zeroOf } from './ctypes';
 
 /** What the emitters of one translation unit share: its layout, its offsets and literals, its module's facts. */
@@ -259,6 +259,8 @@ export abstract class EmitterState {
             if (c && c.e === 'bind') found = true;
             if (c && c.e === 'cop' && COLL_WRITES.has((c as { op: CollOp }).op)) found = true;
             if (c && c.e === 'oop' && (c as { op: string }).op === 'set') found = true;
+            // One that throws does so before what follows it, too.
+            if (c && c.e === 'bop' && (BUF_WRITES.has((c as { op: BufOp }).op) || BUF_THROWS.has((c as { op: BufOp }).op))) found = true;
             return found ? undefined : v;
         });
         return found;
@@ -341,6 +343,10 @@ export abstract class EmitterState {
             const raw = this.rawOf(l.id);
             if (raw) {
                 this.line(indent, `${ARRAY_C[raw]} ${cName(l)} = 0;`);
+                continue;
+            }
+            if (l.type.k === 'array') {
+                this.line(indent, `${decl(cType(l.type), cName(l))} = NULL; uint32_t ${cName(l)}_len = 0; (void)${cName(l)}; (void)${cName(l)}_len;`);
                 continue;
             }
             const repr = this.localRepr(l.id);

@@ -280,7 +280,7 @@ function carriers(
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': partsOf(e).forEach(expr); break;
+            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'bop': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': e.args.forEach(expr); break;
             case 'object': e.fields.forEach(([, f]) => expr(f)); break;
             default: break;

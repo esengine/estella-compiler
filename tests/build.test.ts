@@ -168,6 +168,60 @@ describe('build', () => {
         const spot = (nils as unknown as Record<string, (...a: unknown[]) => object>)['fields']!;
         expect(Object.keys(spot(1))).toEqual(['x', 'next']);
         expect(Object.keys(spot(1, 't')).sort()).toEqual(['next', 'tag', 'x']);
+        // A tuple crosses as the array it is, back into the caller's own; one of another length runs as JS.
+        const tupleFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/tuples.ts');
+        const tupleOut = mkdtempSync(join(tmpdir(), 'estella-build-tuples-'));
+        const tupleReport = build({ files: [tupleFile], out: tupleOut, target: 'wasm' });
+        const tupleLowered = lowerModule([tupleFile]);
+        const threes = (await import(pathToFileURL(join(tupleOut, 'tuples.js')).href)) as Native;
+        const tupleNative = (await import(pathToFileURL(tupleFile).href)) as Native;
+        const tc = codec(tupleLowered, { calls: 60, seed: 8 });
+        const tupleWrong: string[] = [];
+        // `drift` answers an array a variable may hold, so it is left to JS.
+        expect(tupleReport.kept.map((k) => k.name)).toEqual(['drift']);
+        for (const name of tupleLowered.exports) {
+            const f = tupleLowered.fns.get(name)!;
+            for (const args of tc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args), b = copyArgs(args);
+                const want = tc.decode(answerOf(() => tupleNative[name]!(...a)), a, f);
+                const got = tc.decode(answerOf(() => threes[name]!(...b)), b, f);
+                if (got !== want) tupleWrong.push(`${name}(${tc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(tupleWrong.slice(0, 5)).toEqual([]);
+        const three = (threes as unknown as Record<string, (...a: unknown[]) => unknown>);
+        expect(three['add']!([1, 2, 3], [4, 5, 6])).toEqual([5, 7, 9]);
+        const own = [1, 2, 3];
+        expect(three['scale']!(own, 2)).toBe(own);
+        expect(three['len']!([1, 2, 3, 4])).toBe((tupleNative as unknown as Record<string, (a: unknown) => unknown>)['len']!([1, 2, 3, 4]));
+        // Typed arrays held: copied in once each and back, one made there a new one, a part of one a part of it.
+        const bufFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/bufs.ts');
+        const bufOut = mkdtempSync(join(tmpdir(), 'estella-build-bufs-'));
+        const bufReport = build({ files: [bufFile], out: bufOut, target: 'wasm' });
+        const bufLowered = lowerModule([bufFile]);
+        const bufs = (await import(pathToFileURL(join(bufOut, 'bufs.js')).href)) as Native;
+        const bufNative = (await import(pathToFileURL(bufFile).href)) as Native;
+        // `store` keeps the caller's own array in a variable, so it and what reaches that variable, or one with it, are JS's.
+        expect(bufReport.kept.map((k) => k.name).sort()).toEqual(['lent', 'store', 'stored', 'viewed']);
+        const bc = codec(bufLowered, { calls: 60, seed: 12 });
+        const bufWrong: string[] = [];
+        for (const name of bufLowered.exports) {
+            const f = bufLowered.fns.get(name)!;
+            for (const args of bc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args), b = copyArgs(args);
+                const want = bc.decode(answerOf(() => bufNative[name]!(...a)), a, f);
+                const got = bc.decode(answerOf(() => bufs[name]!(...b)), b, f);
+                if (got !== want) bufWrong.push(`${name}(${bc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(bufWrong.slice(0, 5)).toEqual([]);
+        const held = bufs as unknown as Record<string, (...a: unknown[]) => unknown>;
+        const bytes = new Uint8ClampedArray(4);
+        expect(held['pass']!(bytes)).toBe(bytes);
+        const parts = new Float32Array(6);
+        const heldNative = bufNative as unknown as Record<string, (...a: unknown[]) => unknown>;
+        expect(held['put']!(parts.subarray(1, 5), new Float64Array([1, 2]), 1)).toEqual(heldNative['put']!(new Float32Array(4), new Float64Array([1, 2]), 1));
+        expect(() => held['put']!(parts, new Float64Array(9), 0)).toThrow(RangeError);
         // A module's variables and classes, call after call, each seeing what the ones before it left.
         const classFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/classes.ts');
         const classOut = mkdtempSync(join(tmpdir(), 'estella-build-classes-'));

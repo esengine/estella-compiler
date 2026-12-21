@@ -76,7 +76,7 @@ export function parallelLoop(
                 }
                 e.args.forEach(expr);
                 break;
-            case 'object': case 'text': case 'strop': case 'lop': case 'cop': case 'oop': case 'nil': case 'as': case 'isnil': case 'nileq': case 'bind': case 'state': case 'needs': case 'seq': ok = false; break;
+            case 'object': case 'text': case 'strop': case 'lop': case 'cop': case 'oop': case 'bop': case 'view': case 'nil': case 'as': case 'isnil': case 'nileq': case 'bind': case 'state': case 'needs': case 'seq': ok = false; break;
             case 'index':
                 if (e.arr.p !== 'local') { ok = false; break; }
                 loads.push({ arr: e.arr.id, index: e.index });
@@ -156,7 +156,7 @@ export function parallelRows(s: Stmt & { s: 'rowLoop' }): ParallelRows | null {
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'index': case 'len': case 'object': case 'text': case 'strop': case 'lop': case 'cop': case 'oop': case 'nil': case 'as': case 'isnil': case 'nileq': case 'bind': case 'state': case 'needs': case 'seq': ok = false; break;
+            case 'index': case 'len': case 'object': case 'text': case 'strop': case 'lop': case 'cop': case 'oop': case 'bop': case 'view': case 'nil': case 'as': case 'isnil': case 'nileq': case 'bind': case 'state': case 'needs': case 'seq': ok = false; break;
             default: break;
         }
     };

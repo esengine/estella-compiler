@@ -20,7 +20,7 @@
  *          Liveness is over the SSA (ssa.ts, whose `hold` marks each write to such a local), found to a fixpoint:
  *          a local that cannot borrow owns, and its writes then may let go of what others borrowed.
  */
-import { bindsIn, exprsOf, heldBy, isRef, type EirFn, type EirType, type Expr, type Stmt, type StructDef } from './eir';
+import { bindsIn, eachExpr, exprsOf, heldBy, isRef, type EirFn, type EirType, type Expr, type Stmt, type StructDef } from './eir';
 import type { SsaFn, SsaInst, ValueId } from './ssa';
 
 /** What a borrowing local may take: what something else holds while it is read. */
@@ -127,7 +127,16 @@ export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolea
     const params = new Set(fn.params.filter((p) => isRef(p.type)).map((p) => p.id));
     const refs = fn.locals.filter((l) => isRef(l.type)).map((l) => l.id);
     const written = writes(fn.body);
-    let borrowing = new Set(refs.filter((id) => (written.get(id) ?? []).length > 0));
+    // What a view is of is read through the view, which no use of the local shows: it is held to the function's end.
+    const viewed = new Set<number>();
+    const views = (body: readonly Stmt[]): void => {
+        for (const s of body) {
+            for (const e of exprsOf(s)) eachExpr(e, (x) => { if (x.e === 'view' && x.v.e === 'read' && x.v.place.p === 'local') viewed.add(x.v.place.id); });
+            if (s.s === 'if') { views(s.then); views(s.otherwise); } else if (s.s === 'while' || s.s === 'rowLoop') views(s.body);
+        }
+    };
+    views(fn.body);
+    let borrowing = new Set(refs.filter((id) => (written.get(id) ?? []).length > 0 && !viewed.has(id)));
     const localOf = new Map<ValueId, number>();
     for (const id of refs) for (const v of f.locals.get(id) ?? []) localOf.set(v, id);
 

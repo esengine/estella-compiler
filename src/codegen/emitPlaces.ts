@@ -102,14 +102,26 @@ export abstract class PlaceEmitter extends EmitterState {
      */
     protected ordered(parts: readonly Expr[], show: (c: string, e: Expr, k: number) => string, borrow = false): { pre: string[]; vals: string[] } {
         const pre: string[] = [];
+        // A held typed array handed over as its elements and length: held first, as it is read for both.
+        if (parts.some((p) => p.e === 'view')) {
+            const held = parts.map((p) => (p.e === 'view' ? p.v : p));
+            const force = new Set(held.filter((_, k) => parts[k]!.e === 'view'));
+            return this.inTurn(held, (c, _p, k) => (parts[k]!.e === 'view' ? `(${cType(parts[k]!.type)})${c}->data, ${c}->len` : show(c, parts[k]!, k)), force);
+        }
         if (!parts.some((p) => this.writes(p))) {
             return { pre, vals: parts.map((p, k) => show(borrow && isRef(p.type) ? this.borrowed(p) : this.expr(p), p, k)) };
         }
+        return this.inTurn(parts, show);
+    }
+
+    /** `parts` each held in turn before the last is taken, but one nothing after it can change; `force` held whatever it is. */
+    private inTurn(parts: readonly Expr[], show: (c: string, e: Expr, k: number) => string, force: ReadonlySet<Expr> = new Set()): { pre: string[]; vals: string[] } {
+        const pre: string[] = [];
         // A local is no callee's to change, but an assignment read as a value writes one.
         const later = parts.map((_, k) => new Set(parts.slice(k + 1).flatMap((p) => bindsIn(p).map((b) => b.id))));
         const kept = (p: Expr, k: number): boolean => this.stable(p) && !(later[k]!.size > 0 && readsLocal(p, later[k]!));
         const vals = parts.map((p, k) => {
-            if (k === parts.length - 1 || kept(p, k) || p.type.k === 'array' || p.type.k === 'struct') return show(this.expr(p), p, k);
+            if (!force.has(p) && ((k === parts.length - 1 && force.size === 0) || kept(p, k) || p.type.k === 'array' || p.type.k === 'struct')) return show(this.expr(p), p, k);
             const h = this.temp('h');
             this.decls.push(isRef(p.type) ? `${cType(p.type)}${h} = NULL;` : `${decl(cType(p.type), h)} = 0;`);
             pre.push(`${h} = ${this.expr(p)}`);
