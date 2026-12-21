@@ -23,7 +23,7 @@
 import type { EirFn, EirType, Expr, Stmt, StructDef } from './eir';
 import type { SsaFn, SsaInst, ValueId } from './ssa';
 
-const isRef = (t: { k: string }): boolean => t.k === 'string' || t.k === 'list' || t.k === 'obj';
+const isRef = (t: { k: string }): boolean => t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map';
 
 /** What a borrowing local may take: what something else holds while it is read. */
 function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<number>): boolean {
@@ -32,6 +32,7 @@ function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<num
         case 'text': return true;
         case 'read': return e.place.p === 'local' && (params.has(e.place.id) || borrowing.has(e.place.id));
         case 'lop': return e.op === 'get' && local(e.args[0]!);
+        case 'cop': return (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt') && local(e.args[0]!);
         case 'oop': return e.op === 'get' && local(e.args[0]!);
         default: return false;
     }
@@ -80,6 +81,15 @@ function letsGo(f: SsaFn, inst: SsaInst, owners: ReadonlySet<number>, pure: (fn:
             if (!REPLACES.has(inst.fn)) return null;
             const list = f.values[inst.args[0]!]!.type;
             return list.k === 'list' && isRef(list.elem) ? reach(list.elem, structs) : null;
+        }
+        case 'cop': {
+            // What a collection lets go of when one of its entries is replaced, deleted or cleared.
+            if (inst.fn !== 'set' && inst.fn !== 'delete' && inst.fn !== 'clear') return null;
+            const coll = f.values[inst.args[0]!]!.type;
+            const held = coll.k === 'map' ? [coll.key, coll.value] : coll.k === 'set' ? [coll.key] : [];
+            const out = new Set<string>();
+            for (const t of held) if (isRef(t)) for (const k of reach(t, structs)) out.add(k);
+            return out.size > 0 ? out : null;
         }
         case 'oop': {
             if (inst.fn !== 'set') return null;

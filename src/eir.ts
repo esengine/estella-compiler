@@ -73,6 +73,13 @@ export type EirType =
      */
     | { readonly k: 'list'; readonly elem: EirType }
     /**
+     * A JS `Set`, held by reference and counted as an array is. `key` is a number or a string; keys are equal by
+     * SameValueZero and kept in the order first added (collection.h).
+     */
+    | { readonly k: 'set'; readonly key: EirType }
+    /** A JS `Map` of number or string keys to numbers, strings or objects held by reference. */
+    | { readonly k: 'map'; readonly key: EirType; readonly value: EirType }
+    /**
      * An object a module function holds by reference, as JS holds every
      * object: two names, or a name and an array's element, are one object, and
      * a write through either is seen through both. A shape is one of these,
@@ -115,6 +122,8 @@ export function sameType(a: EirType, b: EirType): boolean {
     if ((a.k === 'struct' || a.k === 'obj') && (b.k === 'struct' || b.k === 'obj')) return a.name === b.name;
     if (a.k === 'array' && b.k === 'array') return a.elem === b.elem;
     if (a.k === 'list' && b.k === 'list') return sameType(a.elem, b.elem);
+    if (a.k === 'set' && b.k === 'set') return sameType(a.key, b.key);
+    if (a.k === 'map' && b.k === 'map') return sameType(a.key, b.key) && sameType(a.value, b.value);
     return true;
 }
 
@@ -165,6 +174,36 @@ export type ListOp =
     | 'fill'
     /** (list, list) -> boolean: `a === b`, the same array */
     | 'same';
+
+/** What a module function does with a Set or a Map, each as ECMAScript says. None throws. */
+export type CollOp =
+    /** () -> set or map: `new Set()`, `new Map()`, of the type the expression has */
+    | 'make'
+    /** (coll, key) -> boolean */
+    | 'has'
+    /** (set, key) -> void: `s.add(k)`, a key it has kept where it was */
+    | 'add'
+    /** (map, key, value) -> void: `m.set(k, v)` */
+    | 'set'
+    /** (map, key) -> value: undefined (NaN for a number) for a key it lacks */
+    | 'get'
+    /** (coll, key) -> boolean: whether there was one */
+    | 'delete'
+    /** (coll) -> void */
+    | 'clear'
+    /** (coll) -> number */
+    | 'size'
+    /** (coll) -> number: entries live or deleted, which a walk goes up to (as JS's iterator, reading it each step) */
+    | 'slots'
+    /** (coll, number) -> boolean: whether that entry is live */
+    | 'liveAt'
+    /** (coll, number) -> key */
+    | 'keyAt'
+    /** (map, number) -> value */
+    | 'valueAt';
+
+/** The collection operations that change the collection they are given. */
+export const COLL_WRITES: ReadonlySet<CollOp> = new Set<CollOp>(['add', 'set', 'delete', 'clear']);
 
 /**
  * What a module function does with strings, each as ECMAScript says, and each
@@ -290,6 +329,8 @@ export type Expr =
     | { readonly e: 'text'; readonly value: string; readonly type: EirType }
     | { readonly e: 'strop'; readonly op: StrOp; readonly args: readonly Expr[]; readonly type: EirType }
     | { readonly e: 'lop'; readonly op: ListOp; readonly args: readonly Expr[]; readonly type: EirType }
+    /** A Set's or a Map's operation; the collection is the first argument but for `make`. */
+    | { readonly e: 'cop'; readonly op: CollOp; readonly args: readonly Expr[]; readonly type: EirType }
     /** `field` is the one `get` reads and `set` writes; `same` has none. */
     | { readonly e: 'oop'; readonly op: ObjOp; readonly args: readonly Expr[]; readonly field: string; readonly type: EirType };
 
@@ -534,6 +575,7 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'text': return JSON.stringify(e.value);
         case 'strop': return `${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
         case 'lop': return `list.${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
+        case 'cop': return `coll.${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
         case 'oop':
             return e.op === 'get' ? `${exprText(e.args[0]!, locals)}.${e.field}`
                 : e.op === 'set' ? `${exprText(e.args[0]!, locals)}.${e.field} := ${exprText(e.args[1]!, locals)}`

@@ -17,7 +17,7 @@
  *          The analyses read this; the C is still emitted from the EIR.
  */
 import { STR_RECEIVER_OPS, type ArrayElem, type BinOp, type EirFn, type EirType, type Expr, type MathFn, type Place, type Stmt,
-    type StrOp, type ListOp, type ObjOp } from './eir';
+    type StrOp, type ListOp, type ObjOp, type CollOp } from './eir';
 
 export type ValueId = number;
 
@@ -40,6 +40,7 @@ export type SsaOp =
     | { readonly op: 'text'; readonly value: string; readonly args: readonly ValueId[] }
     | { readonly op: 'strop'; readonly fn: StrOp; readonly args: readonly ValueId[] }
     | { readonly op: 'lop'; readonly fn: ListOp; readonly args: readonly ValueId[] }
+    | { readonly op: 'cop'; readonly fn: CollOp; readonly args: readonly ValueId[] }
     | { readonly op: 'oop'; readonly fn: ObjOp; readonly field: string; readonly args: readonly ValueId[] }
     /**
      * args[0], read as the receiver of a method or a field named `method`: undefined throws here (a method's before
@@ -291,6 +292,10 @@ class Builder {
             case 'lop': {
                 const args = e.args.map((a) => this.expr(a));
                 return this.emit({ op: 'lop', fn: e.op, args }, e.type);
+            }
+            case 'cop': {
+                const args = e.args.map((a) => this.expr(a));
+                return this.emit({ op: 'cop', fn: e.op, args }, e.type);
             }
             case 'oop': {
                 // A field of undefined throws: a read as the object is read, a write once its value is taken (JS's

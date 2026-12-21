@@ -61,6 +61,7 @@ export function cType(t: EirType): string {
         case 'void': return 'void';
         case 'string': return 'es_str *';
         case 'list': return t.elem.k === 'obj' ? 'es_olist *' : t.elem.k === 'string' ? 'es_slist *' : 'es_list *';
+        case 'set': case 'map': return `${collC(t)} *`;
         default: throw new Error(`codegen: a ${t.k} is not a C value`);
     }
 }
@@ -70,7 +71,7 @@ export function cType(t: EirType): string {
 type Repr = 'double' | 'int' | 'uint32_t' | 'address';
 
 function repr(t: EirType): Repr {
-    return t.k === 'comp' || t.k === 'res' || t.k === 'array' || t.k === 'struct' || t.k === 'string' || t.k === 'list' || t.k === 'obj'
+    return t.k === 'comp' || t.k === 'res' || t.k === 'array' || t.k === 'struct' || t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map'
         ? 'address' : (cType(t) as Repr);
 }
 
@@ -79,11 +80,20 @@ export const MUTATES: ReadonlySet<ListOp> = new Set<ListOp>(['set', 'setLength',
 
 /** A value C counts by reference: a string, an array, an object held by reference. */
 export function isRef(t: EirType): boolean {
-    return t.k === 'string' || t.k === 'list' || t.k === 'obj';
+    return t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map';
+}
+
+/** A Set's or a Map's C type: by its key (`n` a number, `s` a string) and a Map's value (`o` an object). */
+export function collC(t: EirType): string {
+    const k = (x: EirType): string => (x.k === 'string' ? 's' : x.k === 'obj' ? 'o' : 'n');
+    if (t.k === 'set') return `es_set_${k(t.key)}`;
+    if (t.k === 'map') return `es_map_${k(t.key)}${k(t.value)}`;
+    throw new Error(`codegen: a ${t.k} is not a collection`);
 }
 /** What raises, lowers and lowers-if-made a counted value of type `t`. */
 export function refFns(t: EirType): { retain: string; release: string; made: string } {
     if (t.k === 'obj') return { retain: `(${cType(t)})es_obj_retain`, release: 'es_obj_release', made: 'es_obj_release_made' };
+    if (t.k === 'set' || t.k === 'map') { const c = collC(t); return { retain: `${c}_retain`, release: `${c}_release`, made: `${c}_release_made` }; }
     if (t.k === 'list' && t.elem.k === 'obj') return { retain: 'es_olist_retain', release: 'es_olist_release', made: 'es_olist_release_made' };
     if (t.k === 'list' && t.elem.k === 'string') return { retain: 'es_slist_retain', release: 'es_slist_release', made: 'es_slist_release_made' };
     return t.k === 'list'
@@ -193,7 +203,7 @@ export const MATH_C: Record<MathFn, string> = {
 
 export function zeroOf(t: EirType): string {
     if (t.k === 'string') return 'ES_STR_EMPTY';
-    if (t.k === 'list') return 'NULL';
+    if (t.k === 'list' || t.k === 'set' || t.k === 'map') return 'NULL';
     switch (repr(t)) {
         case 'double': return '0.0';
         case 'int': return '0';

@@ -83,6 +83,10 @@ interface Scope {
     readonly bagWrites: string[];
     /** Arrays of strings: an element read may be undefined, which joins as "undefined" and throws for its methods. */
     readonly words: string[];
+    /** Sets and Maps of numbers, and the ones a for…of is walking now, which nothing adds to (it would never end). */
+    readonly sets: string[];
+    readonly maps: string[];
+    readonly walking: string[];
     /** 'for' where a `continue` takes the step; 'while' where it would skip it; null outside loops. */
     readonly loop: 'for' | 'while' | null;
     readonly depth: number;
@@ -318,7 +322,11 @@ class Generator {
         return this.chance(0.6) ? `${t}.${m}(${this.text(sc, depth + 1)})` : `${t}.${m}(${this.text(sc, depth + 1)}, ${this.index(sc)})`;
     }
 
-    constructor(private readonly r: () => number) {
+    /**
+     * Whether it writes Sets and Maps: decided from a stream of its own, so a program without them draws from `r`
+     * exactly what it drew before they existed, and every seed that was a program before is the same program.
+     */
+    constructor(private readonly r: () => number, private readonly collections = false) {
         this.strings = r() < 0.5;
         this.arrays = r() < 0.4;
         this.objects = r() < 0.35;
@@ -365,6 +373,7 @@ class Generator {
         if (roll < 0.68) return `Math.${this.pick(MATH2)}(${this.expr(sc, depth + 1)}, ${this.expr(sc, depth + 1)})`;
         if (roll < 0.72) return `(${this.cond(sc, depth + 1)} ? ${this.expr(sc, depth + 1)} : ${this.expr(sc, depth + 1)})`;
         if (roll < 0.75) return `(${this.pick(['-', '~'])}(${this.expr(sc, depth + 1)}))`;
+        if (this.collections && (sc.sets.length > 0 || sc.maps.length > 0) && this.chance(0.15)) return this.collNumber(sc, depth);
         if (this.strings && roll < 0.8) return this.textNumber(sc, depth);
         if (this.arrays && roll < 0.86 && this.chance(0.5)) return this.listNumber(sc, depth);
         if (this.objects && roll < 0.86 && this.chance(0.6)) return this.objNumber(sc, depth);
@@ -428,12 +437,13 @@ class Generator {
         const inner: Scope = { ...sc, reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites],
             lists: [...sc.lists], listWrites: [...sc.listWrites],
             objs: [...sc.objs], objWrites: [...sc.objWrites], items: [...sc.items], itemWrites: [...sc.itemWrites],
-            bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words] };
+            bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words], sets: [...sc.sets], maps: [...sc.maps] };
         for (let k = 0; k < n; k++) out.push(...this.stmt(inner));
         return out;
     }
 
     private stmt(sc: Scope): string[] {
+        if (this.collections && this.chance(0.3)) return this.collStmt(sc);
         if (this.strings && this.chance(0.25)) return this.textStmt(sc);
         if (this.arrays && this.chance(0.3)) return this.listStmt(sc);
         if (this.objects && this.chance(0.3)) return this.objStmt(sc);
@@ -478,6 +488,52 @@ class Generator {
             case 'Pt': return this.item(sc, 0);
             default: return this.expr(sc, 0);
         }
+    }
+
+    /** A key: a small whole number mostly, sometimes one rounded (NaN, -0 and big ones among them). */
+    private collKey(sc: Scope): string {
+        return this.chance(0.6) ? `((${this.expr(sc, 1)}) | 0) & 7` : `Math.round(${this.expr(sc, 1)})`;
+    }
+
+    /** A number read off a Set or a Map. */
+    private collNumber(sc: Scope, depth: number): string {
+        if (sc.maps.length > 0 && (sc.sets.length === 0 || this.chance(0.5))) {
+            const m = this.pick(sc.maps);
+            if (this.chance(0.3)) return `${m}.size`;
+            // The key asked twice is one key: a get the has said no to would answer undefined, which is not a number.
+            const key = this.collKey(sc);
+            return `(${m}.has(${key}) ? ${m}.get(${key})! : ${this.expr(sc, depth + 1)})`;
+        }
+        const set = this.pick(sc.sets);
+        return this.chance(0.4) ? `${set}.size` : `(${set}.has(${this.collKey(sc)}) ? 1 : 0)`;
+    }
+
+    private collStmt(sc: Scope): string[] {
+        const all = [...sc.sets, ...sc.maps];
+        if (all.length === 0 || this.chance(0.15)) {
+            const map = this.chance(0.45);
+            const c = this.fresh(map ? 'M' : 'S');
+            (map ? sc.maps : sc.sets).push(c);
+            return [`const ${c} = new ${map ? 'Map<number, number>' : 'Set<number>'}();`];
+        }
+        const c = this.pick(all);
+        const map = sc.maps.includes(c);
+        const walked = sc.walking.includes(c);
+        const roll = this.r();
+        if (roll < 0.4 && !walked) return [map ? `${c}.set(${this.collKey(sc)}, (${this.expr(sc, 1)}) | 0);` : `${c}.add(${this.collKey(sc)});`];
+        if (roll < 0.6) return [`${c}.delete(${this.collKey(sc)});`];
+        if (roll < 0.65) return [`${c}.clear();`];
+        if (roll < 0.85 && sc.depth < 2) {
+            // A walk over it: what the body deletes ahead is passed over; nothing adds to it while it is walked.
+            const v = this.fresh('e');
+            const k = this.fresh('k');
+            const inner: Scope = { ...sc, reads: [...sc.reads, v, ...(map ? [k] : [])], walking: [...sc.walking, c], loop: 'for', depth: sc.depth + 1 };
+            const head = map ? `for (const [${k}, ${v}] of ${c}) {` : `for (const ${v} of ${c}) {`;
+            this.hasLoop = true;
+            return [head, ...this.block(inner, 1 + Math.floor(this.r() * 2)).map((l) => `    ${l}`), '}'];
+        }
+        const w = sc.writes.length > 0 ? this.pick(sc.writes) : null;
+        return w ? [`${w} = ${this.collNumber(sc, 1)};`] : [`${c}.delete(${this.collKey(sc)});`];
     }
 
     private listStmt(sc: Scope): string[] {
@@ -586,7 +642,8 @@ class Generator {
         arrays.forEach((a, k) => this.arrayTypes.set(a, types[k]!));
         this.hasLoop = false;
         const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays, texts: [...texts], textWrites: [], lists: [...lists], listWrites: [],
-            objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], words: [...words], loop: null, depth: 0 };
+            objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], words: [...words],
+            sets: [], maps: [], walking: [], loop: null, depth: 0 };
         for (const b of bags) this.holdBag(sc, b);
         // The body's own statements in this scope, so its locals reach the return.
         const body: string[] = [];
@@ -612,7 +669,8 @@ export function generateModule(seed: number, programs: number): { source: string
     const parts: string[] = [];
     const names: string[] = [];
     for (let p = 0; p < programs; p++) {
-        const g = new Generator(stream(Math.floor(r() * 2 ** 31)));
+        const at = Math.floor(r() * 2 ** 31);
+        const g = new Generator(stream(at), stream(at ^ 0x2545f491)() < 0.35);
         const count = 1 + Math.floor(r() * 3);
         for (let k = 0; k < count; k++) {
             const f = g.fn(`f${p}_`);

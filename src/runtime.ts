@@ -101,6 +101,43 @@ function writtenFor(k: CountedKind, file: 'reflist.h' | 'reflist_exports.h'): st
 export const objectListRuntime = (): string => writtenFor(OBJECTS, 'reflist.h');
 export const stringListRuntime = (): string => writtenFor(STRINGS, 'reflist.h');
 
+/** A Set's or a Map's key, `n` a number or `s` a string, and a Map's value, `o` an object held by reference. */
+export type CollKey = 'n' | 's';
+export type CollVal = 'n' | 's' | 'o';
+
+const KEYS: Readonly<Record<CollKey, readonly string[]>> = {
+    n: ['double', 'es_key_num_hash(k)', 'es_key_num_eq((a), (b))', 'es_key_num(k)', '(k)', '((void)(k))'],
+    s: ['es_str *', 'es_str_hash(k)', 'es_str_eq((a), (b))', '(k)', 'es_retain(k)', 'es_release(k)'],
+};
+const VALUES: Readonly<Record<CollVal, readonly string[]>> = {
+    n: ['double', '(v)', '((void)(v))', '((double)NAN)'],
+    s: ['es_str *', 'es_retain(v)', 'es_release(v)', 'ES_STR_UNDEF'],
+    o: ['es_obj *', '((es_obj *)es_obj_retain(v))', 'es_obj_release(v)', 'ES_UNDEF'],
+};
+
+/** The number keys' helpers, once before every collection. */
+export const collectionKeysRuntime = (): string => RUNTIME['collection_keys.h'];
+
+/** collection.h written in for a Set of `key` (value null) or a Map of `key` to `value`: es_set_n, es_map_so, ... */
+export function collectionRuntime(key: CollKey, value: CollVal | null): string {
+    const [K, hash, eq, norm, retain, release] = KEYS[key];
+    return [
+        `#define ES_CL ${value === null ? `es_set_${key}` : `es_map_${key}${value}`}`,
+        `#define ES_CL_KEY ${K}`,
+        `#define ES_CL_KEY_HASH(k) ${hash}`,
+        `#define ES_CL_KEY_EQ(a, b) ${eq}`,
+        `#define ES_CL_KEY_NORM(k) ${norm}`,
+        `#define ES_CL_KEY_RETAIN(k) ${retain}`,
+        `#define ES_CL_KEY_RELEASE(k) ${release}`,
+        `#define ES_CL_HAS_VALUE ${value === null ? 0 : 1}`,
+        ...(value === null ? [] : (() => {
+            const [V, vretain, vrelease, undef] = VALUES[value];
+            return [`#define ES_CL_VAL ${V}`, `#define ES_CL_VAL_RETAIN(v) ${vretain}`, `#define ES_CL_VAL_RELEASE(v) ${vrelease}`, `#define ES_CL_VAL_UNDEF ${undef}`];
+        })()),
+        RUNTIME['collection.h'],
+    ].join('\n');
+}
+
 export const STRING_EXPORTS = RUNTIME['string_exports.h'];
 export const LIST_EXPORTS = RUNTIME['list_exports.h'];
 export const OBJECT_LIST_EXPORTS = writtenFor(OBJECTS, 'reflist_exports.h');

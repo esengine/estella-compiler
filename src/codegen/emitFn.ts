@@ -25,6 +25,7 @@ export class FnEmitter extends LoopEmitter {
         if (isRef(e.type)) return this.strBorrow(e);
         if (e.e === 'strop') return this.strValue(e);
         if (e.e === 'lop') return this.listValue(e);
+        if (e.e === 'cop') return this.collValue(e);
         if (e.e === 'oop') return this.objValue(e);
         switch (e.e) {
             case 'const':

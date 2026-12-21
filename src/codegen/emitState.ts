@@ -23,7 +23,7 @@ import { C_TYPE, isInt, Reprs, type Held, type Repr as NumRepr } from '../reprs'
 import type { FnFacts, Region } from '../facts';
 import type { Range } from '../ranges';
 import type { AbiLayout } from '../abi';
-import type { ArrayElem, EirType, Expr, ListOp, Local, Place, Stmt, StructDef } from '../eir';
+import { COLL_WRITES, type ArrayElem, type CollOp, type EirType, type Expr, type ListOp, type Local, type Place, type Stmt, type StructDef } from '../eir';
 import { ARRAY_C, cName, cType, decl, MUTATES, refFns, zeroOf } from './ctypes';
 
 /** What the emitters of one translation unit share: its layout, its offsets and literals, its module's facts. */
@@ -250,6 +250,7 @@ export abstract class EmitterState {
             const c = v as { e?: string; target?: { k: string; name?: string } } | null;
             if (c && c.e === 'call' && c.target?.k === 'fn' && !this.unit.pure.has(c.target.name!)) found = true;
             if (c && c.e === 'lop' && MUTATES.has((c as { op: ListOp }).op)) found = true;
+            if (c && c.e === 'cop' && COLL_WRITES.has((c as { op: CollOp }).op)) found = true;
             if (c && c.e === 'oop' && (c as { op: string }).op === 'set') found = true;
             return found ? undefined : v;
         });

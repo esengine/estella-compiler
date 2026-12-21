@@ -7,7 +7,10 @@
  * @details A module of functions (functions.ts) and the helpers of a module of systems (systems.ts) take
  *          their runtime from one answer, so a value one of them can hold the other can too.
  */
-import { allocRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime, stringListRuntime, stringRuntime } from '../runtime';
+import {
+    allocRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
+    stringListRuntime, stringRuntime, type CollKey, type CollVal,
+} from '../runtime';
 import type { EirFn, StructDef } from '../eir';
 
 /** The counted values a module holds: strings, arrays of numbers, objects, and arrays of objects or strings. */
@@ -17,6 +20,8 @@ export interface RefParts {
     readonly objects: boolean;
     readonly objectLists: boolean;
     readonly stringLists: boolean;
+    /** Each kind of Set (`n`, `s`) and Map (`nn`, `so`, ...) held: a key, then a Map's value. */
+    readonly collections: readonly string[];
 }
 
 /** What `fns` hold, with the shapes held by reference, whose fields may be arrays. */
@@ -29,12 +34,22 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
         objects: objectLists || shown.includes('"k":"obj"'),
         objectLists,
         stringLists: shown.includes('"k":"list","elem":{"k":"string"'),
+        collections: collectionsIn(shown),
     };
+}
+
+/** The kinds of Set and Map in a module's text, as `refPartsOf` reads the rest: by their types' JSON. */
+function collectionsIn(shown: string): string[] {
+    const k = (t: string): string => (t === 'string' ? 's' : t === 'obj' ? 'o' : 'n');
+    const out = new Set<string>();
+    for (const m of shown.matchAll(/"k":"set","key":\{"k":"(\w+)"/g)) out.add(k(m[1]!));
+    for (const m of shown.matchAll(/"k":"map","key":\{"k":"(\w+)"\},"value":\{"k":"(\w+)"/g)) out.add(k(m[1]!) + k(m[2]!));
+    return [...out].sort();
 }
 
 /** Whether the module holds any counted value, and so the state and runtime they need. */
 export function counted(p: RefParts): boolean {
-    return p.strings || p.lists || p.objects;
+    return p.strings || p.lists || p.objects || p.collections.length > 0;
 }
 
 /** Whether a function of the module may throw: an object's field, or a method of a string an array may lack. */
@@ -51,5 +66,7 @@ export function refRuntimeOf(p: RefParts): string {
         mayThrow(p) ? objectRuntime() : '',
         p.objectLists ? objectListRuntime() : '',
         p.stringLists ? stringListRuntime() : '',
+        p.collections.length > 0 ? collectionKeysRuntime() : '',
+        ...p.collections.map((c) => collectionRuntime(c[0] as CollKey, (c[1] ?? null) as CollVal | null)),
     ].join('');
 }

@@ -10,6 +10,7 @@
  *          read (JS's undefined), which only an observer looks at.
  */
 import { listOpRaw, textOp, type FnArg, type FnObject, type SsaFn, type SsaInst } from '../src/index';
+import { collOp, EirColl } from '../src/interp';
 
 type Value = number | boolean | FnObject | ArrayLike<number> | undefined;
 
@@ -107,6 +108,13 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                 }
                 case 'text': set(inst, { value: inst.value as unknown as number, undef: false }); break;
                 case 'strop': set(inst, { value: textOp(inst.fn, a.map((x) => get(x).value)) as number, undef: false }); break;
+                case 'cop': {
+                    const args = a.map((x) => get(x).value as unknown);
+                    // A key it lacks answers undefined: NaN for a number, as the layer reads it.
+                    const miss = inst.fn === 'get' && !(args[0] as EirColl).has(args[1]);
+                    set(inst, { value: collOp(inst.fn, args, inst.type.k === 'f64') as number, undef: miss });
+                    break;
+                }
                 case 'lop': {
                     const v = listOpRaw(inst.fn, a.map((x) => get(x).value));
                     // An array of objects answers undefined as itself.

@@ -5,7 +5,7 @@
  * @brief   Strings, arrays and objects: each borrowed for the statement, or owned by what receives it.
  */
 import { BOOL, F64, STR_RECEIVER_OPS, type Expr } from '../eir';
-import { cField, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
+import { cField, collC, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
 import { seq } from './emitState';
 import { PlaceEmitter } from './emitPlaces';
 
@@ -18,6 +18,7 @@ export abstract class RefEmitter extends PlaceEmitter {
     protected borrowed(e: Expr): string {
         if (e.e === 'lop' && e.op === 'get') return `((${cType(e.type)})${this.listValue(e)})`;
         if (e.e === 'oop' && e.op === 'get') return this.objValue(e);
+        if (e.e === 'cop' && (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt')) return `((${cType(e.type)})${this.collValue(e)})`;
         return this.strBorrow(e);
     }
 
@@ -38,6 +39,7 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'text': return this.lit(e.value);
             case 'read': case 'select': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'lop': return this.listOwned(e);
+            case 'cop': return this.collOwned(e);
             case 'object': return this.objectMade(e);
             // An array or object a field holds, counted once more for the receiver.
             case 'oop': return `${refFns(e.type).retain}(${this.objValue(e)})`;
@@ -174,6 +176,36 @@ export abstract class RefEmitter extends PlaceEmitter {
                 // An array is itself: said so, as C warns of a comparison with itself.
                 case 'same': return a[0] === a[1] ? `((void)${a[0]}, 1)` : `(${a[0]} == ${a[1]})`;
                 default: throw new Error(`codegen: list.${e.op} makes an array`);
+            }
+        })();
+        return seq(pre, body);
+    }
+
+    /** A collection operation's arguments in order: collections, strings and objects borrowed, keys as doubles. */
+    protected collArgs(e: Expr & { e: 'cop' }): { pre: string[]; vals: string[] } {
+        // Each operation counts what it keeps before it lets go of what it replaces (runtime/collection.h).
+        return this.ordered(e.args, (c, x) => (isRef(x.type) ? (x.type.k === 'obj' ? `(es_obj *)${c}` : c) : coerce(c, x.type, F64)), true);
+    }
+
+    /** A collection operation that answers a collection, a string or an object, as its receiver owns it. */
+    protected collOwned(e: Expr & { e: 'cop' }): string {
+        if (e.op === 'make') return `${collC(e.type)}_new()`;
+        if (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt') return `${refFns(e.type).retain}(${this.borrowed(e)})`;
+        throw new Error(`codegen: coll.${e.op} makes no counted value`);
+    }
+
+    /** A collection operation, its answer as the collection holds it (a string or object borrowed). */
+    protected collValue(e: Expr & { e: 'cop' }): string {
+        const { pre, vals: a } = this.collArgs(e);
+        const C = collC(e.args[0]!.type);
+        const body = ((): string => {
+            switch (e.op) {
+                case 'has': case 'add': case 'set': case 'get': case 'delete': case 'clear': case 'size': case 'slots':
+                    return `${C}_${e.op}(${a.join(', ')})`;
+                case 'liveAt': return `${C}_live_at(${a[0]}, ${a[1]})`;
+                case 'keyAt': return `${C}_key_at(${a[0]}, ${a[1]})`;
+                case 'valueAt': return `${C}_val_at(${a[0]}, ${a[1]})`;
+                default: throw new Error(`codegen: coll.${e.op} answers a collection`);
             }
         })();
         return seq(pre, body);

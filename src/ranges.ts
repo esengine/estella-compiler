@@ -416,6 +416,11 @@ export function analyzeRanges(
                 if (i.fn === 'push') return interval(0, 4294967295);
                 if (i.fn === 'indexOf') return interval(-1, 4294967294);
                 return NONE;
+            case 'cop':
+                // A key it lacks gets undefined; a stored key or value never is one (undefinedList refuses that).
+                if (i.fn === 'get') return i.type.k === 'f64' ? { ...TOP, undef: true } : mayBeUndefined(i.type) ? { ...NONE, undef: true } : NONE;
+                if (i.fn === 'size' || i.fn === 'slots') return interval(0, 4294967295);
+                return i.type.k === 'f64' ? TOP : NONE;
             case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
             // A field of an object kept in arrays is a number or a boolean: undefined is never stored in one (undefinedList).
             // An object in a field may be one an array did not have: a field is not followed from where it was set.
@@ -623,6 +628,18 @@ export function undefinedList(f: SsaFn, r: Ranges): string | null {
         if ((inst.op === 'object' && inst.type.k === 'obj' && inst.args.some((a) => number(a) && r.of(a).undef))
             || (inst.op === 'oop' && inst.fn === 'set' && number(inst.args[1]!) && r.of(inst.args[1]!).undef)) {
             return 'stores a value that may be undefined in a field of an object held by reference';
+        }
+        if (inst.op === 'cop') {
+            // A number's undefined is NaN here, and a Set or a Map keeps undefined apart from NaN.
+            const coll = inst.fn === 'make' ? inst.type : f.values[inst.args[0]!]!.type;
+            const keyed = inst.fn === 'has' || inst.fn === 'add' || inst.fn === 'set' || inst.fn === 'get' || inst.fn === 'delete';
+            if (keyed && (coll.k === 'set' || coll.k === 'map') && coll.key.k === 'f64' && r.of(inst.args[1]!).undef) {
+                return 'uses a key that may be undefined in a Set or a Map (JS keeps undefined apart from NaN)';
+            }
+            if (inst.fn === 'set' && coll.k === 'map' && coll.value.k === 'f64' && r.of(inst.args[2]!).undef) {
+                return 'stores a value that may be undefined in a Map';
+            }
+            continue;
         }
         if (inst.op !== 'lop') continue;
         // An array of strings or objects holds undefined as itself: only an array of numbers conflates it with NaN.

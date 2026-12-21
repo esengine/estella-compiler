@@ -280,6 +280,15 @@ static inline int es_str_cmp(es_str *a, es_str *b) {
     for (i = 0; i < n; i++) if (a->u[i] != b->u[i]) return a->u[i] < b->u[i] ? -1 : 1;
     return a->len < b->len ? -1 : a->len > b->len ? 1 : 0;
 }
+/* A string's hash, as a Set or a Map keys it: equal strings equal (es_str_eq), undefined one of its own. */
+static inline uint32_t es_str_hash(es_str *s) {
+    uint32_t h = 2166136261u, i;
+    const uint16_t *u;
+    if (s == ES_STR_UNDEF) return 0x9e3779b9u;
+    u = es_units(s);
+    for (i = 0; i < s->len; i++) { h ^= u[i]; h *= 16777619u; }
+    return h;
+}
 static inline int es_str_eq(es_str *a, es_str *b) {
     if (a == ES_STR_UNDEF || b == ES_STR_UNDEF) return a == b;
     /* Each test its own return: written as one || and &&, GCC lays the common case (lengths differ) out slower. */

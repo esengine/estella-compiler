@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { STR_RECEIVER_OPS, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { STR_RECEIVER_OPS, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -121,6 +121,63 @@ function writePlace(p: Place, frame: Frame, host: EirHost, owners: Owners, value
     host.writeField(base, owner, p.path, value as number | boolean);
 }
 
+/**
+ * A Set or a Map as the spec keeps one: a list of entries in the order first added, a deleted one left empty where
+ * it was, so a walk by place sees what JS's iterator sees. A JS Map finds a key's place (SameValueZero, as JS).
+ */
+export class EirColl {
+    readonly keys: unknown[] = [];
+    readonly values: unknown[] = [];
+    readonly live: boolean[] = [];
+    private readonly at = new Map<unknown, number>();
+    size = 0;
+    has(k: unknown): boolean { return this.at.has(k); }
+    put(k: unknown, v?: unknown): void {
+        const norm = Object.is(k, -0) ? 0 : k;
+        const i = this.at.get(norm);
+        if (i !== undefined) { this.values[i] = v; return; }
+        this.at.set(norm, this.keys.length);
+        this.keys.push(norm);
+        this.values.push(v);
+        this.live.push(true);
+        this.size++;
+    }
+    get(k: unknown): unknown { const i = this.at.get(k); return i === undefined ? undefined : this.values[i]; }
+    delete(k: unknown): boolean {
+        const i = this.at.get(k);
+        if (i === undefined) return false;
+        this.at.delete(k);
+        this.live[i] = false;
+        this.size--;
+        return true;
+    }
+    clear(): void {
+        for (let i = 0; i < this.live.length; i++) this.live[i] = false;
+        this.at.clear();
+        this.size = 0;
+    }
+}
+
+/** A Set's or a Map's operation on the interpreter's own (EirColl); exported for the SSA's interpreter in the tests. */
+export function collOp(op: CollOp, a: readonly unknown[], number: boolean): unknown {
+    const c = a[0] as EirColl;
+    switch (op) {
+        case 'make': return new EirColl();
+        case 'has': return c.has(a[1]);
+        case 'add': c.put(a[1]); return undefined;
+        case 'set': c.put(a[1], a[2]); return undefined;
+        // A number's undefined is NaN here.
+        case 'get': { const v = c.get(a[1]); return v === undefined && number ? NaN : v; }
+        case 'delete': return c.delete(a[1]);
+        case 'clear': c.clear(); return undefined;
+        case 'size': return c.size;
+        case 'slots': return c.keys.length;
+        case 'liveAt': return c.live[a[1] as number] === true;
+        case 'keyAt': return c.keys[a[1] as number];
+        case 'valueAt': return c.values[a[1] as number];
+    }
+}
+
 /** A pure function cannot see the world, so calling one needs only its own frame. */
 function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners): number | boolean {
     switch (e.e) {
@@ -143,6 +200,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             return textOp(e.op, [receiver, ...rest]) as number;
         }
         case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64') as number;
+        case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64') as number;
         case 'oop': {
             const a = e.args.map((x) => evalExpr(x, frame, fns, host, owners) as unknown);
             // JS's own: a field of undefined throws its TypeError, after a value written is evaluated.

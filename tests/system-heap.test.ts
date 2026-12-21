@@ -94,3 +94,24 @@ describe.skipIf(!CC)('a system body holding arrays, objects and text, in the emi
         expect(Buffer.from(byC.buffer).equals(Buffer.from(byInterp.buffer))).toBe(true);
     });
 });
+
+describe.skipIf(!CC)('a system body holding a Set and a Map, in the emitted C', () => {
+    it('agrees with the interpreter, and leaves nothing alive after a call', () => {
+        const found = lowered.module.systems.find((s) => s.name === 'FixtureSystemSets');
+        if (!found) throw new Error(JSON.stringify(lowered.diagnostics));
+        expect(verifySystem(found, lowered.module.comps, lowered.module.fns, lowered.module.structs)).toEqual([]);
+        const sys = inlineSystem(found, lowered.module.fns);
+        const layout = packLayout(lowered.module.comps);
+        const exe = build(mkdtempSync(join(tmpdir(), 'estella-aot-system-sets-')), emitC(lowered.module, layout, [sys]), cSymbol(sys.name), 'offset', true);
+        const byInterp = flatWorld();
+        const byC = flatWorld();
+        for (let f = 0; f < 3; f++) {
+            runOnAbi(sys, byInterp, layout, lowered.module.fns);
+            frameOfC(exe, byC, sys);
+            expect(lastLive).toBe(0);
+        }
+        expect(Buffer.from(byC.buffer).equals(Buffer.from(byInterp.buffer))).toBe(true);
+        // Entity 3 is flagged; buckets of x 0, 1, 2 hold one row each.
+        expect(START.map((_, i) => byC.read('FixtureProbe', i + 1, 'score'))).toEqual([110, 110, 111]);
+    });
+});

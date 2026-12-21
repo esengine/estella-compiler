@@ -63,3 +63,22 @@ export const loggedSystem = defineSystem(
     },
     { name: 'FixtureSystemLogged' },
 );
+
+/** A Set of the rows' entities and a Map counting by bucket, made and let go of within each call. */
+export const setsSystem = defineSystem(
+    [Query(Mut(Probe))],
+    (probes) => {
+        const flagged = new Set<number>();
+        const buckets = new Map<number, number>();
+        for (const [e, p] of probes) {
+            if (p.flag) flagged.add(e);
+            const b = Math.floor(p.x) % 3;
+            buckets.set(b, buckets.has(b) ? buckets.get(b)! + 1 : 1);
+        }
+        for (const [e, p] of probes) {
+            const b = Math.floor(p.x) % 3;
+            p.score = buckets.get(b)! * 10 + (flagged.has(e) ? 1 : 0) + flagged.size * 100;
+        }
+    },
+    { name: 'FixtureSystemSets' },
+);

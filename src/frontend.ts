@@ -898,7 +898,11 @@ class SystemLowerer {
     }
 
     private stmtBody(node: ts.Statement): Stmt[] {
-        if (ts.isForOfStatement(node)) return [this.inLoop([], () => this.rowLoop(node))];
+        if (ts.isForOfStatement(node)) {
+            const values = this.types ? this.valuesOf(node.expression) : null;
+            if (values) return this.forOfValues(node, values);
+            return [this.inLoop([], () => this.rowLoop(node))];
+        }
         if (ts.isForStatement(node)) return this.forLoop(node);
         if (ts.isWhileStatement(node)) {
             const cond = this.loopCond(node.expression);
@@ -971,7 +975,8 @@ class SystemLowerer {
             }
             // A string local holds an id, which nothing can drop while the
             // system runs; only storing it into a field is a copy.
-            if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str' && value.type.k !== 'string' && value.type.k !== 'list' && value.type.k !== 'obj') {
+            if (value.type.k !== 'f64' && value.type.k !== 'bool' && value.type.k !== 'str' && value.type.k !== 'string' && value.type.k !== 'list' && value.type.k !== 'obj'
+                && value.type.k !== 'set' && value.type.k !== 'map') {
                 // A component or query is a reference, and the contract has no
                 // reference values — only memory it was handed, and numbers.
                 throw new NotInSubset(d, `a local cannot hold a ${value.type.k}`, 'permanent');
@@ -1052,6 +1057,65 @@ class SystemLowerer {
         return { s: 'if', cond, then, otherwise };
     }
 
+    /** What a `for…of` walks when it is no query: an array, a Set or a Map, lowered; else null. */
+    private valuesOf(node: ts.Expression): Expr | null {
+        if (ts.isIdentifier(node) && this.tryLookup(node.text)?.type.k === 'query') return null;
+        return this.listOf(node) ?? this.collOf(node);
+    }
+
+    /**
+     * `for (const x of xs)`, `for (const k of set)`, `for (const [k, v] of map)`: a walk by place, as JS's
+     * iterator walks — the array's length and the collection's entries read again each step, so what is added
+     * during the walk is reached, and a deleted entry is passed over.
+     */
+    private forOfValues(node: ts.ForOfStatement, values: Expr): Stmt[] {
+        return this.scoped(() => {
+            const t = values.type;
+            const of = this.define(`%of${this.next}`, t);
+            const i = this.define(`%at${this.next}`, F64);
+            const read = (l: Local): Expr => ({ e: 'read', place: { p: 'local', id: l.id }, type: l.type });
+            const step: Stmt = { s: 'assign', target: { p: 'local', id: i.id }, value: { e: 'bin', op: '+', l: read(i), r: { e: 'const', value: 1, type: F64 }, type: F64 } };
+            const bound: Expr = t.k === 'list' ? { e: 'lop', op: 'length', args: [read(of)], type: F64 } : { e: 'cop', op: 'slots', args: [read(of)], type: F64 };
+            const cond: Expr = { e: 'bin', op: '<', l: read(i), r: bound, type: BOOL };
+            const decl = ts.isVariableDeclarationList(node.initializer) ? node.initializer.declarations[0] : undefined;
+            if (!decl || node.initializer.kind !== ts.SyntaxKind.VariableDeclarationList) {
+                throw new NotInSubset(node, 'a for…of declares what it binds: `for (const x of xs)`');
+            }
+            const at = (op: 'keyAt' | 'valueAt', type: EirType): Expr => ({ e: 'cop', op, args: [read(of), read(i)], type });
+            const body = this.inLoop([step], () => this.scoped(() => {
+                const binds: Stmt[] = [];
+                const bind = (name: ts.BindingName, value: Expr): void => {
+                    if (!ts.isIdentifier(name)) throw new NotInSubset(name, 'a for…of binds a name, or [key, value] of a Map');
+                    binds.push({ s: 'let', id: this.define(name.text, value.type).id, value });
+                };
+                if (t.k === 'list') bind(decl.name, { e: 'lop', op: 'get', args: [read(of), read(i)], type: t.elem });
+                else if (t.k === 'set') bind(decl.name, at('keyAt', t.key));
+                else if (t.k === 'map') {
+                    const pattern = decl.name;
+                    // `[k, v]`, `[, v]` or `[k]`: a place left empty binds nothing.
+                    if (!ts.isArrayBindingPattern(pattern) || pattern.elements.length < 1 || pattern.elements.length > 2
+                        || pattern.elements.some((x) => ts.isBindingElement(x) && (x.dotDotDotToken || x.initializer))) {
+                        throw new NotInSubset(decl.name, 'a for…of over a Map binds [key, value]');
+                    }
+                    const [k, v] = pattern.elements;
+                    if (k && ts.isBindingElement(k)) bind(k.name, at('keyAt', t.key));
+                    if (v && ts.isBindingElement(v)) bind(v.name, at('valueAt', t.value));
+                }
+                return [...binds, ...this.stmt(node.statement)];
+            }));
+            // An entry deleted is passed over, the place still counted.
+            const skip: Stmt[] = t.k === 'list' ? [] : [{
+                s: 'if', cond: { e: 'not', v: { e: 'cop', op: 'liveAt', args: [read(of), read(i)], type: BOOL }, type: BOOL },
+                then: [structuredClone(step), { s: 'continue' }], otherwise: [],
+            }];
+            return [
+                { s: 'let', id: of.id, value: values },
+                { s: 'let', id: i.id, value: { e: 'const', value: 0, type: F64 } },
+                { s: 'while', cond, body: [...skip, ...body, step] },
+            ];
+        });
+    }
+
     /** `for (const [e, a, b] of query) { ... }` — the shape a system iterates rows in. */
     private rowLoop(node: ts.ForOfStatement): Stmt {
         if (!ts.isIdentifier(node.expression)) {
@@ -1129,6 +1193,9 @@ class SystemLowerer {
         // `xs.push(v)`, `xs.fill(0)`: an array changed, its answer dropped.
         const list = this.types ? this.listCall(node) : null;
         if (list) return [{ s: 'do', value: list }];
+        // `seen.add(e)`, `counts.set(k, n)`: a Set or a Map changed.
+        const coll = this.types ? this.collCall(node) : null;
+        if (coll) return [{ s: 'do', value: coll }];
         if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
             && callee.name.text === 'modify') {
             const target = this.tryLookup(callee.expression.text);
@@ -1537,6 +1604,79 @@ class SystemLowerer {
     }
 
     /** `xs.push(1)`, `xs.slice(2)` …: an array call, or null when the receiver is no array of numbers. */
+    /** `node` lowered when it is a Set or a Map, else null; nothing is lowered twice. */
+    private collOf(node: ts.Expression): Expr | null {
+        if (!this.types) return null;
+        const t = this.types.of(this.types.checker.getTypeAtLocation(node));
+        if (t?.k !== 'set' && t?.k !== 'map') return null;
+        const e = this.expr(node);
+        return e.type.k === 'set' || e.type.k === 'map' ? e : null;
+    }
+
+    /** `new Set<number>()`, `new Map<string, Hit>()`: an empty one, of the type it is written or wanted as. */
+    private newCollection(node: ts.NewExpression): Expr {
+        if ((node.arguments?.length ?? 0) > 0) {
+            throw new NotInSubset(node, `new ${(node.expression as ts.Identifier).text}(...) of values is not lowered: make it empty and add them`);
+        }
+        const checker = this.types!.checker;
+        const ctx = checker.getContextualType(node);
+        const t = (ctx ? this.types!.of(ctx) : null) ?? this.types!.of(checker.getTypeAtLocation(node));
+        if (t?.k !== 'set' && t?.k !== 'map') {
+            throw new NotInSubset(node, 'a Set or a Map keyed by numbers or strings, holding numbers, strings or objects, '
+                + 'its types written (`new Set<number>()`) or wanted (`const s: Set<string> = new Set()`)');
+        }
+        return { e: 'cop', op: 'make', args: [], type: t };
+    }
+
+    /** A key for `coll`: of its key type, or an entity where it is keyed by numbers (an entity is a number in JS). */
+    private collKey(node: ts.Expression, coll: Expr & { type: { k: 'set' | 'map' } }): Expr {
+        const e = this.expr(node);
+        const key = (coll.type as { key: EirType }).key;
+        if (sameType(e.type, key) || (key.k === 'f64' && e.type.k === 'entity')) return e;
+        throw new NotInSubset(node, `the key is a ${typeName(e.type)}, and the collection is keyed by ${typeName(key)}s`);
+    }
+
+    /** A Set's or a Map's method, or null when the receiver is neither. */
+    private collCall(node: ts.CallExpression): Expr | null {
+        const callee = node.expression;
+        if (!ts.isPropertyAccessExpression(callee)) return null;
+        const coll = this.collOf(callee.expression) as (Expr & { type: { k: 'set' | 'map' } }) | null;
+        if (!coll) return null;
+        const map = coll.type.k === 'map';
+        const name = callee.name.text;
+        const args = node.arguments;
+        const arity = (n: number): void => {
+            if (args.length !== n) throw new NotInSubset(node, `${name} takes ${n} argument(s) here`);
+        };
+        switch (name) {
+            case 'has': case 'delete':
+                arity(1);
+                return { e: 'cop', op: name, args: [coll, this.collKey(args[0]!, coll)], type: BOOL };
+            case 'clear':
+                arity(0);
+                return { e: 'cop', op: 'clear', args: [coll], type: VOID };
+            case 'add':
+                if (map) break;
+                arity(1);
+                return { e: 'cop', op: 'add', args: [coll, this.collKey(args[0]!, coll)], type: VOID };
+            case 'get':
+                if (!map) break;
+                arity(1);
+                return { e: 'cop', op: 'get', args: [coll, this.collKey(args[0]!, coll)], type: (coll.type as { value: EirType }).value };
+            case 'set': {
+                if (!map) break;
+                arity(2);
+                const key = this.collKey(args[0]!, coll);
+                const value = this.expr(args[1]!);
+                const want = (coll.type as { value: EirType }).value;
+                if (!sameType(value.type, want)) throw new NotInSubset(args[1]!, `the Map holds ${typeName(want)}s, not a ${typeName(value.type)}`);
+                return { e: 'cop', op: 'set', args: [coll, key, value], type: VOID };
+            }
+            default: break;
+        }
+        throw new NotInSubset(node, `${map ? 'Map' : 'Set'}.prototype.${name} is not in this layer`);
+    }
+
     private listCall(node: ts.CallExpression): Expr | null {
         const callee = node.expression;
         if (!ts.isPropertyAccessExpression(callee)) return null;
@@ -2040,6 +2180,14 @@ class SystemLowerer {
         if (text) return text;
         const list = this.types ? this.listCall(node) : null;
         if (list) return list;
+        const coll = this.types ? this.collCall(node) : null;
+        if (coll) {
+            if (coll.type.k === 'void') {
+                throw new NotInSubset(node, `${(node.expression as ts.PropertyAccessExpression).name.text}() is called as a statement: `
+                    + 'JS answers the collection, which this layer does not hand back');
+            }
+            return coll;
+        }
         // A module-level pure function, called by name.
         if (ts.isIdentifier(callee)) {
             const target = this.fns.get(callee.text);
@@ -2245,6 +2393,9 @@ class SystemLowerer {
                 }
                 throw new NotInSubset(node, `operator '${tokenText(node.operatorToken.kind)}' on an object`);
             }
+            if (l.type.k === 'set' || l.type.k === 'map' || r.type.k === 'set' || r.type.k === 'map') {
+                throw new NotInSubset(node, `operator '${tokenText(node.operatorToken.kind)}' on a Set or a Map`);
+            }
             if (l.type.k === 'list' || r.type.k === 'list') {
                 // One array is one object here as in JS: === asks whether two names hold the same one.
                 if ((op === '==' || op === '!=') && sameType(l.type, r.type)) {
@@ -2300,6 +2451,14 @@ class SystemLowerer {
                 return this.listValue(x, type.elem, 'an array element');
             });
             return { e: 'lop', op: 'make', args: elems, type };
+        }
+        if (ts.isPropertyAccessExpression(node) && node.name.text === 'size') {
+            const coll = this.collOf(node.expression);
+            if (coll) return { e: 'cop', op: 'size', args: [coll], type: F64 };
+        }
+        if (this.types && ts.isNewExpression(node) && ts.isIdentifier(node.expression)
+            && (node.expression.text === 'Set' || node.expression.text === 'Map') && !this.tryLookup(node.expression.text)) {
+            return this.newCollection(node);
         }
         if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') {
             const arr = this.arrayLocal(node.expression);
@@ -3115,6 +3274,18 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         return props.length === 0 || props.some((p) => (p.flags & ts.SymbolFlags.Optional) !== 0) ? null : props;
     };
     const elemOf = (t: ts.Type): ts.Type | null => (checker.isArrayType(t) ? checker.getTypeArguments(t as ts.TypeReference)[0] ?? null : null);
+    /** The standard library's `Set<K>` or `Map<K, V>`, with its type arguments, or null. */
+    const collOf = (t: ts.Type): { kind: 'set' | 'map'; args: readonly ts.Type[] } | null => {
+        const symbol = t.getSymbol();
+        const name = symbol?.name;
+        if ((name !== 'Set' && name !== 'Map') || !(t.flags & ts.TypeFlags.Object)) return null;
+        // The standard library's, not a project's own class of the name.
+        if (!symbol!.declarations?.some((d) => /[\\/]typescript[\\/]lib[\\/]lib\.[^\\/]+\.d\.ts$/.test(d.getSourceFile().fileName))) return null;
+        const args = checker.getTypeArguments(t as ts.TypeReference);
+        return args.length === (name === 'Set' ? 1 : 2) ? { kind: name === 'Set' ? 'set' : 'map', args } : null;
+    };
+    /** A number branded with a tag (`Entity`): a number at run time. */
+    const branded = (t: ts.Type): boolean => t.isIntersection() && t.types.some((x) => (x.flags & ts.TypeFlags.NumberLike) !== 0);
     /**
      * A shape's key, by its structure: each field's name and what it is, a shape inside written out. Null
      * for what no shape holds (a string, a function), and for a shape that holds itself, which has no
@@ -3130,6 +3301,12 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
             return e && e !== 'bool' ? `${e}[]` : null;
         }
         if (stack.includes(t) || stack.length > 8) return null;
+        if (branded(t)) return 'f64';
+        const coll = collOf(t);
+        if (coll) {
+            const parts = coll.args.map((a) => keyOf(a, [...stack, t]));
+            return parts.every((p) => p) ? `${coll.kind}<${parts.join(',')}>` : null;
+        }
         const props = fieldsOf(t);
         if (!props) return null;
         const parts: string[] = [];
@@ -3153,8 +3330,15 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         seen.set(key, info);
         for (const p of props) {
             let ft = checker.getTypeOfSymbol(p);
-            // A string is counted, as an array is: a shape holding one is held by reference.
+            // A string is counted, as an array is: a shape holding one is held by reference. So is a Set or a Map,
+            // and the shapes a Map holds are held by reference too.
             if (stringLike(ft)) info.arrays = true;
+            const coll = collOf(ft);
+            if (coll) {
+                info.arrays = true;
+                for (const a of coll.args) { const k = note(a); if (k?.startsWith('{')) inArrays.add(k); }
+                continue;
+            }
             while (elemOf(ft)) {
                 info.arrays = true;
                 ft = elemOf(ft)!;
@@ -3180,7 +3364,16 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         }
     };
     const of = (t: ts.Type, depth = 0): EirType | null => {
-        if (t.flags & ts.TypeFlags.NumberLike) return F64;
+        if (t.flags & ts.TypeFlags.NumberLike || branded(t)) return F64;
+        const coll = collOf(t);
+        if (coll) {
+            const key = of(coll.args[0]!, depth + 1);
+            if (!key || (key.k !== 'f64' && key.k !== 'string')) return null;
+            if (coll.kind === 'set') return { k: 'set', key };
+            const value = of(coll.args[1]!, depth + 1);
+            if (!value || (value.k !== 'f64' && value.k !== 'string' && value.k !== 'obj')) return null;
+            return { k: 'map', key, value };
+        }
         if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
         if (stringLike(t)) return STRING;
         const elem = elemOf(t);
@@ -3200,7 +3393,7 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
             const ft = of(checker.getTypeOfSymbol(p), depth + 1);
             if (!ft) return null;
             // A shape held by value holds numbers, booleans and shapes held by value; one held by reference, any of these.
-            if (held ? ft.k === 'struct' : ft.k === 'obj' || ft.k === 'list' || ft.k === 'string') return null;
+            if (held ? ft.k === 'struct' : ft.k === 'obj' || ft.k === 'list' || ft.k === 'string' || ft.k === 'set' || ft.k === 'map') return null;
             fields.push([p.name, ft]);
         }
         let name = byKey.get(key);
@@ -3224,6 +3417,8 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
                 const k = note(base);
                 if (k?.startsWith('{')) inArrays.add(k);
             }
+            // What a Set or a Map holds is held as an array's elements are.
+            for (const a of collOf(base)?.args ?? []) { const k = note(a); if (k?.startsWith('{')) inArrays.add(k); }
             note(base);
         }
         ts.forEachChild(node, walk);
