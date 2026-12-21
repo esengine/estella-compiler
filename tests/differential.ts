@@ -48,7 +48,7 @@ export interface DifferentialResult {
 }
 
 /** What the harness's C needs of the runtime. */
-export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean }
+export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean; state: boolean }
 
 /** How a module's calls are drawn and shown: inputs from a seed, answers as text. */
 export interface Codec {
@@ -356,6 +356,16 @@ export function codec(
         // A module with arrays of strings may throw (a method of undefined) without any object.
         const throws = objects || refs.nilStrings;
         const boxed = [...lowered.structs.values()].filter((d) => d.boxed);
+        // The shapes a call hands over or answers: the rest are the module's own, a class's among them.
+        const crossing = new Set<string>();
+        const cross = (t: EirType): void => {
+            if (t.k === 'list') cross(t.elem);
+            if ((t.k !== 'obj' && t.k !== 'struct') || crossing.has(t.name)) return;
+            crossing.add(t.name);
+            for (const [, ft] of lowered.structs.get(t.name)!.fields) cross(ft);
+        };
+        for (const f of fns) { cross(f.ret); f.params.forEach((p) => cross(p.type)); }
+        const shownShapes = boxed.filter((d) => crossing.has(d.name));
         const cases = fns.map((f, k) => {
             const setup: string[] = [];
             const after: string[] = [];
@@ -482,7 +492,7 @@ export function codec(
     }
 ` : ''}
     ${refs.stringLists ? `/* "S,n,t41,h,u,..." as an array of strings the call borrows: h a hole, u undefined. */
-    static es_slist *mkslist(char *s) {
+    static __attribute__((unused)) es_slist *mkslist(char *s) {
         if (niltok(*s)) return (es_slist *)niltok(*s);
         uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
         es_slist *r = es_slist_alloc(n);
@@ -517,7 +527,7 @@ export function codec(
     }
 ` : ''}
     ${refs.lists ? `/* "l,n,e0,h,..." as an array the call borrows: h a hole. */
-    static inline es_list *mklist(char *s) {
+    static __attribute__((unused)) es_list *mklist(char *s) {
         if (niltok(*s)) return (es_list *)niltok(*s);
         uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
         es_list *r = es_list_alloc(n);
@@ -636,7 +646,7 @@ ${refs.lists ? `            if (arrkind[j] == 'n') es_list_drop((es_list *)arr[j
     /* "p,k" the table's object k, "p,u" undefined. */
     static __attribute__((unused)) void *objarg(char *s) { return niltok(s[2]) ? niltok(s[2]) : ob[atoi(s + 2)]; }
 ${refs.objectLists ? `    /* "L,n,e0,h,u,..." as an array of the table's objects: h a hole, u undefined. */
-    static es_olist *mkolist(char *s) {
+    static __attribute__((unused)) es_olist *mkolist(char *s) {
         if (niltok(*s)) return (es_olist *)niltok(*s);
         uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
         es_olist *r = es_olist_alloc(n);
@@ -649,9 +659,9 @@ ${refs.objectLists ? `    /* "L,n,e0,h,u,..." as an array of the table's objects
         }
         return r;
     }
-` : ''}${boxed.map((def) => `    static __attribute__((unused)) void show_${def.name}(es_s_${def.name} *o);
+` : ''}${shownShapes.map((def) => `    static __attribute__((unused)) void show_${def.name}(es_s_${def.name} *o);
 ${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(es_olist *l);
-` : ''}`).join('')}${boxed.map((def) => `    static void show_${def.name}(es_s_${def.name} *o) {
+` : ''}`).join('')}${shownShapes.map((def) => `    static void show_${def.name}(es_s_${def.name} *o) {
         int k;
         if (shownil(o)) return;
         if (((es_obj *)o)->rc == 0xDEADDEADu) { printf("dead"); return; }
@@ -699,6 +709,7 @@ ${refs.objectLists ? `    static void showl_${def.name}(es_olist *l) {
             default: return 7;
             }
         }
+        ${refs.state ? 'es_module_end();' : ''}
         ${strings || refs.lists || objects ? 'printf("live %ld\\n", es_ref_live);' : ''}
         return 0;
     }
@@ -716,7 +727,7 @@ export function differential(
     lowered: ModuleLowering,
     native: Native,
     names: readonly string[],
-    options: { calls?: number; seed?: number; inputs?: readonly (readonly FnArg[])[] } = {},
+    options: { calls?: number; seed?: number; inputs?: readonly (readonly FnArg[])[]; interleave?: boolean } = {},
 ): DifferentialResult {
     const { decode, encode, harness, tuples: drawn } = codec(lowered, options);
     // Given inputs, every function takes those; else each draws its own.
@@ -730,7 +741,7 @@ export function differential(
     writeFileSync(join(dir, 'module.c'), c.source);
     const refs: Refs = {
         strings: c.decls.includes('es_str_make'), lists: c.decls.includes('es_list_alloc'),
-        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'),
+        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'), state: c.decls.includes('es_module_end'),
     };
     const counted = refs.strings || refs.lists || refs.objects;
     writeFileSync(join(dir, 'main.c'), harness(fns, refs));
@@ -746,8 +757,13 @@ export function differential(
     const lines: string[] = [];
     const expected: string[] = [];
     const interpreted: string[] = [];
-    fns.forEach((f, k) => {
-        for (const args of tuples(f.params.map((p) => p.type))) {
+    // One call of each function in turn, rather than all of one's: what one leaves in a module's variables, others see.
+    const draws = fns.map((f) => [...tuples(f.params.map((p) => p.type))]);
+    const turns: [EirFn, number, FnArg[]][] = [];
+    if (options.interleave) for (let i = 0; i < Math.max(0, ...draws.map((d) => d.length)); i++) fns.forEach((f, k) => { if (draws[k]![i]) turns.push([f, k, draws[k]![i]!]); });
+    else fns.forEach((f, k) => { for (const a of draws[k]!) turns.push([f, k, a]); });
+    {
+        for (const [f, k, args] of turns) {
             const call = `${f.name}(${encode(args, f)})`;
             const js = copyArgs(args);
             // The layer's one stated difference: returning a read from outside an
@@ -760,7 +776,7 @@ export function differential(
             lines.push(`${k} ${encode(args, f)}`);
             expected.push(`${call} = ${want}`);
         }
-    });
+    }
     if (build) return { build, interpreted, compiled: [], run: null, calls: expected.length };
     // Three threads show a parallel loop's as well as every core does, and leave the machine the others.
     const run = spawnSync(exe, [], {

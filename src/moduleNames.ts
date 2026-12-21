@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2024-present ESEngine Team
+/**
+ * @file    moduleNames.ts
+ * @brief   What a module's names stand for: its functions, its classes' members and its variables, each found by
+ *          the checker's symbol, and who may reach a variable.
+ *
+ * @details A name alone says too little: two files may each have a `clamp`, and a method is found by the type of
+ *          what it is called on. Every function, method, accessor and constructor is one entry with a name of its
+ *          own (`Counter.add`, a second `clamp` `clamp__2`).
+ *
+ *          A variable the compiled code holds is a variable of its own, apart from the JS module's. So it is
+ *          known who reaches each: code run as the module loads may not (the compiled module does not run it),
+ *          and what a wrapper leaves to JS decides which may be compiled at all (build.ts).
+ */
+import ts from 'typescript';
+import { START } from './eir';
+
+/** One function the language layer compiles: a function, or a class's method, accessor or constructor. */
+export interface Entry {
+    /** Its own among the module's, and a C name but for characters `cFn` replaces. */
+    readonly name: string;
+    readonly kind: 'fn' | 'method' | 'static' | 'get' | 'set' | 'new';
+    readonly decl: ts.SignatureDeclaration | ts.ClassDeclaration;
+    readonly params: readonly ts.ParameterDeclaration[];
+    readonly body: ts.ConciseBody | null;
+    /** The class it is a member of. */
+    readonly cls: ts.ClassDeclaration | null;
+    /** An entry point of the module. */
+    readonly exported: boolean;
+    /** Callable by code outside the module: exported, or a member of an exported class. */
+    readonly open: boolean;
+    readonly sf: ts.SourceFile;
+}
+
+/** A variable declared at the top of a file. */
+export interface ModuleVar {
+    readonly name: string;
+    readonly decl: ts.VariableDeclaration;
+    readonly exported: boolean;
+    /** Its place in the order the variables are given their first values. */
+    readonly order: number;
+}
+
+const modified = (n: ts.Node, k: ts.SyntaxKind): boolean =>
+    (ts.canHaveModifiers(n) ? ts.getModifiers(n) : undefined)?.some((m) => m.kind === k) ?? false;
+const exportedOf = (n: ts.Node): boolean => modified(n, ts.SyntaxKind.ExportKeyword);
+
+/** Why the class is not compiled, or null. */
+export function classRefusal(decl: ts.ClassDeclaration, extended: boolean): string | null {
+    const name = decl.name?.text ?? 'a class';
+    if (decl.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) return `class ${name} extends another`;
+    if (extended) return `class ${name} is extended by another`;
+    if (decl.typeParameters) return `class ${name} is generic`;
+    if (ts.canHaveDecorators(decl) && ts.getDecorators(decl)) return `class ${name} is decorated`;
+    for (const m of decl.members) {
+        if (ts.isIndexSignatureDeclaration(m)) return `class ${name} has an index signature`;
+        // A method named by a value (`[Symbol.iterator]`) is only not compiled; a field is part of what an instance is.
+        if (m.name && ts.isComputedPropertyName(m.name) && ts.isPropertyDeclaration(m)) return `class ${name} has a computed field name`;
+        if (modified(m, ts.SyntaxKind.AccessorKeyword)) return `class ${name} has an accessor field`;
+    }
+    return null;
+}
+
+export class ModuleNames {
+    readonly entries: Entry[] = [];
+    readonly vars: ModuleVar[] = [];
+    // By declaration: a member read through an instance whose type mentions `this` has a symbol of its own.
+    private readonly byDecl = new Map<ts.Node, Entry>();
+    private readonly ctors = new Map<ts.Node, Entry>();
+    private readonly varOf = new Map<ts.Node, ModuleVar>();
+    private readonly extended = new Set<ts.Symbol>();
+    private readonly taken = new Set<string>();
+
+    constructor(private readonly checker: ts.TypeChecker, private readonly sources: readonly ts.SourceFile[]) {
+        // Exported names first: each is its C name.
+        for (const only of [true, false]) for (const sf of sources) this.collect(sf, only);
+        const at = new Map(sources.map((sf, i) => [sf, i]));
+        this.entries.sort((a, b) => at.get(a.sf)! - at.get(b.sf)! || a.decl.pos - b.decl.pos);
+        let order = 0;
+        for (const sf of sources) {
+            for (const st of sf.statements) {
+                if (!ts.isVariableStatement(st)) continue;
+                for (const d of st.declarationList.declarations) {
+                    if (!ts.isIdentifier(d.name) || (d.initializer && isFunction(d.initializer))) continue;
+                    const v: ModuleVar = { name: this.own(d.name.text), decl: d, exported: exportedOf(st), order: order++ };
+                    this.vars.push(v);
+                    this.varOf.set(d, v);
+                }
+            }
+        }
+        const heritage = (n: ts.Node): void => {
+            if (ts.isClassLike(n)) {
+                for (const h of n.heritageClauses ?? []) {
+                    if (h.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+                    for (const t of h.types) { const s = this.symbolOf(t.expression); if (s) this.extended.add(s); }
+                }
+            }
+            ts.forEachChild(n, heritage);
+        };
+        sources.forEach(heritage);
+    }
+
+    private own(name: string): string {
+        let out = name;
+        const c = (s: string): string => s.replace(/[^A-Za-z0-9_]/g, '_');
+        for (let n = 2; this.taken.has(c(out)); n++) out = `${name}__${n}`;
+        // Its C name, and that of the function giving a variable of the name its first value.
+        this.taken.add(c(out)).add(c(START + out));
+        return out;
+    }
+
+    private collect(sf: ts.SourceFile, exported: boolean): void {
+        const add = (e: Omit<Entry, 'sf' | 'name'>, said: string, on: ts.Node, to = this.byDecl): void => {
+            const entry: Entry = { ...e, name: this.own(said), sf };
+            this.entries.push(entry);
+            to.set(on, entry);
+        };
+        for (const st of sf.statements) {
+            if (exportedOf(st) !== exported) continue;
+            if (ts.isFunctionDeclaration(st) && st.name && st.body) {
+                add({ kind: 'fn', decl: st, params: st.parameters, body: st.body, cls: null, exported, open: exported }, st.name.text, st);
+            } else if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.Const)) {
+                for (const d of st.declarationList.declarations) {
+                    const init = d.initializer;
+                    if (!ts.isIdentifier(d.name) || !init || !isFunction(init)) continue;
+                    add({ kind: 'fn', decl: init, params: init.parameters, body: init.body, cls: null, exported, open: exported }, d.name.text, d);
+                }
+            } else if (ts.isClassDeclaration(st) && st.name) this.members(st, exported, add);
+        }
+    }
+
+    private members(cls: ts.ClassDeclaration, exported: boolean,
+        add: (e: Omit<Entry, 'sf' | 'name'>, said: string, on: ts.Node, to?: Map<ts.Node, Entry>) => void): void {
+        const own = { cls, exported: false, open: exported };
+        const name = cls.name!.text;
+        let ctor: ts.ConstructorDeclaration | null = null;
+        for (const m of cls.members) {
+            if (ts.isConstructorDeclaration(m)) { if (m.body) ctor = m; continue; }
+            if (m.name && ts.isComputedPropertyName(m.name)) continue;
+            const fixed = modified(m, ts.SyntaxKind.StaticKeyword);
+            if (ts.isMethodDeclaration(m) && m.body) {
+                add({ ...own, kind: fixed ? 'static' : 'method', decl: m, params: m.parameters, body: m.body }, `${name}.${memberText(m.name)}`, m);
+            } else if (ts.isGetAccessor(m) && m.body && !fixed) {
+                add({ ...own, kind: 'get', decl: m, params: [], body: m.body }, `${name}.get ${memberText(m.name)}`, m);
+            } else if (ts.isSetAccessor(m) && m.body && !fixed) {
+                add({ ...own, kind: 'set', decl: m, params: m.parameters, body: m.body }, `${name}.set ${memberText(m.name)}`, m);
+            }
+        }
+        add({ ...own, kind: 'new', decl: ctor ?? cls, params: ctor?.parameters ?? [], body: ctor?.body ?? null }, `new ${name}`, cls, this.ctors);
+    }
+
+    /** What `node` names, an import followed to what it imports. */
+    symbolOf(node: ts.Node): ts.Symbol | null {
+        // `{ x }` names both a property and the value it is given.
+        const s = node.parent && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+            ? this.checker.getShorthandAssignmentValueSymbol(node.parent) : this.checker.getSymbolAtLocation(node);
+        if (!s) return null;
+        return s.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(s) : s;
+    }
+
+    /** The function a name calls, or a class's member a member name reads or calls. */
+    entry(node: ts.Node): Entry | null {
+        return this.declared(node, this.byDecl, (e) => e.kind !== 'set');
+    }
+
+    /** The accessor a member name writes through. */
+    setter(node: ts.Node): Entry | null {
+        return this.declared(node, this.byDecl, (e) => e.kind === 'set');
+    }
+
+    /** What `new C(...)` runs. */
+    maker(node: ts.Expression): Entry | null {
+        return this.declared(node, this.ctors);
+    }
+
+    variable(node: ts.Node): ModuleVar | null {
+        return this.declared(node, this.varOf);
+    }
+
+    /** What `of` has for a declaration of what `node` names. */
+    private declared<T>(node: ts.Node, of: ReadonlyMap<ts.Node, T>, is: (t: T) => boolean = () => true): T | null {
+        for (const d of this.symbolOf(node)?.declarations ?? []) {
+            const t = of.get(d);
+            if (t !== undefined && is(t)) return t;
+        }
+        return null;
+    }
+
+    /** The class a type's values are instances of, when it is one of the module's. */
+    classOf(t: ts.Type): { decl: ts.ClassDeclaration; symbol: ts.Symbol; why: string | null } | null {
+        if (!t.isClass() && !((t as ts.TypeReference).target?.isClass?.())) return null;
+        const symbol = t.getSymbol();
+        const decl = symbol?.declarations?.find(ts.isClassDeclaration);
+        if (!symbol || !decl || !this.sources.includes(decl.getSourceFile())) return null;
+        const why = classRefusal(decl, this.extended.has(symbol)) ?? (this.ctors.has(decl) ? null : `class ${symbol.name} is not at the top of a file`);
+        return { decl, symbol, why };
+    }
+
+    private links: Map<string, Set<string>> | null = null;
+
+    /**
+     * Who mentions what: each entry, `var x` for the code giving a variable its first value, and LOADING for
+     * what else runs as the module loads, to the entries and variables (`var x`) it names. Naming a class is
+     * naming all its members: what holds an instance may call any of them, through whatever type.
+     */
+    private mentions(): Map<string, Set<string>> {
+        if (this.links) return this.links;
+        const out = new Map<string, Set<string>>();
+        const membersOf = new Map<ts.ClassDeclaration, string[]>();
+        for (const e of this.entries) if (e.cls) membersOf.set(e.cls, [...(membersOf.get(e.cls) ?? []), e.name]);
+        const owners = new Map<ts.Node, string>();
+        for (const e of this.entries) {
+            owners.set(e.decl, e.name);
+            // A constructor runs the fields' initializers too.
+            if (e.kind === 'new') {
+                for (const m of e.cls!.members) if (ts.isPropertyDeclaration(m) && !modified(m, ts.SyntaxKind.StaticKeyword)) owners.set(m, e.name);
+            }
+        }
+        for (const e of this.entries) if (e.kind === 'new' && ts.isClassDeclaration(e.decl)) owners.delete(e.decl);
+        for (const v of this.vars) owners.set(v.decl, `var ${v.name}`);
+        const visit = (n: ts.Node, owner: string): void => {
+            if (ts.isTypeNode(n) || ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
+            const own = owners.get(n) ?? owner;
+            if ((ts.isIdentifier(n) || ts.isPrivateIdentifier(n)) && !isDeclaredName(n)) {
+                const to = (name: string): void => { let set = out.get(own); if (!set) out.set(own, set = new Set()); set.add(name); };
+                for (const d of this.symbolOf(n)?.declarations ?? []) {
+                    const v = this.varOf.get(d);
+                    if (v) to(`var ${v.name}`);
+                    const e = this.byDecl.get(d);
+                    if (e) to(e.name);
+                    const made = this.ctors.get(d);
+                    if (made) for (const name of membersOf.get(made.cls!) ?? []) to(name);
+                }
+            }
+            ts.forEachChild(n, (c) => visit(c, own));
+        };
+        for (const sf of this.sources) visit(sf, LOADING);
+        this.links = out;
+        return out;
+    }
+
+    /** Everything that may read or write `v`, by itself or through what it calls: entries, `var y`, LOADING. */
+    reach(v: ModuleVar): ReadonlySet<string> {
+        const links = this.mentions();
+        const back = this.back ??= (() => {
+            const m = new Map<string, string[]>();
+            for (const [from, tos] of links) for (const t of tos) { const l = m.get(t); if (l) l.push(from); else m.set(t, [from]); }
+            return m;
+        })();
+        const seen = new Set<string>();
+        const work = [`var ${v.name}`];
+        while (work.length > 0) {
+            for (const from of back.get(work.pop()!) ?? []) {
+                if (seen.has(from)) continue;
+                seen.add(from);
+                // What reads a variable whose first value came of this one reads that value, not this.
+                if (!from.startsWith('var ') && from !== LOADING) work.push(from);
+            }
+        }
+        return seen;
+    }
+
+    private back: Map<string, string[]> | null = null;
+}
+
+/** The code that runs as the module loads and gives no variable its value. */
+export const LOADING = '%loading';
+
+function isFunction(e: ts.Expression): e is ts.ArrowFunction | ts.FunctionExpression {
+    return ts.isArrowFunction(e) || ts.isFunctionExpression(e);
+}
+
+export function memberText(name: ts.PropertyName | ts.MemberName): string {
+    return ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) ? name.text : '?';
+}
+
+/** Whether `n` is the name of what its parent declares, rather than a use of one. */
+function isDeclaredName(n: ts.Node): boolean {
+    const p = n.parent as ts.Node & { readonly name?: ts.Node };
+    return p.name === n && !ts.isPropertyAccessExpression(p) && !ts.isShorthandPropertyAssignment(p) && ts.isDeclarationStatement(p as ts.Statement)
+        || (p.name === n && (ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isClassElement(p) || ts.isPropertyAssignment(p) || ts.isBindingElement(p)));
+}

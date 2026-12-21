@@ -21,8 +21,8 @@ import { basename, dirname, extname, join, relative, resolve, sep } from 'node:p
 import ts from 'typescript';
 import { CFLAGS, emitModuleC } from './codegen';
 import { crossesInMemory, inMemoryName, nilNumber } from './codegen/functions';
-import type { EirFn, EirType, StructDef } from './eir';
-import { lowerModule } from './frontend';
+import { STATE, type EirFn, type EirType, type StructDef } from './eir';
+import { lowerModule, type ModuleLowering } from './frontend';
 import { HOLE_HI, HOLE_LO } from './runtime';
 
 export type BuildTarget = 'c' | 'wasm';
@@ -71,10 +71,50 @@ export function findEmcc(): string | null {
 /** The numbers that cross in memory (functions.ts `crossesInMemory`) have this many places, one a parameter. */
 const SLOTS = 32;
 
-/** Whether the wrapper can pass a function's values across: numbers, booleans, typed arrays, strings, arrays, objects held by reference. */
-function crossable(f: EirFn): boolean {
-    const value = (t: EirType): boolean => t.k === 'f64' || t.k === 'bool' || t.k === 'array' || t.k === 'string' || t.k === 'list' || t.k === 'obj';
+/**
+ * Whether the wrapper can pass a function's values across: numbers, booleans, typed arrays, strings, arrays, objects
+ * held by reference. Not an instance of a class, whose methods JS would miss, nor a Set or a Map.
+ */
+function crossable(f: EirFn, structs: ReadonlyMap<string, StructDef>): boolean {
+    const value = (t: EirType, seen: readonly string[] = []): boolean => {
+        switch (t.k) {
+            case 'f64': case 'bool': case 'array': case 'string': return true;
+            case 'list': return value(t.elem, seen);
+            case 'obj': {
+                const def = structs.get(t.name)!;
+                return !def.cls && (seen.includes(t.name) || def.fields.every(([, ft]) => value(ft, [...seen, t.name])));
+            }
+            default: return false;
+        }
+    };
     return f.params.length <= SLOTS && f.params.every((p) => value(p.type)) && (value(f.ret) || f.ret.k === 'void') && f.ret.k !== 'array';
+}
+
+/**
+ * Whether a call leaves something in both: one the types allow may still be left to JS (arrays that share memory,
+ * objects with more than their shape), and an array or an object answered may be one a variable holds, JS given a copy.
+ */
+function mayFallBack(f: EirFn): boolean {
+    return f.ret.k === 'list' || f.ret.k === 'obj' || f.params.some((p) => p.type.k === 'list' || p.type.k === 'obj') || f.params.filter((p) => p.type.k === 'array').length > 1;
+}
+
+/**
+ * The functions of `fns` to leave to JS, each with the variable that says so. A module variable here is another than
+ * the JS module's: so all that may reach one runs here, or none of it does.
+ */
+function split(fns: readonly EirFn[], variables: ModuleLowering['variables']): Map<string, string> {
+    const out = new Map<string, string>();
+    for (let more = true; more;) {
+        more = false;
+        for (const v of variables) {
+            if (!v.changes) continue;
+            const here = fns.filter((f) => v.reach.has(f.name) && !out.has(f.name));
+            const whole = !v.exported && here.length === [...v.reach.values()].filter((open) => open).length && !here.some(mayFallBack);
+            if (whole) continue;
+            for (const f of here) { out.set(f.name, v.name); more = true; }
+        }
+    }
+    return out;
 }
 
 const CTOR: Record<string, string> = {
@@ -132,7 +172,7 @@ function writeJs(files: readonly string[], out: string, written: string[]): stri
 }
 
 /** The wrapper: the JS __estella_module re-exported, each compiled function in front of its JS one. */
-function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean): string {
+function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean, stateful: ReadonlySet<string>): string {
     const boxed = [...structs.values()].filter((d) => d.boxed);
     const shapeOf = (t: EirType): string | null => {
         const o = t.k === 'obj' ? t : t.k === 'list' && t.elem.k === 'obj' ? t.elem : null;
@@ -141,30 +181,32 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
     // Each shape held by reference: its place among them (es_obj_new's kind), and each field's kind.
     const fieldKind = (t: EirType): unknown => (t.k === 'bool' ? 'b' : t.k === 'f64' ? 'n' : t.k === 'string' ? 's'
         : t.k === 'obj' ? { o: t.name } : t.k === 'list' && t.elem.k === 'obj' ? { L: t.elem.name } : t.k === 'list' && t.elem.k === 'string' ? 'S' : 'l');
-    const shapes = Object.fromEntries(boxed.map((d, kind) => [d.name, { kind, fields: d.fields.map(([n, t]) => [n, fieldKind(t), t.nil ?? 0, d.optional?.includes(n) ? 1 : 0]) }]));
+    const shapes = Object.fromEntries(boxed.flatMap((d, kind) => (d.cls || d.name === STATE || d.fields.some(([, t]) => t.k === 'set' || t.k === 'map') ? [] : [[d.name, { kind, fields: d.fields.map(([n, t]) => [n, fieldKind(t), t.nil ?? 0, d.optional?.includes(n) ? 1 : 0]) }]])));
     const functions = fns.map((f) => {
         const params = f.params.map((_, i) => `p${i}`);
         const arrays = f.params.flatMap((p, i) => (p.type.k === 'array' ? [{ i, ctor: CTOR[p.type.elem]! }] : []));
         const lines = [`export function ${f.name}(${params.join(', ')}) {`];
+        // What reaches the module's own variables may not run as JS, which has others: a caller the types do not allow is told so.
+        const other = stateful.has(f.name) ? `throw new TypeError('${f.name}: an argument of another type than it is declared with');` : `return __estella_js.${f.name}(${params.join(', ')});`;
         /** What a check of parameter i lets through besides its kind: the nothing its type has. */
         const orNone = (i: number): string => (f.params[i]!.type.nil ? ` && !__estella_none(p${i}, ${f.params[i]!.type.nil})` : '');
-        for (const a of arrays) lines.push(`    if (!(p${a.i} instanceof ${a.ctor})) return __estella_js.${f.name}(${params.join(', ')});`);
+        for (const a of arrays) lines.push(`    if (!(p${a.i} instanceof ${a.ctor})) ${other}`);
         const texts = f.params.flatMap((p, i) => (p.type.k === 'string' ? [i] : []));
-        for (const i of texts) lines.push(`    if (typeof p${i} !== 'string'${orNone(i)}) return __estella_js.${f.name}(${params.join(', ')});`);
-        if (arrays.length > 1) lines.push(`    if (__estella_shared(${arrays.map((a) => `p${a.i}`).join(', ')})) return __estella_js.${f.name}(${params.join(', ')});`);
+        for (const i of texts) lines.push(`    if (typeof p${i} !== 'string'${orNone(i)}) ${other}`);
+        if (arrays.length > 1) lines.push(`    if (__estella_shared(${arrays.map((a) => `p${a.i}`).join(', ')})) ${other}`);
         // An array of numbers and nothing else: holes are fine, an element that is no number or a key that is no index is not.
         const lists = f.params.flatMap((p, i) => (p.type.k === 'list' && p.type.elem.k === 'f64' ? [i] : []));
         // A function with objects keeps every array and object it hands over in one place, so one held twice is one.
         const textList = (t: EirType): boolean => t.k === 'list' && t.elem.k === 'string';
         const objectsIn = f.params.some((p) => shapeOf(p.type) || textList(p.type)) || shapeOf(f.ret) !== null || textList(f.ret);
         const slists = f.params.flatMap((p, i) => (textList(p.type) ? [i] : []));
-        for (const i of slists) lines.push(`    if (!__estella_text_list(p${i})${orNone(i)}) return __estella_js.${f.name}(${params.join(', ')});`);
-        for (const i of lists) lines.push(`    if (!__estella_plain(p${i})${orNone(i)}) return __estella_js.${f.name}(${params.join(', ')});`);
+        for (const i of slists) lines.push(`    if (!__estella_text_list(p${i})${orNone(i)}) ${other}`);
+        for (const i of lists) lines.push(`    if (!__estella_plain(p${i})${orNone(i)}) ${other}`);
         // Objects of their shape and nothing else, and arrays of only those: anything else runs as JS.
         const objs = f.params.flatMap((p, i) => (p.type.k === 'obj' ? [{ i, shape: shapeOf(p.type)! }] : []));
         const olists = f.params.flatMap((p, i) => (p.type.k === 'list' && p.type.elem.k === 'obj' ? [{ i, shape: shapeOf(p.type)! }] : []));
-        for (const o of objs) lines.push(`    if (!__estella_shaped(p${o.i}, ${o.shape})${orNone(o.i)}) return __estella_js.${f.name}(${params.join(', ')});`);
-        for (const o of olists) lines.push(`    if (!__estella_shaped_list(p${o.i}, ${o.shape})${orNone(o.i)}) return __estella_js.${f.name}(${params.join(', ')});`);
+        for (const o of objs) lines.push(`    if (!__estella_shaped(p${o.i}, ${o.shape})${orNone(o.i)}) ${other}`);
+        for (const o of olists) lines.push(`    if (!__estella_shaped_list(p${o.i}, ${o.shape})${orNone(o.i)}) ${other}`);
         const retShape = shapeOf(f.ret);
         const holding = objectsIn;
         if (!holding && (lists.length > 0 || f.ret.k === 'list')) lines.push('    const held = new Map();');
@@ -653,10 +695,15 @@ export function build(options: BuildOptions): BuildReport {
     }
 
     const wasmFns = lowered.exports.map((n) => lowered.fns.get(n)!).filter((f) => {
-        if (crossable(f)) return true;
-        kept.push({ name: f.name, why: 'it takes or returns an object of a fixed shape no array holds, which the wrapper does not pass to wasm' });
+        if (crossable(f, lowered.structs)) return true;
+        kept.push({ name: f.name, why: 'it takes or returns an object of a fixed shape no array holds, an instance of a class, a Set or a Map, which the wrapper does not pass to wasm' });
         return false;
     });
+    const apart = split(wasmFns, lowered.variables);
+    for (const [name, v] of apart) {
+        kept.push({ name, why: `it may reach the module variable '${v}', which code left to JS may reach too` });
+        wasmFns.splice(wasmFns.findIndex((f) => f.name === name), 1);
+    }
     const c = emitModuleC(lowered.fns, wasmFns.map((f) => f.name), lowered.structs, { nilInMemory: true });
     write('estella_lang.h', c.header);
     write(`${name}.c`, c.source);
@@ -691,7 +738,8 @@ export function build(options: BuildOptions): BuildReport {
     if (built.status !== 0) throw new Error(`build: emcc failed:\n${built.stderr}`);
     written.push(wasmFile);
     const entry = writeJs(files, out, written);
-    write(`${name}.js`, wrapper(name, entry, wasmFns, lowered.structs, objects || stringLists));
+    write(`${name}.js`, wrapper(name, entry, wasmFns, lowered.structs, c.decls.includes('es_take_thrown'),
+        new Set(wasmFns.filter((f) => lowered.variables.some((v) => v.changes && v.reach.has(f.name))).map((f) => f.name))));
     write(`${name}.d.ts`, `// GENERATED by @estella/compiler — do not edit.\nexport * from '${entry}';\n`);
     return { name, target: 'wasm', compiled: wasmFns.map((f) => f.name), kept, written };
 }

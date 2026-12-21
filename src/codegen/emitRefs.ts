@@ -5,7 +5,7 @@
  * @brief   Strings, arrays and objects: each borrowed for the statement, or owned by what receives it.
  */
 import { BOOL, F64, STR_RECEIVER_OPS, type Expr, type Local } from '../eir';
-import { cField, cName, collC, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
+import { STATE_C, cField, cName, collC, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
 import { seq } from './emitState';
 import { PlaceEmitter } from './emitPlaces';
 
@@ -20,6 +20,7 @@ export abstract class RefEmitter extends PlaceEmitter {
      */
     protected borrowed(e: Expr): string {
         if (e.e === 'as') return this.borrowed(e.v);
+        if (e.e === 'needs') return this.needed(e, this.borrowed(e.v));
         if (e.e === 'lop' && e.op === 'get') return `((${cType(e.type)})${this.listValue(e)})`;
         if (e.e === 'oop' && e.op === 'get') return this.objValue(e);
         if (e.e === 'cop' && (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt')) return `((${cType(e.type)})${this.collValue(e)})`;
@@ -32,7 +33,10 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'text': return this.lit(e.value);
             case 'nil': return this.nothing(e);
             case 'as': return this.strBorrow(e.v);
+            case 'state': return `(&${STATE_C})`;
+            case 'needs': return this.needed(e, this.strBorrow(e.v));
             case 'bind': return this.bound(e, () => this.strBorrow(e.body));
+            case 'seq': return `((void)${this.expr(e.first)}, ${this.strBorrow(e.body)})`;
             case 'read': return this.read(e.place, e.type);
             case 'select':
                 return `(${coerce(this.expr(e.cond), e.cond.type, BOOL)} ? ${this.strBorrow(e.then)} : ${this.strBorrow(e.otherwise)})`;
@@ -47,7 +51,10 @@ export abstract class RefEmitter extends PlaceEmitter {
             // Nothing is counted by no one.
             case 'nil': return this.nothing(e);
             case 'as': return this.strOwned(e.v);
+            case 'state': return `${refFns(e.type).retain}(&${STATE_C})`;
+            case 'needs': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'bind': return this.bound(e, () => this.strOwned(e.body));
+            case 'seq': return `((void)${this.expr(e.first)}, ${this.strOwned(e.body)})`;
             case 'read': case 'select': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'lop': return this.listOwned(e);
             case 'cop': return this.collOwned(e);
@@ -78,6 +85,11 @@ export abstract class RefEmitter extends PlaceEmitter {
             default: break;
         }
         throw new Error(`codegen: ${e.e} does not make a string`);
+    }
+
+    /** `v`, what `e` reads, thrown for where it is nothing, unless the analysis knows it is something. */
+    protected needed(e: Expr & { e: 'needs' }, v: string): string {
+        return this.mayBeUndefined(e.v) ? this.defined(v, e.type, 1, e.name) : v;
     }
 
     /** undefined or null, as a value of its type holds it. */

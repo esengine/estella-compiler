@@ -10,7 +10,7 @@ import { planLocals } from '../reprs';
 import type { FnFacts } from '../facts';
 import { num } from '../runtime';
 import { BOOL, F64, type EirFn, type Expr, type Stmt } from '../eir';
-import { cName, coerce, cType, decl, isRef, MATH_C, refFns, STORE, structC, test, WRAPS, zeroOf, fnSignature } from './ctypes';
+import { cName, coerce, cType, decl, isRef, MATH_C, refFns, STORE, structC, test, WRAPS, zeroOf, fnSignature, STATE_C } from './ctypes';
 import { readsOf, storedObjects } from './walk';
 import { seq } from './emitState';
 import { LoopEmitter } from './emitLoops';
@@ -69,6 +69,9 @@ export class FnEmitter extends LoopEmitter {
                 return `es_bit(${cName(this.local(e.base.id))} + ${at.offset}u, ${at.bit}u)`;
             }
             case 'nil': return this.nothing(e);
+            case 'seq': return `((void)${this.expr(e.first)}, ${this.expr(e.body)})`;
+            case 'state': return `(&${STATE_C})`;
+            case 'needs': return this.needed(e, this.expr(e.v));
             case 'as': return this.retyped(e);
             case 'isnil': return this.isNil(e);
             case 'nileq': {

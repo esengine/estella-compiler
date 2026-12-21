@@ -9,7 +9,7 @@ import { offsetOf } from '../loops';
 import { C_TYPE, wholeConst, type Repr as NumRepr } from '../reprs';
 import type { FieldOffsets, Leaf } from '../abi';
 import { num } from '../runtime';
-import { BOOL, F64, type ArrayElem, type BitOp, type EirType, type Expr, type Place } from '../eir';
+import { bindsIn, BOOL, F64, readsLocal, type ArrayElem, type BitOp, type EirType, type Expr, type Place } from '../eir';
 import { BIT_C, cField, cFn, cName, coerce, cType, decl, isRef, LOAD, MATH_C, offsetMacro } from './ctypes';
 import { EmitterState, seq } from './emitState';
 
@@ -58,6 +58,10 @@ export abstract class PlaceEmitter extends EmitterState {
             case 'neg': return `(-${this.as(e.v, r)})`;
             case 'bin': {
                 const bit = BIT_C[e.op as BitOp];
+                if (!bit && (this.writes(e.l) || this.writes(e.r))) {
+                    const { pre, vals: [l, rr] } = this.ordered([e.l, e.r], (c, x) => `((${C_TYPE[r]})${coerce(c, x.type, F64)})`);
+                    return seq(pre, `(${l} ${e.op} ${rr})`);
+                }
                 if (!bit) return `(${this.as(e.l, r)} ${e.op} ${this.as(e.r, r)})`;
                 if (this.writes(e.l) || this.writes(e.r)) {
                     const { pre, vals: [l, rr] } = this.ordered([e.l, e.r], (c, x) => `es_u32(${coerce(c, x.type, F64)})`);
@@ -101,8 +105,11 @@ export abstract class PlaceEmitter extends EmitterState {
         if (!parts.some((p) => this.writes(p))) {
             return { pre, vals: parts.map((p, k) => show(borrow && isRef(p.type) ? this.borrowed(p) : this.expr(p), p, k)) };
         }
+        // A local is no callee's to change, but an assignment read as a value writes one.
+        const later = parts.map((_, k) => new Set(parts.slice(k + 1).flatMap((p) => bindsIn(p).map((b) => b.id))));
+        const kept = (p: Expr, k: number): boolean => this.stable(p) && !(later[k]!.size > 0 && readsLocal(p, later[k]!));
         const vals = parts.map((p, k) => {
-            if (k === parts.length - 1 || this.stable(p) || p.type.k === 'array' || p.type.k === 'struct') return show(this.expr(p), p, k);
+            if (k === parts.length - 1 || kept(p, k) || p.type.k === 'array' || p.type.k === 'struct') return show(this.expr(p), p, k);
             const h = this.temp('h');
             this.decls.push(isRef(p.type) ? `${cType(p.type)}${h} = NULL;` : `${decl(cType(p.type), h)} = 0;`);
             pre.push(`${h} = ${this.expr(p)}`);

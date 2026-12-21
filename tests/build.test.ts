@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -168,6 +168,34 @@ describe('build', () => {
         const spot = (nils as unknown as Record<string, (...a: unknown[]) => object>)['fields']!;
         expect(Object.keys(spot(1))).toEqual(['x', 'next']);
         expect(Object.keys(spot(1, 't')).sort()).toEqual(['next', 'tag', 'x']);
+        // A module's variables and classes, call after call, each seeing what the ones before it left.
+        const classFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/classes.ts');
+        const classOut = mkdtempSync(join(tmpdir(), 'estella-build-classes-'));
+        const classReport = build({ files: [classFile], out: classOut, target: 'wasm' });
+        const classLowered = lowerModule([classFile]);
+        expect([...classReport.compiled].sort()).toEqual([...classLowered.exports].sort());
+        const classes = (await import(pathToFileURL(join(classOut, 'classes.js')).href)) as Native;
+        const classNative = (await import(pathToFileURL(classFile).href)) as Native;
+        const cc = codec(classLowered, { calls: 40, seed: 3 });
+        const draws = classLowered.exports.map((name) => ({ f: classLowered.fns.get(name)!, args: [...cc.tuples(classLowered.fns.get(name)!.params.map((p) => p.type))] }));
+        const classWrong: string[] = [];
+        for (let k = 0; k < 40; k++) {
+            for (const { f, args } of draws) {
+                if (!args[k]) continue;
+                const a = copyArgs(args[k]!), b = copyArgs(args[k]!);
+                const want = cc.decode(answerOf(() => classNative[f.name]!(...a)), a, f);
+                const got = cc.decode(answerOf(() => classes[f.name]!(...b)), b, f);
+                if (got !== want) classWrong.push(`${f.name}(${cc.encode(args[k]!, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(classWrong.slice(0, 5)).toEqual([]);
+        // One function that reaches a variable and stays JS keeps every other that does; what reaches none compiles.
+        const partFile = join(classOut, 'part.ts');
+        writeFileSync(partFile, 'let n = 0;\nexport let open = 1;\nexport function up(): number { return ++n; }\nexport function odd(): unknown { n = 0; return /x/; }\n'
+            + 'export function openUp(): number { return ++open; }\nlet own = 5;\nexport function mine(): number { return ++own; }\nexport function pure(x: number): number { return x + 1; }\nconst xs = [1];\nexport function whole(): number[] { return xs; }\n');
+        const part = build({ files: [partFile], out: join(classOut, 'part'), target: 'wasm' });
+        expect([...part.compiled].sort()).toEqual(['mine', 'pure']);
+        expect(part.kept.find((x) => x.name === 'up')?.why).toMatch(/module variable 'n'/);
         // The object handed back is the caller's own; one made in C is a new JS object, the same one wherever it is.
         const pts = [{ x: 1, y: 2 }, { x: 5, y: 0 }];
         expect(objs.best!(pts)).toBe(pts[1]);

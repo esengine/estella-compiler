@@ -49,7 +49,16 @@ type Ret = 'number' | 'string' | 'number[]' | 'Pt' | 'Pt[]';
 /** The one shape a generated module keeps in arrays. */
 // The function keeps Pt in an array, so the module holds it by reference wherever it appears.
 export const SHAPE = 'interface Pt { x: number; y: number; on: boolean }\nfunction ptKeep(ps: Pt[]): Pt[] { return ps; }\n'
-    + 'interface Bag { n: number; xs: number[]; pts: Pt[]; head: Pt; tag: string }';
+    + 'interface Bag { n: number; xs: number[]; pts: Pt[]; head: Pt; tag: string }\n'
+    + `class Acc {
+    n: number; log: number[] = []; last: Pt | null = null; private tag = 'a';
+    constructor(n: number, public k = 2) { this.n = n; }
+    add(v: number): this { this.n = this.n * this.k + v; if (this.log.length < 8) this.log.push(v); else this.log = [v]; return this; }
+    at(i: number): number { return this.log[i]!; }
+    get value(): number { return this.n; }
+    set value(v: number) { this.n = v; this.k = -this.k; this.tag = this.tag.length > 3 ? 'b' : this.tag + 'c'; }
+    hold(p: Pt): number { const was = this.last; this.last = p; return was ? was.x : this.tag.length; }
+}`;
 
 interface Fn {
     readonly name: string;
@@ -329,7 +338,9 @@ class Generator {
      * Whether it writes Sets and Maps: decided from a stream of its own, so a program without them draws from `r`
      * exactly what it drew before they existed, and every seed that was a program before is the same program.
      */
-    constructor(private readonly r: () => number, private readonly collections = false, private readonly nothing = false) {
+    constructor(private readonly r: () => number, private readonly collections = false, private readonly nothing = false,
+        /** What the program's module variables are named after, or null where it has none and uses no class. */
+        private readonly module: string | null = null) {
         this.strings = r() < 0.5;
         this.arrays = r() < 0.4;
         this.objects = r() < 0.35;
@@ -376,6 +387,7 @@ class Generator {
         if (roll < 0.68) return `Math.${this.pick(MATH2)}(${this.expr(sc, depth + 1)}, ${this.expr(sc, depth + 1)})`;
         if (roll < 0.72) return `(${this.cond(sc, depth + 1)} ? ${this.expr(sc, depth + 1)} : ${this.expr(sc, depth + 1)})`;
         if (roll < 0.75) return `(${this.pick(['-', '~'])}(${this.expr(sc, depth + 1)}))`;
+        if (this.module && this.chance(0.15)) return this.stateNumber(sc, depth);
         if (this.nothing && this.chance(0.2)) return this.nilNumber(sc, depth);
         if (this.collections && (sc.sets.length > 0 || sc.maps.length > 0) && this.chance(0.15)) return this.collNumber(sc, depth);
         if (this.strings && roll < 0.8) return this.textNumber(sc, depth);
@@ -447,6 +459,7 @@ class Generator {
     }
 
     private stmt(sc: Scope): string[] {
+        if (this.module && this.chance(0.3)) return this.stateStmt(sc);
         if (this.nothing && this.chance(0.3)) return this.nilStmt(sc);
         if (this.collections && this.chance(0.3)) return this.collStmt(sc);
         if (this.strings && this.chance(0.25)) return this.textStmt(sc);
@@ -463,7 +476,7 @@ class Generator {
         if (roll < 0.4) {
             const v = this.pick(sc.writes);
             const op = this.pick(['=', '=', '+=', '-=', '*=', '|=', '^=', '>>>=', '%=']);
-            return [`${v} ${op} ${this.expr(sc, 0)};`];
+            return [`${v} ${op} ${this.module && v.startsWith(this.module) ? this.known(sc, 0) : this.expr(sc, 0)};`];
         }
         if (roll < 0.45) return [`${this.pick(sc.writes)}${this.pick(['++', '--'])};`];
         if (roll < 0.55 && sc.arrays.length > 0) {
@@ -482,7 +495,7 @@ class Generator {
         }
         if (roll < 0.75) return [`if (${this.cond(sc, 0)}) return ${this.answer(sc)};`];
         if (roll < 0.9 && sc.depth < 2 && sc.counters.length < 2) return this.loop(sc);
-        return [`${this.pick(sc.writes)} = ${this.expr(sc, 0)};`];
+        return [`${this.pick(sc.writes)} = ${this.module ? this.known(sc, 0) : this.expr(sc, 0)};`];
     }
 
     private answer(sc: Scope): string {
@@ -546,6 +559,55 @@ class Generator {
         }
         if (sc.nilPts.length > 0 && this.chance(0.3)) return [`${this.pick(sc.nilPts)} = ${this.chance(0.5) ? this.pick(['null', 'undefined']) : this.item(sc, 1)};`];
         return [`${n} = ${this.maybe(sc, 0)};`];
+    }
+
+    /** The declarations of the program's module variables, and their names by what they hold. */
+    readonly declared: string[] = [];
+    private readonly held = { nums: [] as string[], nils: [] as string[], lists: [] as string[], pts: [] as string[], accs: [] as string[] };
+
+    /** The module's variables, some of each kind; written first, so every function may use them. */
+    private declare(): void {
+        if (!this.module || this.declared.length > 0) return;
+        const add = (to: string[], text: (name: string) => string): void => { const n = `${this.module}${this.declared.length}`; to.push(n); this.declared.push(text(n)); };
+        add(this.held.nums, (n) => `let ${n} = ${this.pick(LITERALS)};`);
+        add(this.held.nums, (n) => `let ${n} = ${this.held.nums[0]} * 2;`);
+        add(this.held.accs, (n) => `let ${n} = new Acc(${this.pick(LITERALS)});`);
+        if (this.nothing) add(this.held.nils, (n) => `let ${n} = null as number | null | undefined;`);
+        if (this.arrays) add(this.held.lists, (n) => `let ${n}: number[] = [1, ${this.pick(LITERALS)}];`);
+        if (this.objects) add(this.held.pts, (n) => `let ${n}: Pt | null | undefined = ${this.chance(0.5) ? 'null' : '{ x: 1, y: 2, on: false }'};`);
+    }
+
+    /** A number that is no element an array may lack: what a field holds must be one (the layer refuses the rest). */
+    private known(sc: Scope, depth: number): string {
+        return `(1 * ${this.expr(sc, depth + 1)})`;
+    }
+
+    /** A number out of an assignment, an increment, or an object of a class. */
+    private stateNumber(sc: Scope, depth: number): string {
+        const acc = this.chance(0.7) ? this.pick(this.held.accs) : `new Acc(${this.known(sc, depth + 1)})`;
+        if (sc.writes.length > 0 && this.chance(0.5)) {
+            const v = this.pick(sc.writes);
+            return this.pick([`(${v} = ${this.known(sc, depth + 1)})`, `${v}++`, `(++${v})`, `(${v} -= ${this.known(sc, depth + 1)})`, `${v}--`]);
+        }
+        switch (this.pick(['value', 'add', 'at', 'n', 'set', 'hold'])) {
+            case 'add': return `${acc}.add(${this.known(sc, depth + 1)}).value`;
+            case 'at': return `(${acc}.at(${this.index(sc)}) | 0)`;
+            case 'n': return this.pick([`${acc}.n++`, `(--${acc}.k)`, `(${acc}.n += ${this.known(sc, depth + 1)})`]);
+            case 'hold': return this.objects ? `${acc}.hold(${this.item(sc, depth + 1)})` : `${acc}.k`;
+            default: return `${acc}.value`;
+        }
+    }
+
+    private stateStmt(sc: Scope): string[] {
+        const acc = this.pick(this.held.accs);
+        switch (this.pick(['value', 'new', 'add', 'local', 'last', 'cap'])) {
+            case 'value': return [`${acc}.value = ${this.known(sc, 0)};`];
+            case 'new': return [`${acc} = new Acc(${this.known(sc, 1)}${this.chance(0.4) ? `, ${this.known(sc, 1)}` : ''});`];
+            case 'add': return [`${acc}.add(${this.known(sc, 1)}).add(${this.known(sc, 1)});`];
+            case 'last': return this.held.pts.length > 0 ? [`${this.held.pts[0]} = ${acc}.last;`] : [`${acc}.log = [];`];
+            case 'cap': return this.held.lists.length > 0 ? [`if (${this.held.lists[0]}.length > 12) ${this.held.lists[0]} = ${this.held.lists[0]}.slice(3);`] : [`${acc}.k = 1;`];
+            default: { const v = this.fresh('v'); const line = `let ${v} = ${this.stateNumber(sc, 0)};`; sc.reads.push(v); sc.writes.push(v); return [line]; }
+        }
     }
 
     /** A key: a small whole number mostly, sometimes one rounded (NaN, -0 and big ones among them). */
@@ -717,6 +779,13 @@ class Generator {
             objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], words: [...words],
             sets: [], maps: [], walking: [], nils: [], nilPts: [], loop: null, depth: 0 };
         for (const b of bags) this.holdBag(sc, b);
+        this.declare();
+        sc.reads.push(...this.held.nums);
+        sc.writes.push(...this.held.nums);
+        sc.nils.push(...this.held.nils);
+        sc.lists.push(...this.held.lists);
+        sc.listWrites.push(...this.held.lists);
+        sc.nilPts.push(...this.held.pts);
         // The body's own statements in this scope, so its locals reach the return.
         const body: string[] = [];
         for (let k = 2 + Math.floor(this.r() * 5); k > 0; k--) body.push(...this.stmt(sc));
@@ -742,13 +811,15 @@ export function generateModule(seed: number, programs: number): { source: string
     const names: string[] = [];
     for (let p = 0; p < programs; p++) {
         const at = Math.floor(r() * 2 ** 31);
-        const g = new Generator(stream(at), stream(at ^ 0x2545f491)() < 0.35, stream(at ^ 0x6c078965)() < 0.4);
+        const g = new Generator(stream(at), stream(at ^ 0x2545f491)() < 0.35, stream(at ^ 0x6c078965)() < 0.4,
+            stream(at ^ 0x1b873593)() < 0.4 ? `M${p}_` : null);
         const count = 1 + Math.floor(r() * 3);
         for (let k = 0; k < count; k++) {
             const f = g.fn(`f${p}_`);
             parts.push(f.source);
             names.push(f.name);
         }
+        parts.push(...g.declared);
     }
     return { source: `${SHAPE}\n\n${parts.join('\n\n')}\n`, names };
 }

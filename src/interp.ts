@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { STR_RECEIVER_OPS, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { START, STR_RECEIVER_OPS, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -202,6 +202,13 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
         case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
         case 'nil': return (e.which === 1 ? undefined : null) as unknown as number;
+        case 'seq': evalExpr(e.first, frame, fns, host, owners); return evalExpr(e.body, frame, fns, host, owners);
+        case 'state': return stateOf(fns) as unknown as number;
+        case 'needs': {
+            const v = evalExpr(e.v, frame, fns, host, owners) as unknown;
+            if (v === undefined || v === null) throw new TypeError(`Cannot read properties of ${String(v)} (reading '${e.name}')`);
+            return v as number;
+        }
         case 'as': {
             const v = evalExpr(e.v, frame, fns, host, owners) as unknown;
             // Read as plain: ToNumber of what is not there; a boolean not there is false wherever it is read.
@@ -515,6 +522,19 @@ export function jsHost(world: EirWorld): EirHost {
 /** Run against a JS-object world. Shorthand for runSystemOn(sys, jsHost(world)). */
 export function runSystem(sys: EirSystem, world: EirWorld, fns: Fns = new Map()): void {
     runSystemOn(sys, jsHost(world), fns);
+}
+
+/** Each module's variables, made the first time one is asked for; a module is its functions. */
+const STATES = new WeakMap<Fns, Record<string, unknown>>();
+
+function stateOf(fns: Fns): Record<string, unknown> {
+    let state = STATES.get(fns);
+    if (!state) {
+        state = {};
+        STATES.set(fns, state);
+        for (const [name, f] of fns) if (name.startsWith(START)) exec(f.body, new Frame(), fns, NO_WORLD, new Map());
+    }
+    return state;
 }
 
 /** A host for code that touches no world: every question is a compiler bug. */

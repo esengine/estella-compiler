@@ -108,12 +108,27 @@ export function withNil(t: EirType, nil: number): EirType {
     return (nil === 0 ? plain : { ...plain, nil: nil as Nil }) as EirType;
 }
 
+/**
+ * The shape that holds a module's variables (`state`), one field each, and what the function giving a field its
+ * first value is named before the field: they run once, in the order the module's functions have them, before
+ * anything of the module's that reads one.
+ */
+export const STATE = 'ModuleState';
+export const START = '%start ';
+
+/** Whether `body` reads or writes a variable of the module itself, its callees aside. */
+export function usesState(body: unknown): boolean {
+    return JSON.stringify(body).includes('"e":"state"');
+}
+
 /** A fixed object shape: its fields, each a number, a boolean or another shape. */
 export interface StructDef {
     readonly name: string;
     readonly fields: readonly (readonly [string, EirType])[];
     /** Held by reference (`obj`), because the module keeps the shape in arrays. */
     readonly boxed?: boolean;
+    /** Of a class: only its constructor makes one, and one handed to JS would lack its methods. */
+    readonly cls?: boolean;
     /** The fields declared `f?`: undefined in one is the field not there, to what hands an object on to JS (build.ts). */
     readonly optional?: readonly string[];
 }
@@ -373,6 +388,12 @@ export type Expr =
     | { readonly e: 'nileq'; readonly l: Expr; readonly r: Expr; readonly type: EirType }
     /** `v` held in local `id`, then `body`: a value read more than once in an expression that takes it once (`a ?? b`). */
     | { readonly e: 'bind'; readonly id: number; readonly v: Expr; readonly body: Expr; readonly type: EirType }
+    /** `first` for what it does, then `body`: an assignment read as a value. */
+    | { readonly e: 'seq'; readonly first: Expr; readonly body: Expr; readonly type: EirType }
+    /** The module's variables, as one object: each is a field of it (`STATE`), so what holds of a field holds of one. */
+    | { readonly e: 'state'; readonly type: EirType }
+    /** `v`, the receiver of a method named `name`: where it is nothing, JS's TypeError before the arguments are taken. */
+    | { readonly e: 'needs'; readonly v: Expr; readonly name: string; readonly type: EirType }
     /** A Set's or a Map's operation; the collection is the first argument but for `make`. */
     | { readonly e: 'cop'; readonly op: CollOp; readonly args: readonly Expr[]; readonly type: EirType }
     /** `field` is the one `get` reads and `set` writes; `same` has none. */
@@ -628,6 +649,9 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'bin':
         case 'logic': return `(${exprText(e.l, locals)} ${e.op} ${exprText(e.r, locals)})`;
         case 'nil': return e.which === 1 ? 'undefined' : 'null';
+        case 'state': return 'module';
+        case 'seq': return `(${exprText(e.first, locals)}, ${exprText(e.body, locals)})`;
+        case 'needs': return `${exprText(e.v, locals)}!`;
         case 'as': return `(${exprText(e.v, locals)} as ${typeName(e.type)})`;
         case 'isnil': return `isnil${e.which}(${exprText(e.v, locals)})`;
         case 'nileq': return `(${exprText(e.l, locals)} === ${exprText(e.r, locals)})`;
@@ -715,6 +739,14 @@ export function bindsIn(e: Expr, out: { readonly id: number; readonly v: Expr }[
     return out;
 }
 
+/** Whether `e` reads a local of `ids`. */
+export function readsLocal(e: Expr, ids: ReadonlySet<number>): boolean {
+    let found = false;
+    const root = (p: Place): number => (p.p === 'local' ? p.id : root(p.base));
+    eachExpr(e, (x) => { if (x.e === 'read' && ids.has(root(x.place))) found = true; });
+    return found;
+}
+
 /** `visit` for `e` and every expression inside it, outermost first. */
 export function eachExpr(e: Expr, visit: (x: Expr) => void): void {
     visit(e);
@@ -725,13 +757,14 @@ export function eachExpr(e: Expr, visit: (x: Expr) => void): void {
 export function partsOf(e: Expr): readonly Expr[] {
     switch (e.e) {
         case 'bin': case 'logic': case 'nileq': return [e.l, e.r];
-        case 'neg': case 'not': case 'as': case 'isnil': return [e.v];
+        case 'neg': case 'not': case 'as': case 'isnil': case 'needs': return [e.v];
         case 'bind': return [e.v, e.body];
+        case 'seq': return [e.first, e.body];
         case 'select': return [e.cond, e.then, e.otherwise];
         case 'index': return [e.index];
         case 'object': return e.fields.map(([, v]) => v);
         case 'call': case 'strop': case 'lop': case 'cop': case 'oop': return e.args;
-        case 'const': case 'str': case 'read': case 'len': case 'text': case 'svc': case 'nil': return [];
+        case 'const': case 'str': case 'read': case 'len': case 'text': case 'svc': case 'nil': case 'state': return [];
     }
 }
 

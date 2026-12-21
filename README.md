@@ -111,6 +111,19 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   TypeError. `a + b` where neither side is surely a string (a number, or a
   string that may be undefined) is refused: JS adds those as numbers. A module
   without arrays of strings tests no string for it;
+- **Module variables**: `let` and `const` at the top of a file, of any type held
+  here but a typed array, read and written by functions; each is given its first
+  value before the first call that needs one. `es_module_end()` puts them back
+  and lets go of what they held. One that code run as the module loads may touch
+  is refused. In a wasm build they are apart from the JS module's, so the
+  functions reaching a variable are compiled all together or not at all;
+- **Classes** without `extends` or type parameters: fields, initializers, a
+  constructor (its parameters that are fields too), methods, static methods,
+  accessors and `#private` names. An instance is one object, counted. A
+  constructor may use `this` whole once every field has its value. A class whose
+  type holds itself is refused, as a shape is, and an instance does not cross to
+  JS;
+- **Assignments as values**: `i++`, `x = y = 0`, `(o.f += v)`;
 - **`undefined` and `null`**: any number, boolean, string, array, object, `Set`
   or `Map` may be typed `| undefined`, `| null` or both, a field or a parameter
   may be optional (`f?`) and a parameter may have a default. `??`, `?.`, `==`,
@@ -258,6 +271,7 @@ pnpm typecheck
 - `fuzz.test.ts` — random programs (`tests/fuzz/generate.ts`), half of them with strings and some with arrays of numbers or of objects, every function run the three ways, no string or array left alive; a failure names a seed, and `ESTELLA_FUZZ_SEED`, `_ROUNDS`, `_PROGRAMS`, `_CALLS` run it again or run more (a round costs one C build, so 200 functions in one is far quicker than eight of 25);
 - `text.test.ts` — strings, the three ways by code unit over inputs with surrogate pairs, lone halves and CJK, with no string left alive (`-DES_REF_COUNT`), and `String(x)` digit for digit over every power of two, random doubles and the ties where printf's rounding does not read back;
 - `lists.test.ts` — `number[]`, the three ways element by element with holes and keys that are not indices, no array left alive, and the refusals;
+- `classes.test.ts` — module variables and classes through a sequence of calls, the three ways;
 - `nil.test.ts` — undefined and null in every kind of value, the three ways;
 - `words.test.ts` — `string[]`, the three ways with undefined joined, compared, searched for and its methods throwing;
 - `objects.test.ts` — arrays of objects and objects holding arrays, the three ways with each call's objects and arrays numbered where first seen (so an alias and a copy differ), throws compared, no object left alive (one let go is kept and marked dead, so a count one short shows), and the refusals;

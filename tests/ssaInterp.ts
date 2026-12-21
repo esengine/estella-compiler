@@ -9,7 +9,7 @@
  *          is NaN. Beside each value it keeps whether that NaN came from such a
  *          read (JS's undefined), which only an observer looks at.
  */
-import { listOpRaw, textOp, type FnArg, type FnObject, type SsaFn, type SsaInst } from '../src/index';
+import { listOpRaw, START, textOp, type FnArg, type FnObject, type SsaFn, type SsaInst } from '../src/index';
 import { collOp, EirColl } from '../src/interp';
 
 type Value = number | boolean | FnObject | ArrayLike<number> | undefined;
@@ -30,6 +30,19 @@ function walk(o: FnObject, path: readonly string[]): { owner: FnObject; key: str
 
 export function runSsa(fns: ReadonlyMap<string, SsaFn>, name: string, args: readonly FnArg[], observe?: Observer): Value {
     return run(fns, fns.get(name)!, args.map((a) => ({ value: a as Value, undef: false })), observe).value;
+}
+
+/** Each module's variables, given their first values the first time one is asked for. */
+const STATES = new WeakMap<ReadonlyMap<string, SsaFn>, object>();
+
+function stateOf(fns: ReadonlyMap<string, SsaFn>): object {
+    let state = STATES.get(fns);
+    if (!state) {
+        state = {};
+        STATES.set(fns, state);
+        for (const [name, f] of fns) if (name.startsWith(START)) run(fns, f, []);
+    }
+    return state;
 }
 
 function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], observe?: Observer): Out {
@@ -124,6 +137,7 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                 }
                 case 'hold': set(inst, get(a[0]!)); break;
                 case 'nil': set(inst, { value: (inst.which === 1 ? undefined : null) as Value, undef: inst.which === 1 }); break;
+                case 'state': set(inst, { value: stateOf(fns) as unknown as Value, undef: false }); break;
                 case 'as': {
                     const v = get(a[0]!);
                     const nothing = (v.value as unknown) === undefined || (v.value as unknown) === null;

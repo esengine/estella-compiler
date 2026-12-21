@@ -29,7 +29,7 @@ function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'as': case 'isnil': case 'nileq': case 'bind': partsOf(e).forEach(expr); break;
+            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': for (const a of e.args) expr(a); break;
             case 'index': expr(e.index); break;
             case 'object': for (const [, v] of e.fields) expr(v); break;
@@ -118,8 +118,9 @@ class Inliner {
 
     private expr(e: Expr): Expr {
         switch (e.e) {
-            case 'const': case 'str': case 'read': case 'svc': case 'len': case 'nil': return e;
-            case 'as': case 'isnil': return { ...e, v: this.expr(e.v) };
+            case 'const': case 'str': case 'read': case 'svc': case 'len': case 'nil': case 'state': return e;
+            case 'as': case 'isnil': case 'needs': return { ...e, v: this.expr(e.v) };
+            case 'seq': return { ...e, first: this.expr(e.first), body: this.expr(e.body) };
             case 'nileq': return { ...e, l: this.expr(e.l), r: this.expr(e.r) };
             case 'bind': return { ...e, v: this.expr(e.v), body: this.expr(e.body) };
             case 'index': return { ...e, index: this.expr(e.index) };
@@ -170,8 +171,9 @@ class Inliner {
 /** Replace reads of the given locals with the expressions bound to them. */
 function substitute(e: Expr, subst: ReadonlyMap<number, Expr>): Expr {
     switch (e.e) {
-        case 'const': case 'str': case 'nil': return e;
-        case 'as': case 'isnil': return { ...e, v: substitute(e.v, subst) };
+        case 'const': case 'str': case 'nil': case 'state': return e;
+        case 'as': case 'isnil': case 'needs': return { ...e, v: substitute(e.v, subst) };
+        case 'seq': return { ...e, first: substitute(e.first, subst), body: substitute(e.body, subst) };
         case 'nileq': return { ...e, l: substitute(e.l, subst), r: substitute(e.r, subst) };
         case 'bind': {
             const to = subst.get(e.id);

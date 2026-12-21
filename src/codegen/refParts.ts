@@ -33,7 +33,8 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
     return {
         strings: shown.includes('"k":"string"'),
         lists: shown.includes('"k":"list","elem":{"k":"f64"}'),
-        objects: objectLists || shown.includes('"k":"obj"'),
+        // A method's receiver that may be nothing throws, which the objects' runtime does.
+        objects: objectLists || shown.includes('"k":"obj"') || shown.includes('"e":"needs"'),
         objectLists,
         stringLists: shown.includes('"k":"list","elem":{"k":"string"'),
         nilStrings: shown.includes('"k":"list","elem":{"k":"string"') || shown.includes('"k":"string","nil"'),

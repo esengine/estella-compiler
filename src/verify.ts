@@ -98,7 +98,10 @@ class Verifier {
             case 'nil':
                 if (!((e.type.nil ?? 0) & e.which)) this.fail(`${e.which === 1 ? 'undefined' : 'null'} is declared ${typeName(e.type)}`);
                 return e.type;
-            case 'as': {
+            case 'state':
+                if (e.type.k !== 'obj' || e.type.nil || !this.structs.has(e.type.name)) this.fail(`the module's variables declared ${typeName(e.type)}`);
+                return e.type;
+            case 'needs': case 'as': {
                 const t = this.exprType(e.v);
                 if (t && !sameType(withNil(t, 0), withNil(e.type, 0))) this.fail(`a ${typeName(t)} taken as a ${typeName(e.type)}`);
                 return e.type;
@@ -111,6 +114,12 @@ class Verifier {
                 const l = this.exprType(e.l);
                 const r = this.exprType(e.r);
                 if (l && r && (l.k !== r.k || (l.k !== 'f64' && l.k !== 'bool'))) this.fail(`a ${typeName(l)} compared with a ${typeName(r)}`);
+                return e.type;
+            }
+            case 'seq': {
+                this.exprType(e.first);
+                const b = this.exprType(e.body);
+                if (b && !sameType(b, e.type)) this.fail(`a sequence declared ${typeName(e.type)} is a ${typeName(b)}`);
                 return e.type;
             }
             case 'bind': {
@@ -538,7 +547,8 @@ export function verifyFn(
 ): VerifyError[] {
     const v = new Verifier({ name: fn.name, params: fn.params, locals: fn.locals, body: fn.body }, new Map(), fns, fn.ret, structs);
     for (const p of fn.params) {
-        if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct' && p.type.k !== 'string' && p.type.k !== 'list' && p.type.k !== 'obj') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
+        if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct' && p.type.k !== 'string' && p.type.k !== 'list' && p.type.k !== 'obj'
+            && p.type.k !== 'set' && p.type.k !== 'map') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
     }
     for (const s of fn.body) v.stmt(s);
     return v.errors;

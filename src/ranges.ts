@@ -415,7 +415,7 @@ export function analyzeRanges(
             case 'call': return i.type.k === 'f64' ? callee(i.fn) : mayBeUndefined(i.type) ? { ...NONE, undef: callee(i.fn).undef } : NONE;
             // A typed array has every element below its length: an index proved inside reads one, not undefined.
             case 'load': return insideArray(a[1]!, i.args[0]!) ? { ...LOADS[i.elem]! } : { ...LOADS[i.elem]!, nan: true, undef: true };
-            case 'object': case 'text': case 'isnil': case 'nileq': return NONE;
+            case 'object': case 'text': case 'isnil': case 'nileq': case 'state': return NONE;
             case 'nil': return { ...NONE, undef: i.which === 1, nul: i.which === 2 };
             // Read as plain: a number undefined is NaN and one null 0, each still known not to have been a number.
             case 'as': {

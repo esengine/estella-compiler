@@ -117,8 +117,11 @@ const C_KEYWORDS = new Set([
     '_Static_assert', '_Thread_local', 'bool', 'true', 'false', 'NULL',
 ]);
 
+/** The module's variables, a static of the module's own. */
+export const STATE_C = 'es_module_state';
+
 export function cField(name: string): string {
-    const safe = name.replace(/[^A-Za-z0-9_]/g, '_');
+    const safe = name.replace(/^#/, 'priv_').replace(/[^A-Za-z0-9_]/g, '_');
     return C_KEYWORDS.has(safe) || /^[0-9]/.test(safe) ? `${safe}_` : safe;
 }
 

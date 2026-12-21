@@ -50,13 +50,14 @@ export interface SharedBinding {
 }
 import { analyzeModule, mistakenPlain, undefinedComparison, undefinedList, undefinedPlus, undefinedText } from './ranges';
 import { buildSsa, type SsaFn } from './ssa';
+import { LOADING, memberText, ModuleNames, type Entry, type ModuleVar } from './moduleNames';
 import {
     BOOL, ENTITY, F64, HOST_ENC, NUMBERS, STR, STRING, VOID, type ListOp, type StrOp,
     type CompShape, type EirModule, type EirSystem, type EirType,
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type LeafEnc, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
-    type MathFn, typeName, ARRAY_CTORS, type StructDef, isRef, sameType, withNil, type Nil,
+    type MathFn, typeName, START, STATE, usesState, ARRAY_CTORS, type StructDef, isRef, sameType, withNil, type Nil,
 } from './eir';
 
 /** How a module function's types are read: through the checker, objects included. */
@@ -70,6 +71,10 @@ export interface ModuleTypes {
      * is an `obj`, held by reference, wherever it appears.
      */
     scan(node: ts.Node): void;
+    /** Note that something holds a value of `t` from one call to the next: a shape is then held by reference. */
+    hold(t: ts.Type): void;
+    /** What in a type that has no EIR type is not compiled, as a refusal says it: `Hit.owner is a function`. */
+    blame(t: ts.Type): string;
 }
 
 export interface Diagnostic {
@@ -391,6 +396,9 @@ interface Collected {
     readonly kind: RefusalKind;
 }
 
+/** The module's variables, as the object they are fields of. */
+const MODULE: Expr = { e: 'state', type: { k: 'obj', name: STATE } };
+
 class SystemLowerer {
     private readonly locals: Local[] = [];
     private next = 0;
@@ -478,6 +486,26 @@ class SystemLowerer {
     private readonly loopSteps: (readonly Stmt[])[] = [];
     /** Set in a module function: objects of a fixed shape, read through the checker. */
     types: ModuleTypes | null = null;
+    /** What names stand for, by the checker's symbols: the module's functions, its classes and its variables. */
+    names: ModuleNames | null = null;
+    /** The module's variables, as fields of one object: the field `v` is, or why it has none. */
+    variables: ((v: ModuleVar) => { readonly name: string; readonly type: EirType } | string) | null = null;
+    /** `this`: a method's receiver, or the object a constructor has made. */
+    private self: Local | null = null;
+    /** In a constructor before its object is made: each field's value so far, or null. */
+    private building: Map<string, Local | null> | null = null;
+
+    /** The module variable `node` names, as the field it is, or null when it names none. */
+    private moduleVar(node: ts.Node): { readonly name: string; readonly type: EirType } | null {
+        if (!this.names || !this.variables || !ts.isIdentifier(node)) return null;
+        const v = this.names.variable(node);
+        // A constant that folds is read as its value.
+        if (!v || ((v.decl.parent.flags & ts.NodeFlags.Const) && this.foldConst(node))) return null;
+        const at = this.variables(v);
+        if (typeof at === 'string') throw new NotInSubset(node, `'${v.name}' is ${at}`);
+        return at;
+    }
+
     /** Object locals that hold an object this function made: what it may return. */
     private readonly fresh = new Set<number>();
 
@@ -618,6 +646,126 @@ class SystemLowerer {
         return { name, params: bound, locals: this.locals.filter((l) => !paramIds.has(l.id)), body: stmts, ret };
     }
 
+    /** A function, or a member of a class: `this` its first parameter. */
+    lowerEntry(entry: Entry, ret: EirType, self: EirType | null): EirFn {
+        if (entry.kind === 'new') return this.lowerMaker(entry, ret as EirType & { k: 'obj' });
+        this.receiverParam(self);
+        const f = this.lowerBody(entry.name, entry.params, entry.body!, ret);
+        return this.self ? { ...f, params: [this.self, ...f.params], locals: f.locals.filter((l) => l.id !== this.self!.id) } : f;
+    }
+
+    /** The parameters `entry` is called with. */
+    signature(entry: Entry, self: EirType | null): Local[] {
+        this.receiverParam(entry.kind === 'new' ? null : self);
+        return [...(this.self ? [this.self] : []), ...this.bindParams(entry.params)];
+    }
+
+    private receiverParam(self: EirType | null): void {
+        if (!self) return;
+        this.self = { id: this.next++, name: 'this', type: self };
+        this.locals.push(this.self);
+    }
+
+    /**
+     * `new C(...)`: the fields' initializers in the order declared, the parameters that are fields, then the body.
+     * The object is made once every field has its value, and each value is held in a local till then: nothing can
+     * see a field that has none, which C could not tell from one that has. So what comes before may only give
+     * fields values (`this.x = ...`, as a statement of its own) and read those given.
+     */
+    private lowerMaker(entry: Entry, type: EirType & { k: 'obj' }): EirFn {
+        const cls = entry.cls!;
+        const def = this.types!.structs.get(type.name)!;
+        const bound = this.bindParams(entry.params);
+        const params = new Map(entry.params.map((p, i) => [p, bound[i]!]));
+        const out: Stmt[] = [];
+        const building = this.building = new Map<string, Local | null>(def.fields.map(([n]) => [n, null]));
+        const give = (name: string, value: Expr, node: ts.Node): void => {
+            const ft = def.fields.find(([n]) => n === name)?.[1];
+            if (!ft) throw new NotInSubset(node, `'${name}' is not a field of ${def.name}`);
+            const held = building.get(name);
+            if (held) { out.push({ s: 'assign', target: { p: 'local', id: held.id }, value }); return; }
+            const local: Local = { id: this.next++, name: `%this_${name}`, type: ft };
+            this.locals.push(local);
+            out.push({ s: 'let', id: local.id, value });
+            building.set(name, local);
+        };
+        const typeOf = (name: string): EirType => def.fields.find(([n]) => n === name)![1];
+        for (const m of cls.members) {
+            if (!ts.isPropertyDeclaration(m) || !def.fields.some(([n]) => n === memberText(m.name))) continue;
+            const name = memberText(m.name);
+            if (m.initializer) this.stated(m.initializer, out, () => give(name, this.valueFor(m.initializer!, typeOf(name), `field '${name}'`), m));
+            else if ((typeOf(name).nil ?? 0) & 1) give(name, { e: 'nil', which: 1, type: typeOf(name) }, m);
+        }
+        for (const p of entry.params) {
+            if (!ts.isParameterPropertyDeclaration(p, p.parent)) continue;
+            // The parameter as the body has it, its default taken.
+            const local = this.lookup(p, (p.name as ts.Identifier).text);
+            give(local.name, { e: 'read', place: { p: 'local', id: local.id }, type: local.type }, p);
+        }
+        const made = (): Stmt => {
+            const missing = [...building].find(([, l]) => !l);
+            if (missing) throw new NotInSubset(entry.decl, `the constructor of ${def.name} uses its object before '${missing[0]}' has a value`);
+            const value: Expr = { e: 'object', type, fields: [...building].map(([n, l]) => [n, { e: 'read', place: { p: 'local', id: l!.id }, type: l!.type }] as const) };
+            this.building = null;
+            this.self = { id: this.next++, name: 'this', type };
+            this.locals.push(this.self);
+            return { s: 'let', id: this.self.id, value };
+        };
+        this.fnReturn = VOID;
+        this.scoped(() => {
+            for (const st of entry.body && ts.isBlock(entry.body) ? entry.body.statements : []) {
+                const given = this.building ? this.fieldGiven(st) : null;
+                if (given) {
+                    this.stated(st, out, () => give(given.name, this.valueFor(given.value, typeOf(given.name), `field '${given.name}'`), st));
+                    continue;
+                }
+                if (this.building && usesThis(st)) out.push(made());
+                if (returnsIn(st)) throw new NotInSubset(st, 'a return in a constructor');
+                out.push(...this.stmt(st));
+            }
+        });
+        if (this.building) out.push(made());
+        out.push({ s: 'return', value: { e: 'read', place: { p: 'local', id: this.self!.id }, type } });
+        out.unshift(...this.prelude);
+        const paramIds = new Set([...params.values()].map((b) => b.id));
+        return { name: entry.name, params: bound, locals: this.locals.filter((l) => !paramIds.has(l.id)), body: out, ret: type };
+    }
+
+    /** `lower`, as a statement of its own: what it needs run first goes before what it adds. */
+    private stated(node: ts.Node, out: Stmt[], lower: () => void): void {
+        const outer = this.pending;
+        this.pending = [];
+        try {
+            const at = out.length;
+            lower();
+            out.splice(at, 0, ...this.pending);
+            for (const s of out.slice(at)) if (!this.origins.has(s)) this.origins.set(s, node);
+        } finally { this.pending = outer; }
+    }
+
+    /** `this.x = v` with nothing of `this` in `v` but fields already given, or null. */
+    private fieldGiven(st: ts.Statement): { name: string; value: ts.Expression } | null {
+        if (!ts.isExpressionStatement(st) || !ts.isBinaryExpression(st.expression) || st.expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null;
+        const { left, right } = st.expression;
+        if (!ts.isPropertyAccessExpression(left) || left.expression.kind !== ts.SyntaxKind.ThisKeyword || !this.building!.has(left.name.text)) return null;
+        const early = (n: ts.Node): boolean => (n.kind === ts.SyntaxKind.ThisKeyword
+            ? !(ts.isPropertyAccessExpression(n.parent) && this.building!.get(n.parent.name.text)) : ts.forEachChild(n, early) ?? false);
+        return early(right) ? null : { name: left.name.text, value: right };
+    }
+
+    /** A module variable's first value, as the function that gives it. */
+    lowerStart(name: string, field: { readonly name: string; readonly type: EirType }, init: ts.Expression | undefined): EirFn {
+        const out: Stmt[] = [];
+        this.fnReturn = VOID;
+        const give = (): void => {
+            const value: Expr = init ? this.valueFor(init, field.type, `'${field.name}'`) : { e: 'nil', which: 1, type: field.type };
+            out.push({ s: 'do', value: { e: 'oop', op: 'set', args: [MODULE, value], field: field.name, type: VOID } });
+        };
+        this.stated(init ?? ts.factory.createIdentifier(field.name), out, give);
+        out.unshift(...this.prelude);
+        return { name, params: [], locals: this.locals, body: out, ret: VOID };
+    }
+
     private returnOf(node: ts.Expression): Stmt {
         const want = this.fnReturn!;
         const value = want.k === 'struct' ? this.freshExpr(node) : this.nilExprFor(node, want);
@@ -650,8 +798,9 @@ class SystemLowerer {
                 ?? (this.types && !p.questionToken && p.type.kind === ts.SyntaxKind.StringKeyword ? STRING : null)
                 ?? (this.types ? structOrList(this.types.of(this.types.checker.getTypeAtLocation(p))) : null);
             if (!t) {
-                throw new NotInSubset(p.type, `a parameter must be annotated number, boolean${this.types
-                    ? ', string, number[], a typed array or an object of numbers and booleans' : ' or a typed array'}`);
+throw new NotInSubset(p.type, this.types
+                    ? `parameter '${p.name.text}' is of a type this layer does not hold: ${this.types.blame(this.types.checker.getTypeAtLocation(p))}`
+                    : 'a parameter must be annotated number, boolean or a typed array');
             }
             return this.define(p.name.text, t);
         });
@@ -1367,8 +1516,9 @@ class SystemLowerer {
     private callStmt(node: ts.CallExpression): Stmt[] {
         const callee = node.expression;
         // A module function called for what it does: its result, if any, dropped.
-        if (this.types && ts.isIdentifier(callee) && this.fns.has(callee.text)) {
-            const value = this.mathCall(node, true);
+        const member = this.memberCall(callee);
+        if (member || (this.types && ts.isIdentifier(callee) && this.fns.has(this.fnName(callee)))) {
+            const value = member ? this.callFn(node, member.name, node.arguments, member.receiver, true) : this.mathCall(node, true);
             // An object it makes still needs somewhere to be made.
             if (value.type.k === 'struct') return [{ s: 'let', id: this.define(`%dropped${this.locals.length}`, value.type).id, value }];
             return [{ s: 'do', value }];
@@ -1640,6 +1790,52 @@ class SystemLowerer {
         return [this.plainAssignment(node)];
     }
 
+    /**
+     * `x = v`, `x += v`, `++x` or `x++` read as a value: what the statement does, in an expression. The value written
+     * is held (`x++`'s, what was there) and so is what it is written to, which JS takes first.
+     */
+    private assigned(node: ts.Expression): Expr {
+        const outer = this.pending;
+        this.pending = [];
+        const stmts = this.assignment(node);
+        const drawn = this.pending;
+        this.pending = outer;
+        const last = stmts[stmts.length - 1]!;
+        const steps: { readonly id: number; readonly v: Expr }[] = [];
+        const hold = (v: Expr): Expr => {
+            if (v.e === 'const' || v.e === 'state') return v;
+            const local: Local = { id: this.next++, name: `%a${this.next}`, type: v.type };
+            this.locals.push(local);
+            steps.push({ id: local.id, v });
+            return { e: 'read', place: { p: 'local', id: local.id }, type: v.type };
+        };
+        for (const s of [...drawn, ...stmts.slice(0, -1)]) {
+            if (s.s !== 'let') throw new NotInSubset(node, 'an assignment read as a value, of a kind this layer only makes as a statement');
+            steps.push({ id: s.id, v: s.value });
+        }
+        const was = ts.isPostfixUnaryExpression(node);
+        /** What is written, and what the assignment reads as. */
+        const written = (v: Expr): { to: Expr; value: Expr } => {
+            if (!was) { const x = hold(v); return { to: x, value: x }; }
+            const sum = v.e === 'as' ? v.v : v;
+            if (sum.e !== 'bin') throw new NotInSubset(node, 'an increment of something that is no number');
+            const x = hold(sum.l);
+            const next: Expr = { ...sum, l: x };
+            return { to: v.e === 'as' ? { ...v, v: next } : next, value: x };
+        };
+        let out: Expr;
+        if (last.s === 'assign' && last.target.p === 'local') {
+            const { to, value } = written(last.value);
+            out = { e: 'bind', id: last.target.id, v: to, body: value, type: value.type };
+        } else if (last.s === 'do' && (last.value.e === 'oop' || last.value.e === 'lop') && last.value.type.k === 'void') {
+            const at = last.value.args.slice(0, -1).map(hold);
+            const { to, value } = written(last.value.args[last.value.args.length - 1]!);
+            out = { e: 'seq', first: { ...last.value, args: [...at, to] } as Expr, body: value, type: value.type };
+        } else throw new NotInSubset(node, 'an assignment read as a value, of a kind this layer only makes as a statement');
+        for (const { id, v } of steps.reverse()) out = { e: 'bind', id, v, body: out, type: out.type };
+        return out;
+    }
+
     /** Whether `target` is a field of a component row or a resource: memory the host lays out, filled field by field. */
     private inHostRow(target: ts.Expression): boolean {
         let root: ts.Expression = target;
@@ -1683,6 +1879,7 @@ class SystemLowerer {
     /** `{ x: a, y: b }` as a new object of its shape; each field holding an object is given a new one. */
     private objectLiteral(node: ts.ObjectLiteralExpression): Expr {
         const type = this.literalType(node);
+        if (type && this.types!.structs.get(type.name)?.cls) throw new NotInSubset(node, 'an object literal where an instance of a class is wanted');
         if (!type) {
             throw new NotInSubset(node, 'an object literal must be of numbers, booleans and such objects', 'permanent');
         }
@@ -1731,7 +1928,7 @@ class SystemLowerer {
         if (!this.types) return null;
         if (!this.types.checker.isArrayType(this.kindAt(node))) return null;
         const e = this.expr(node);
-        return e.type.k === 'list' ? e : null;
+        return e.type.k === 'list' ? this.member(node, e) : null;
     }
 
     /** A number for an array: its key, a value stored, an argument. */
@@ -1763,9 +1960,8 @@ class SystemLowerer {
     }
 
     /** `o.f = v`, `o.f += v`, `o.f++` on an object held by reference. */
-    private fieldWrite(node: ts.Expression, target: ts.PropertyAccessExpression, o: Expr, unary: boolean): Stmt[] {
-        const name = target.name.text;
-        const type = this.objField(target.name, o, name);
+    private fieldWrite(node: ts.Expression, target: ts.Expression, o: Expr, unary: boolean, name: string): Stmt[] {
+        const type = this.objField(target, o, name);
         const pre: Stmt[] = [];
         const reads = unary || (ts.isBinaryExpression(node) && node.operatorToken.kind !== ts.SyntaxKind.EqualsToken);
         // The object taken once, as JS takes it, though read and written.
@@ -1791,7 +1987,18 @@ class SystemLowerer {
         const t = this.types.of(this.kindAt(node));
         if (t?.k !== 'set' && t?.k !== 'map') return null;
         const e = this.expr(node);
-        return e.type.k === 'set' || e.type.k === 'map' ? e : null;
+        return e.type.k === 'set' || e.type.k === 'map' ? this.member(node, e) : null;
+    }
+
+    /** `e`, an array, a Set or a Map read for the member `node.m`: one that may be nothing throws there, as JS does. */
+    private member(node: ts.Expression, e: Expr): Expr {
+        if (e.e !== 'as' || e.type.nil || !e.v.type.nil) return e;
+        let at: ts.Node = node;
+        while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
+        const read = at.parent;
+        // Written (`xs.length = 0`), it throws once the value is taken, with other words: left to be proved.
+        if (!ts.isPropertyAccessExpression(read) || read.expression !== at || (ts.isBinaryExpression(read.parent) && read.parent.left === read)) return e;
+        return { e: 'needs', v: e.v, name: read.name.text, type: e.type };
     }
 
     /** `new Set<number>()`, `new Map<string, Hit>()`: an empty one, of the type it is written or wanted as. */
@@ -1801,7 +2008,7 @@ class SystemLowerer {
         }
         const checker = this.types!.checker;
         const ctx = checker.getContextualType(node);
-        const t = (ctx ? this.types!.of(ctx) : null) ?? this.types!.of(checker.getTypeAtLocation(node));
+        const t = (ctx ? this.types!.of(checker.getNonNullableType(ctx)) : null) ?? this.types!.of(checker.getTypeAtLocation(node));
         if (t?.k !== 'set' && t?.k !== 'map') {
             throw new NotInSubset(node, 'a Set or a Map keyed by numbers or strings, holding numbers, strings or objects, '
                 + 'its types written (`new Set<number>()`) or wanted (`const s: Set<string> = new Set()`)');
@@ -1886,7 +2093,7 @@ class SystemLowerer {
 
     /** `e` if nothing it reads can change by the time it is read again, else a local holding it, set by `pre`. */
     private once(e: Expr, pre: Stmt[]): Expr {
-        const plain = (x: Expr): boolean => x.e === 'const' || (x.e === 'read' && x.place.p === 'local')
+        const plain = (x: Expr): boolean => x.e === 'const' || x.e === 'state' || (x.e === 'read' && x.place.p === 'local')
             || ((x.e === 'bin') && plain(x.l) && plain(x.r)) || (x.e === 'neg' && plain(x.v));
         if (plain(e)) return e;
         const local: Local = { id: this.next++, name: `%once${this.next}`, type: e.type };
@@ -1999,9 +2206,19 @@ class SystemLowerer {
         // `a[i]! += v`: under noUncheckedIndexedAccess the target is written with a `!`.
         while (target && (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))) target = target.expression;
         if (target && ts.isPropertyAccessExpression(target)) {
+            const setter = this.names?.setter(target.name);
+            if (setter || this.names?.entry(target.name)?.kind === 'get') {
+                if (!setter) throw new NotInSubset(node, `'${target.name.text}' has no setter`);
+                if (unary || !ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken) {
+                    throw new NotInSubset(node, `'${target.name.text}' is read and written through accessors in one operation`);
+                }
+                return [{ s: 'do', value: this.callFn(node, setter.name, [node.right], [this.receiver(target.expression, target.name.text)], true) }];
+            }
             const o = this.objOf(target.expression);
-            if (o) return this.fieldWrite(node, target, o, unary);
+            if (o) return this.fieldWrite(node, target, o, unary, target.name.text);
         }
+        const variable = target && this.moduleVar(target);
+        if (variable) return this.fieldWrite(node, target!, MODULE, unary, variable.name);
         if (target && ts.isPropertyAccessExpression(target) && target.name.text === 'length') return this.lengthWrite(node, target, unary);
         if (!target || !ts.isElementAccessExpression(target)) return null;
         const pre: Stmt[] = [];
@@ -2366,6 +2583,69 @@ class SystemLowerer {
      * backend and the interpreter would be free to disagree — and a pixel gate
      * would go red on trig rather than on a bug.
      */
+    /** The module's name for the function `id` names. */
+    private fnName(id: ts.Identifier): string {
+        return this.names?.entry(id)?.name ?? id.text;
+    }
+
+    /** `o.m` as a class's method and what it is called on, or a static one; null when `callee` is neither. */
+    private memberCall(callee: ts.Expression): { name: string; receiver: Expr[] } | null {
+        if (!this.names || !ts.isPropertyAccessExpression(callee)) return null;
+        const entry = this.names.entry(callee.name);
+        if (!entry || !entry.cls) return null;
+        if (entry.kind === 'static') return { name: entry.name, receiver: [] };
+        if (entry.kind !== 'method') return null;
+        return { name: entry.name, receiver: [this.receiver(callee.expression, callee.name.text)] };
+    }
+
+    /** What a member named `name` of a class is read of: where it is nothing, JS throws before anything else runs. */
+    private receiver(node: ts.Expression, name: string): Expr {
+        const e = this.nilExpr(node);
+        if (e.type.k !== 'obj') throw new NotInSubset(node, `'${name}' of a ${typeName(e.type)}`);
+        return e.e === 'read' && e.place.p === 'local' && e.place.id === this.self?.id ? e : { e: 'needs', v: e, name, type: withNil(e.type, 0) };
+    }
+
+    /** A call of the module's function `name`, `lead` its arguments before those `given`. */
+    private callFn(node: ts.Node, name: string, given: readonly ts.Expression[], lead: readonly Expr[], fresh: boolean): Expr {
+        const target = this.fns.get(name);
+        if (!target) {
+            const why = this.fnFailures.get(name);
+            throw new NotInSubset(node, why ? `'${name}' cannot be lowered: ${why}` : `'${name}' is not a function this subset lowers`);
+        }
+        // The module resources it reaches come last, and the caller passes its own.
+        const declared = target.params.slice(lead.length).filter((p) => p.type.k !== 'res');
+        const least = declared.length - [...declared].reverse().findIndex((p) => !((p.type.nil ?? 0) & 1));
+        const needed = declared.every((p) => (p.type.nil ?? 0) & 1) ? 0 : least;
+        if (given.length > declared.length || given.length < needed) {
+            throw new NotInSubset(node,
+                `${target.name} takes ${declared.length} argument(s), not ${given.length}`);
+        }
+        const args = [
+            ...lead,
+            ...given.map((a, i) => { const want = declared[i]!.type; const e = this.nilExprFor(a, want); return this.types ? this.fit(a, e, want, `${target.name}'s argument`) : e; }),
+            // Left out, a parameter is undefined.
+            ...declared.slice(given.length).map((p): Expr => ({ e: 'nil', which: 1, type: p.type })),
+            ...target.params.slice(lead.length + declared.length).map((p): Expr => {
+                const resource = (p.type as { readonly name: string }).name;
+                return { e: 'read', place: { p: 'local', id: this.sharedLocal(node, resource).id }, type: p.type };
+            }),
+        ];
+        args.forEach((a, i) => {
+            const want = target.params[i]!.type;
+            if (!sameType(a.type, want)) {
+                throw new NotInSubset(given[i - lead.length] ?? node,
+                    `${target.name} takes a ${typeName(want)} here, not a ${typeName(a.type)}`);
+            }
+        });
+        if (target.ret.k === 'void' && !fresh) {
+            throw new NotInSubset(node, `${target.name} returns nothing, so it is called as a statement`);
+        }
+        if (target.ret.k === 'struct' && !fresh) {
+            throw new NotInSubset(node, `${target.name} makes an object, which stands only as a const's value or a return value`);
+        }
+        return { e: 'call', target: { k: 'fn', name: target.name }, args, type: target.ret };
+    }
+
     private mathCall(node: ts.CallExpression, fresh = false): Expr {
         const callee = node.expression;
         const text = this.types ? this.textCall(node) : null;
@@ -2380,47 +2660,10 @@ class SystemLowerer {
             }
             return coll;
         }
+        const member = this.memberCall(callee);
+        if (member) return this.callFn(node, member.name, node.arguments, member.receiver, fresh);
         // A module-level pure function, called by name.
-        if (ts.isIdentifier(callee)) {
-            const target = this.fns.get(callee.text);
-            if (!target) {
-                const why = this.fnFailures.get(callee.text);
-                throw new NotInSubset(node, why
-                    ? `'${callee.text}' cannot be lowered: ${why}`
-                    : `'${callee.text}' is not a function this subset lowers`);
-            }
-            // The module resources it reaches come last, and the caller passes its own.
-            const declared = target.params.filter((p) => p.type.k !== 'res');
-            const least = declared.length - [...declared].reverse().findIndex((p) => !((p.type.nil ?? 0) & 1));
-            const needed = declared.every((p) => (p.type.nil ?? 0) & 1) ? 0 : least;
-            if (node.arguments.length > declared.length || node.arguments.length < needed) {
-                throw new NotInSubset(node,
-                    `${target.name} takes ${declared.length} argument(s), not ${node.arguments.length}`);
-            }
-            const args = [
-                ...node.arguments.map((a, i) => { const want = declared[i]!.type; const e = this.nilExprFor(a, want); return this.types ? this.fit(a, e, want, `${target.name}'s argument`) : e; }),
-                // Left out, a parameter is undefined.
-                ...declared.slice(node.arguments.length).map((p): Expr => ({ e: 'nil', which: 1, type: p.type })),
-                ...target.params.slice(declared.length).map((p): Expr => {
-                    const resource = (p.type as { readonly name: string }).name;
-                    return { e: 'read', place: { p: 'local', id: this.sharedLocal(node, resource).id }, type: p.type };
-                }),
-            ];
-            args.forEach((a, i) => {
-                const want = target.params[i]!.type;
-                if (!sameType(a.type, want)) {
-                    throw new NotInSubset(node.arguments[i]!,
-                        `${target.name} takes a ${typeName(want)} here, not a ${typeName(a.type)}`);
-                }
-            });
-            if (target.ret.k === 'void' && !fresh) {
-                throw new NotInSubset(node, `${target.name} returns nothing, so it is called as a statement`);
-            }
-            if (target.ret.k === 'struct' && !fresh) {
-                throw new NotInSubset(node, `${target.name} makes an object, which stands only as a const's value or a return value`);
-            }
-            return { e: 'call', target: { k: 'fn', name: target.name }, args, type: target.ret };
-        }
+        if (ts.isIdentifier(callee)) return this.callFn(node, this.fnName(callee), node.arguments, [], fresh);
         const receiver = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
             ? callee.expression.text : null;
         if (receiver !== 'Math' && receiver !== 'exact') {
@@ -2579,6 +2822,7 @@ class SystemLowerer {
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
             return { e: 'not', v: this.cond(node.operand), type: BOOL };
         }
+        if (this.types && isAssigning(node)) return this.assigned(node);
         if (ts.isBinaryExpression(node)) {
             if (this.types && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) return this.coalesce(node);
             const logic = LOGIC_OPS.get(node.operatorToken.kind);
@@ -2684,7 +2928,8 @@ class SystemLowerer {
         if (this.types && ts.isArrayLiteralExpression(node)) {
             // Of the type its context asks for (`const ps: P[] = []`), else its own; `[]` alone is of numbers.
             const checker = this.types.checker;
-            const ctx = checker.getContextualType(node);
+            const asked = checker.getContextualType(node);
+            const ctx = asked && checker.getNonNullableType(asked);
             const said = (ctx && checker.isArrayType(ctx) ? this.types.of(ctx) : null) ?? this.types.of(checker.getTypeAtLocation(node));
             const type = (said && said.k === 'list' ? said : NUMBERS) as EirType & { k: 'list' };
             const elems = node.elements.map((x) => {
@@ -2718,10 +2963,28 @@ class SystemLowerer {
             && !this.consts.has(node.text) && !this.isShared(node)) {
             return { e: 'const', value: node.text === 'NaN' ? NaN : Infinity, type: F64 };
         }
+        if (node.kind === ts.SyntaxKind.ThisKeyword && this.names) {
+            if (!this.self) throw new NotInSubset(node, this.building ? 'uses this before every field has its value' : 'this outside a class');
+            return { e: 'read', place: { p: 'local', id: this.self.id }, type: this.self.type };
+        }
+        if (this.names && ts.isNewExpression(node)) {
+            const made = this.names.maker(node.expression);
+            if (made) return this.callFn(node, made.name, node.arguments ?? [], [], true);
+        }
         if (ts.isPropertyAccessExpression(node) && this.types) {
+            if (this.building && node.expression.kind === ts.SyntaxKind.ThisKeyword) {
+                const held = this.building.get(node.name.text);
+                if (!held) throw new NotInSubset(node, `reads this.${node.name.text} before every field has its value`);
+                return { e: 'read', place: { p: 'local', id: held.id }, type: held.type };
+            }
+            const entry = this.names?.entry(node.name);
+            if (entry?.kind === 'get') return this.callFn(node, entry.name, [], [this.receiver(node.expression, node.name.text)], true);
+            if (entry && entry.kind !== 'fn') throw new NotInSubset(node, `'${entry.name}' is taken without being called`);
             const o = this.objOf(node.expression);
             if (o) return { e: 'oop', op: 'get', args: [o], field: node.name.text, type: this.objField(node.name, o, node.name.text) };
         }
+        const variable = this.moduleVar(node);
+        if (variable) return { e: 'oop', op: 'get', args: [MODULE], field: variable.name, type: variable.type };
         if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
             const folded = this.foldConst(node);
             if (folded) return folded;
@@ -3371,6 +3634,16 @@ export interface ModuleLowering {
     readonly refused: readonly { readonly name: string; readonly why: string }[];
     /** The object shapes the functions use, by name. */
     readonly structs: ReadonlyMap<string, StructDef>;
+    /** The module's variables the functions hold (`STATE`'s fields). */
+    readonly variables: readonly {
+        readonly name: string;
+        /** Whether it may differ from its first value: else one held here and one JS holds are alike. */
+        readonly changes: boolean;
+        /** Whether code outside the module reads it, or may. */
+        readonly exported: boolean;
+        /** Every entry of the module that may reach it, and whether outside code may call that. */
+        readonly reach: ReadonlyMap<string, boolean>;
+    }[];
 }
 
 /** The module functions `fn` calls. */
@@ -3448,6 +3721,7 @@ function refuseUndefinedComparisons(
     fns: Map<string, EirFn>, failures: Map<string, string>,
     /** The function lowered so that an element that is not there is undefined itself (`precise`), or null when it cannot be. */
     precisely: (name: string) => EirFn | null = () => null,
+    needs: (f: EirFn) => readonly string[] = () => [],
 ): void {
     const tried = new Set<string>();
     for (;;) {
@@ -3481,18 +3755,19 @@ function refuseUndefinedComparisons(
             failures.set(n, w);
             fns.delete(n);
         }
-        refuseCallersOfMissing(fns, failures);
+        refuseCallersOfMissing(fns, failures, needs);
     }
 }
 
 /** Leave out each function calling one that is not in `fns`, and their callers in turn: none can be compiled. */
-function refuseCallersOfMissing(fns: Map<string, EirFn>, failures: Map<string, string>): void {
+function refuseCallersOfMissing(fns: Map<string, EirFn>, failures: Map<string, string>, needs: (f: EirFn) => readonly string[] = () => []): void {
     for (let gone = true; gone;) {
         gone = false;
         for (const [n, f] of fns) {
-            const missing = [...calleesOf(f)].find((c) => !fns.has(c));
+            const missing = [...calleesOf(f), ...needs(f)].find((c) => !fns.has(c));
             if (missing) {
-                failures.set(n, `'${missing}' cannot be lowered: ${failures.get(missing) ?? 'not lowered'}`);
+                const why = failures.get(missing);
+                failures.set(n, missing.startsWith(START) && why ? why : `'${missing}' cannot be lowered: ${failures.get(missing) ?? 'not lowered'}`);
                 fns.delete(n);
                 gone = true;
             }
@@ -3511,13 +3786,34 @@ function stringLike(t: ts.Type): boolean {
     return t.isUnion() && t.types.every((u) => (u.flags & ts.TypeFlags.StringLike) !== 0);
 }
 
+/** Whether `n` is an assignment, or `++` or `--`. */
+function isAssigning(n: ts.Expression): boolean {
+    if (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) return n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken;
+    return ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+}
+
+function usesThis(n: ts.Node): boolean {
+    return n.kind === ts.SyntaxKind.ThisKeyword || (ts.forEachChild(n, usesThis) ?? false);
+}
+
+/** Whether `n` returns, functions inside it aside. */
+function returnsIn(n: ts.Node): boolean {
+    return ts.isReturnStatement(n) || (!ts.isFunctionLike(n) && (ts.forEachChild(n, returnsIn) ?? false));
+}
+
+/** A number, or a union of them: `1 | 2 | 4`. */
+function numberLike(t: ts.Type): boolean {
+    if (t.flags & ts.TypeFlags.NumberLike) return true;
+    return t.isUnion() && t.types.every((u) => (u.flags & ts.TypeFlags.NumberLike) !== 0);
+}
+
 /** Which of undefined (1) and null (2) a type's values may be. */
 function nilOf(t: ts.Type): number {
     const one = (x: ts.Type): number => (x.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void) ? 1 : 0) | (x.flags & ts.TypeFlags.Null ? 2 : 0);
     return t.isUnion() ? t.types.reduce((n, x) => n | one(x), 0) : one(t);
 }
 
-function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
+function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null): ModuleTypes {
     const structs = new Map<string, StructDef>();
     const byKey = new Map<string, string>();
     /**
@@ -3526,7 +3822,27 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
      * what JS keeps one).
      */
     const boxed = new Set<string>();
+    /** A class's instance: nominal, its fields those it declares; null for any other type, `why` for one not compiled. */
+    const instanceOf = (t: ts.Type): { readonly key: string; readonly fields: readonly ts.Symbol[]; readonly why: string | null } | null => {
+        const cls = names?.classOf(t);
+        if (!cls) return null;
+        let known = classes.get(cls.symbol);
+        if (!known) {
+            const fields = checker.getPropertiesOfType(t).filter((p) => p.declarations?.some((d) => ts.isPropertyDeclaration(d) || ts.isParameter(d)));
+            known = { key: `{class ${classes.size}}`, fields, why: cls.why };
+            classes.set(cls.symbol, known);
+        }
+        return known;
+    };
+    const classes = new Map<ts.Symbol, { readonly key: string; readonly fields: readonly ts.Symbol[]; readonly why: string | null }>();
+    /** A field's name as written: a private one's symbol has another. */
+    const nameOf = (p: ts.Symbol): string => {
+        const d = p.declarations?.[0] as (ts.Declaration & { readonly name?: ts.Node }) | undefined;
+        return d?.name && ts.isPrivateIdentifier(d.name) ? d.name.text : p.name;
+    };
     const fieldsOf = (t: ts.Type): readonly ts.Symbol[] | null => {
+        const cls = instanceOf(t);
+        if (cls) return cls.why ? null : cls.fields;
         if (!(t.flags & ts.TypeFlags.Object) || checker.isArrayType(t)) return null;
         if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return null;
         const props = checker.getPropertiesOfType(t);
@@ -3534,6 +3850,8 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     };
     /** `t` without undefined and null, and which of them it had (1, 2; an optional field's type has undefined). */
     const split = (t: ts.Type): { t: ts.Type; nil: number } => {
+        // `this`, in a class, is an instance of it.
+        if (t.flags & ts.TypeFlags.TypeParameter && (t as { readonly isThisType?: boolean }).isThisType) t = checker.getBaseConstraintOfType(t) ?? t;
         const nil = nilOf(t);
         return { t: nil ? checker.getNonNullableType(t) : t, nil };
     };
@@ -3541,7 +3859,8 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     /** The standard library's `Set<K>` or `Map<K, V>`, with its type arguments, or null. */
     const collOf = (t: ts.Type): { kind: 'set' | 'map'; args: readonly ts.Type[] } | null => {
         const symbol = t.getSymbol();
-        const name = symbol?.name;
+        // Read only is TypeScript's word: it is one Set or Map whoever may write it.
+        const name = symbol?.name.replace(/^Readonly/, '');
         if ((name !== 'Set' && name !== 'Map') || !(t.flags & ts.TypeFlags.Object)) return null;
         // The standard library's, not a project's own class of the name.
         if (!symbol!.declarations?.some((d) => /[\\/]typescript[\\/]lib[\\/]lib\.[^\\/]+\.d\.ts$/.test(d.getSourceFile().fileName))) return null;
@@ -3558,7 +3877,7 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
     const keyOf = (whole: ts.Type, stack: ts.Type[] = []): string | null => {
         const { t, nil } = split(whole);
         if (nil) { const k = keyOf(t, stack); return k ? `?${nil}${k}` : null; }
-        if (t.flags & ts.TypeFlags.NumberLike) return 'f64';
+        if (numberLike(t)) return 'f64';
         if (t.flags & ts.TypeFlags.BooleanLike) return 'bool';
         if (stringLike(t)) return 'string';
         const elem = elemOf(t);
@@ -3581,6 +3900,8 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
             if (!k) return null;
             parts.push(`${p.name}:${k}`);
         }
+        const cls = instanceOf(t);
+        if (cls) return cls.key;
         return `{${parts.sort().join(';')}}`;
     };
     /** Each shape seen, by key: what its fields are (a number, an array, a shape) and the shapes they hold. */
@@ -3595,7 +3916,8 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         // A key of fields read off something with none of its own (an intersection, a mapped type): nothing to note.
         const props = fieldsOf(t);
         if (!props) return key;
-        const info = { arrays: false, inside: [] as string[] };
+        // An instance is one object however it is held.
+        const info = { arrays: instanceOf(t) !== null, inside: [] as string[] };
         seen.set(key, info);
         for (const p of props) {
             let ft = split(checker.getTypeOfSymbol(p)).t;
@@ -3634,12 +3956,13 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         }
     };
     const of = (whole: ts.Type, depth = 0): EirType | null => {
+        if (noted) { noted = false; settle(); }
         const { t, nil } = split(whole);
         if (nil) {
             const plain = t.flags & ts.TypeFlags.Never ? null : of(t, depth);
             return plain && plain.k !== 'struct' && plain.k !== 'array' ? withNil(plain, nil) : null;
         }
-        if (t.flags & ts.TypeFlags.NumberLike || branded(t)) return F64;
+        if (numberLike(t) || branded(t)) return F64;
         const coll = collOf(t);
         if (coll) {
             const key = of(coll.args[0]!, depth + 1);
@@ -3654,7 +3977,7 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         const elem = elemOf(t);
         if (elem) {
             // number[] or an array of objects held by reference: at the top, or as a field of such an object.
-            if (elem.flags & ts.TypeFlags.NumberLike) return NUMBERS;
+            if (numberLike(elem)) return NUMBERS;
             const e = of(elem, depth + 1);
             if (e?.nil && e.k === 'f64') return null;
             return e && (e.k === 'obj' || e.k === 'string') ? { k: 'list', elem: e } : null;
@@ -3670,24 +3993,27 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
             if (!ft) return null;
             // A shape held by value holds numbers, booleans and shapes held by value; one held by reference, any of these.
             if (held ? ft.k === 'struct' : ft.k === 'obj' || ft.k === 'list' || ft.k === 'string' || ft.k === 'set' || ft.k === 'map') return null;
-            fields.push([p.name, ft]);
+            fields.push([nameOf(p), ft]);
         }
         let name = byKey.get(key);
         if (!name) {
             const said = (t.aliasSymbol ?? t.getSymbol())?.name;
             const base = said && /^[A-Za-z_][A-Za-z0-9_]*$/.test(said) ? said : 'Object';
-            name = base;
+            name = base === STATE ? `${STATE}_` : base;
             for (let n = 2; structs.has(name); n++) name = `${base}_${n}`;
             byKey.set(key, name);
-            const optional = props.filter((p) => p.flags & ts.SymbolFlags.Optional).map((p) => p.name);
-            structs.set(name, { name, fields, boxed: held, ...(optional.length > 0 ? { optional } : {}) });
+            const optional = props.filter((p) => p.flags & ts.SymbolFlags.Optional).map(nameOf);
+            structs.set(name, { name, fields, boxed: held, ...(instanceOf(t) ? { cls: true } : {}), ...(optional.length > 0 ? { optional } : {}) });
         }
         return held ? { k: 'obj', name } : { k: 'struct', name };
     };
+    const walked = new Set<ts.Type>();
     const walk = (node: ts.Node): void => {
         const t = ts.isTypeNode(node) ? checker.getTypeFromTypeNode(node)
             : ts.isExpression(node) || ts.isParameter(node) || ts.isVariableDeclaration(node) ? checker.getTypeAtLocation(node) : null;
-        if (t) {
+        // One type, said in many places, holds what it holds once.
+        if (t && !walked.has(t)) {
+            walked.add(t);
             note(t);
             let base = split(t).t;
             while (elemOf(base)) {
@@ -3701,8 +4027,60 @@ function moduleTypes(checker: ts.TypeChecker): ModuleTypes {
         }
         ts.forEachChild(node, walk);
     };
-    const scan = (node: ts.Node): void => { walk(node); settle(); };
-    return { checker, structs, of: (t) => of(t), scan };
+    // Settled when a type is next asked for: once however much is noted before.
+    let noted = false;
+    const scan = (node: ts.Node): void => { walk(node); noted = true; };
+    const hold = (t: ts.Type): void => {
+        const key = note(split(t).t);
+        if (key?.startsWith('{')) inArrays.add(key);
+        noted = true;
+    };
+    /** The first part of `whole` nothing holds, `at` where it was found. */
+    const blame = (whole: ts.Type, at = 'it', stack: readonly ts.Type[] = []): string => {
+        const { t, nil } = split(whole);
+        const F = ts.TypeFlags;
+        if (t.flags & F.Any) return `${at} is any`;
+        if (t.flags & F.Unknown) return `${at} is unknown`;
+        if (t.flags & F.Never) return `${at} is only undefined or null`;
+        if (t.flags & (F.BigIntLike | F.ESSymbolLike)) return `${at} is a bigint or a symbol`;
+        if (t.flags & F.TypeParameter || t.flags & (F.Conditional | F.IndexedAccess | F.Index)) return `${at} is of a generic type`;
+        if (t.isUnion()) return `${at} is a union (${checker.typeToString(t).slice(0, 60)})`;
+        if (stack.includes(t)) return `${at} holds its own type`;
+        const cls = instanceOf(t);
+        if (cls?.why) return `${at} is an instance of ${cls.why.startsWith('class') ? cls.why : 'a class'}`;
+        if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return `${at} is a function`;
+        if (checker.isTupleType(t)) return `${at} is a tuple`;
+        const inside = [...stack, t];
+        const elem = elemOf(t);
+        if (elem) {
+            const e = of(elem);
+            if (!e) return blame(elem, `an element of ${at}`, inside);
+            return `${at} is an array of ${typeName(e)}`;
+        }
+        const coll = collOf(t);
+        if (coll) {
+            const parts = coll.args.map((a) => of(a));
+            const bad = parts.findIndex((p) => !p);
+            if (bad >= 0) return blame(coll.args[bad]!, `${bad === 0 ? 'a key' : 'a value'} of ${at}`, inside);
+            return `${at} is a ${coll.kind === 'set' ? 'Set' : 'Map'} of ${parts.map((p) => typeName(p!)).join(' to ')}`;
+        }
+        const name = t.getSymbol()?.name ?? '';
+        const own = !cls && !collOf(t) && t.getSymbol()?.declarations?.some((d) => /[\\/]lib\.[^\\/]+\.d\.ts$/.test(d.getSourceFile().fileName));
+        if (own && !name.startsWith('__')) return `${at} is a ${name}`;
+        if (checker.getIndexInfosOfType(t).length > 0) return `${at} is an object used as a table`;
+        if (t.isClass()) return `${at} is an instance of a class of another module`;
+        const props = fieldsOf(t);
+        if (!props) return `${at} is an object with no fields`;
+        for (const p of props) {
+            const ft = checker.getTypeOfSymbol(p);
+            const said = `${name && !name.startsWith('__') ? name : 'its'}.${nameOf(p)}`;
+            const e = of(ft);
+            if (!e) return blame(ft, said, inside);
+            if (e.k === 'array') return `${said} is a typed array`;
+        }
+        return nil ? `${at} may be undefined or null` : `${at} is an object this layer does not hold`;
+    };
+    return { checker, structs, of: (t) => of(t), scan, hold, blame: (t) => blame(t) };
 }
 
 /**
@@ -3723,99 +4101,151 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
             .filter((sf) => wanted.has(normalizePath(sf.fileName)) && !sf.isDeclarationFile);
         const consts = moduleConsts(sources);
 
-        interface Candidate {
-            readonly name: string;
-            readonly decl: ts.SignatureDeclaration;
-            readonly params: readonly ts.ParameterDeclaration[];
-            readonly body: ts.ConciseBody;
-            readonly exported: boolean;
-            readonly sf: ts.SourceFile;
+        const names = new ModuleNames(checker, sources);
+        const candidates = names.entries;
+        const types = moduleTypes(checker, names);
+        for (const c of candidates) types.scan(c.kind === 'new' ? c.cls! : c.decl);
+        // What a variable holds outlives the call that gave it.
+        for (const v of names.vars) {
+            if (!consts.has(v.name)) { types.hold(checker.getTypeAtLocation(v.decl.name)); types.scan(v.decl); }
         }
-        const exportedOf = (st: ts.Statement): boolean =>
-            (ts.canHaveModifiers(st) ? ts.getModifiers(st) : undefined)
-                ?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false;
-        const candidates: Candidate[] = [];
-        for (const sf of sources) {
-            for (const st of sf.statements) {
-                if (ts.isFunctionDeclaration(st) && st.name && st.body) {
-                    candidates.push({ name: st.name.text, decl: st, params: st.parameters, body: st.body, exported: exportedOf(st), sf });
-                } else if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.Const)) {
-                    for (const d of st.declarationList.declarations) {
-                        const init = d.initializer;
-                        if (!ts.isIdentifier(d.name) || !init || !(ts.isArrowFunction(init) || ts.isFunctionExpression(init))) continue;
-                        candidates.push({ name: d.name.text, decl: init, params: init.parameters, body: init.body, exported: exportedOf(st), sf });
-                    }
-                }
-            }
-        }
-        const types = moduleTypes(checker);
-        for (const c of candidates) types.scan(c.decl);
+
+        const fns = new Map<string, EirFn>();
+        const failures = new Map<string, string>();
+        const selfOf = (c: Entry): EirType | null => {
+            if (!c.cls || c.kind === 'static') return null;
+            const t = checker.getTypeAtLocation(c.cls);
+            const self = types.of(t);
+            if (!self) throw new NotInSubset(c.cls, `this: ${types.blame(t)}`);
+            return self;
+        };
         // The checker answers the return type, so a function need not annotate it.
-        const returnOf = (decl: ts.SignatureDeclaration): EirType | null => {
-            const sig = checker.getSignatureFromDeclaration(decl);
+        const returnOf = (c: Entry): EirType | null => {
+            if (c.kind === 'new') return selfOf(c);
+            if (c.kind === 'set') return VOID;
+            const sig = checker.getSignatureFromDeclaration(c.decl as ts.SignatureDeclaration);
             if (!sig) return null;
             const rt = checker.getReturnTypeOfSignature(sig);
             return rt.flags & ts.TypeFlags.Void ? VOID : types.of(rt);
         };
 
-        const fns = new Map<string, EirFn>();
-        const failures = new Map<string, string>();
+        // Each variable a function reads or writes becomes a field of one object, the first time one does.
+        const fields: [string, EirType][] = [];
+        const held = new Map<ModuleVar, { readonly name: string; readonly type: EirType } | string>();
+        const variable = (v: ModuleVar): { readonly name: string; readonly type: EirType } | string => {
+            const known = held.get(v);
+            if (known) return known;
+            const t = types.of(checker.getTypeAtLocation(v.decl.name));
+            const at = !t || t.k === 'struct' || t.k === 'array' || t.k === 'void' ? `a module variable this layer does not hold: ${types.blame(checker.getTypeAtLocation(v.decl.name))}`
+                : !v.decl.initializer && !((t.nil ?? 0) & 1) ? 'a module variable with no first value'
+                    : names.reach(v).has(LOADING) ? 'a module variable that code run as the module loads may read or change'
+                        : { name: v.name, type: t };
+            held.set(v, at);
+            if (typeof at !== 'string') {
+                fields.push([at.name, at.type]);
+                if (!types.structs.has(STATE)) (types.structs as Map<string, StructDef>).set(STATE, { name: STATE, fields, boxed: true });
+                // Another's first value that reaches this one runs too, whoever reads that other.
+                for (const y of names.vars) if (names.reach(v).has(`var ${y.name}`)) variable(y);
+            }
+            return at;
+        };
+
         // Every signature first, then every body against all of them: a function may call one declared after it,
         // itself, or one that calls it back. A call needs only its callee's signature.
         const signatures = new Map<string, EirFn>();
-        for (const c of candidates) {
-            const ret = returnOf(c.decl);
-            if (!ret) {
-                failures.set(c.name, 'a function must return a number, a boolean, a string, an object of numbers and booleans, or nothing');
-                continue;
-            }
+        const lowering = (precise: boolean): SystemLowerer => {
+            const lowerer = new SystemLowerer(new Map(), new Map(), consts, signatures, failures);
+            lowerer.types = types;
+            lowerer.names = names;
+            lowerer.variables = variable;
+            lowerer.helper = true;
+            lowerer.precise = precise;
+            return lowerer;
+        };
+        /** `run`'s answer, or null and why `name` is refused. */
+        const attempt = <T>(name: string, run: () => T): T | null => {
             try {
-                const signature = new SystemLowerer(new Map(), new Map(), consts, fns, failures);
-                signature.types = types;
-                signatures.set(c.name, { name: c.name, params: signature.bindParams(c.params), locals: [], body: [], ret });
+                return run();
             } catch (e) {
                 if (!(e instanceof NotInSubset)) throw e;
-                failures.set(c.name, e.message);
-            }
-        }
-        const body = (c: (typeof candidates)[number], ret: EirType, precise: boolean): EirFn | null => {
-            try {
-                const lowerer = new SystemLowerer(new Map(), new Map(), consts, signatures, failures);
-                lowerer.types = types;
-                lowerer.helper = true;
-                lowerer.precise = precise;
-                return lowerer.lowerBody(c.name, c.params, c.body, ret);
-            } catch (e) {
-                if (!(e instanceof NotInSubset)) throw e;
-                failures.set(c.name, e.message);
+                failures.set(name, e.message);
                 return null;
             }
         };
+        for (const c of candidates) {
+            const f = attempt(c.name, () => {
+                const ret = returnOf(c);
+                if (!ret) {
+                    const sig = checker.getSignatureFromDeclaration(c.decl as ts.SignatureDeclaration);
+                    throw new NotInSubset(c.decl, `returns a value this layer does not hold${sig ? `: ${types.blame(checker.getReturnTypeOfSignature(sig))}` : ''}`);
+                }
+                return { name: c.name, params: lowering(false).signature(c, selfOf(c)), locals: [], body: [], ret };
+            });
+            if (f) signatures.set(c.name, f);
+        }
+        const body = (c: Entry, ret: EirType, precise: boolean): EirFn | null =>
+            attempt(c.name, () => lowering(precise).lowerEntry(c, ret, selfOf(c)));
         for (const c of candidates) {
             const signature = signatures.get(c.name);
             if (!signature) continue;
             const f = body(c, signature.ret, false);
             if (f) fns.set(c.name, f);
         }
+        // Each variable's first value, in the order JS gives them; lowering one may find another.
+        const starts = new Map<ModuleVar, EirFn | null>();
+        for (let more = true; more;) {
+            more = false;
+            for (const [v, at] of [...held]) {
+                if (typeof at === 'string' || starts.has(v)) continue;
+                more = true;
+                starts.set(v, attempt(START + v.name, () => lowering(false).lowerStart(START + v.name, at, v.decl.initializer)));
+            }
+        }
+        for (const [, f] of [...starts].sort(([a], [b]) => a.order - b.order)) if (f) fns.set(f.name, f);
+        /** What a function needs besides those it calls: the first value of each variable it names, and of what reaches that. */
+        const startsOf = new Map<string, readonly string[]>();
+        for (const v of held.keys()) startsOf.set(v.name, [v.name, ...names.vars.filter((y) => names.reach(v).has(`var ${y.name}`)).map((y) => y.name)].map((n) => START + n));
+        for (const [v, at] of held) if (typeof at === 'string') failures.set(START + v.name, `'${v.name}' is ${at}`);
+        const needs = (f: EirFn): string[] => (usesState(f.body) ? stateFields(f).flatMap((n) => startsOf.get(n) ?? []) : []);
         // A body that did not lower leaves its callers calling nothing.
-        refuseCallersOfMissing(fns, failures);
+        refuseCallersOfMissing(fns, failures, needs);
         refuseUndefinedComparisons(fns, failures, (name) => {
-            const c = candidates.find((x) => x.name === name)!;
-            return body(c, signatures.get(name)!.ret, true);
-        });
-        const diagnostics: Diagnostic[] = candidates
-            .filter((c) => c.exported && !fns.has(c.name))
-            .map((c) => ({
-                file: c.sf.fileName, line: lineOf(c.sf, c.decl), kind: 'pending' as const, severity: 'note' as const,
-                message: `${c.name}: ${failures.get(c.name) ?? 'not lowered'}`,
-            }));
+            const c = candidates.find((x) => x.name === name);
+            return c ? body(c, signatures.get(name)!.ret, true) : null;
+        }, needs);
+        const open = new Map(candidates.map((c) => [c.name, c.open]));
+        const refused = candidates.filter((c) => c.exported && !fns.has(c.name));
+        const diagnostics: Diagnostic[] = refused.map((c) => ({
+            file: c.sf.fileName, line: lineOf(c.sf, c.decl), kind: 'pending' as const, severity: 'note' as const,
+            message: `${c.name}: ${failures.get(c.name) ?? 'not lowered'}`,
+        }));
         return {
             fns, structs: types.structs, diagnostics,
             exports: candidates.filter((c) => c.exported && fns.has(c.name)).map((c) => c.name),
-            refused: candidates.filter((c) => c.exported && !fns.has(c.name))
-                .map((c) => ({ name: c.name, why: failures.get(c.name) ?? 'not lowered' })),
+            refused: refused.map((c) => ({ name: c.name, why: failures.get(c.name) ?? 'not lowered' })),
+            variables: [...held].flatMap(([v, at]) => (typeof at === 'string' || !fns.has(START + v.name) ? [] : [{
+                name: v.name, exported: v.exported, changes: changes(v, at.type),
+                reach: new Map([...names.reach(v)].filter((n) => open.has(n)).map((n) => [n, open.get(n)!])),
+            }])),
         };
     });
+
+    /** Whether a variable of type `t` may come to hold, or be, something else. */
+    function changes(v: ModuleVar, t: EirType): boolean {
+        if (!(v.decl.parent.flags & ts.NodeFlags.Const)) return true;
+        return isRef(t) && t.k !== 'string';
+    }
+}
+
+/** The module's variables `f` names. */
+function stateFields(f: EirFn): string[] {
+    const out = new Set<string>();
+    JSON.stringify(f.body, (_k, v: unknown) => {
+        const x = v as { e?: string; field?: string; args?: readonly { e?: string }[] } | null;
+        if (x && x.e === 'oop' && x.args?.[0]?.e === 'state') out.add(x.field!);
+        return v;
+    });
+    return [...out];
 }
 
 /** Module-level `const`s whose value is a literal, by name. A name two files

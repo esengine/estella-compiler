@@ -42,6 +42,8 @@ export type SsaOp =
     | { readonly op: 'lop'; readonly fn: ListOp; readonly args: readonly ValueId[] }
     | { readonly op: 'cop'; readonly fn: CollOp; readonly args: readonly ValueId[] }
     | { readonly op: 'nil'; readonly which: 1 | 2; readonly args: readonly ValueId[] }
+    /** The module's variables' object (eir.ts `state`). */
+    | { readonly op: 'state'; readonly args: readonly ValueId[] }
     | { readonly op: 'as'; readonly args: readonly ValueId[] }
     | { readonly op: 'isnil'; readonly which: Nil; readonly args: readonly ValueId[] }
     | { readonly op: 'nileq'; readonly args: readonly ValueId[] }
@@ -307,6 +309,9 @@ class Builder {
                 return this.emit({ op: 'cop', fn: e.op, args }, e.type);
             }
             case 'nil': return this.emit({ op: 'nil', which: e.which, args: [] }, e.type);
+            case 'seq': this.expr(e.first); return this.expr(e.body);
+            case 'state': return this.emit({ op: 'state', args: [] }, e.type);
+            case 'needs': return this.checked(e.v, this.expr(e.v), e.name);
             case 'as': return this.emit({ op: 'as', args: [this.expr(e.v)] }, e.type);
             case 'isnil': return this.emit({ op: 'isnil', which: e.which, args: [this.expr(e.v)] }, e.type);
             case 'nileq': {

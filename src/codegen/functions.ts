@@ -13,8 +13,8 @@ import {
     THROWN_EXPORTS, THROWN_NAME_DECL, thrownNames,
 } from '../runtime';
 import type { AbiLayout } from '../abi';
-import { VOID, type EirFn, type EirType, type StructDef } from '../eir';
-import { cFn, cName, cType, fnSignature, isRef, paramDecl, structC, structTypedefs } from './ctypes';
+import { START, STATE, usesState, VOID, type EirFn, type EirType, type StructDef } from '../eir';
+import { STATE_C, cField, refFns, cFn, cName, cType, fnSignature, isRef, paramDecl, structC, structTypedefs } from './ctypes';
 import { reachableFns } from './walk';
 import { moduleState } from './literals';
 import { counted as holdsCounted, mayThrow, refPartsOf, refRuntimeOf, type RefParts } from './refParts';
@@ -74,6 +74,18 @@ ${mathRuntime(exact)}${refRuntimeOf(parts)}
 `;
 }
 
+/** What gives the module's variables their first values, once, and what lets go of them. */
+function moduleStart(def: StructDef, starts: readonly string[]): string[] {
+    return [
+        'static int es_module_started = 0;',
+        'static void es_module_start(void) {', '    if (es_module_started) return;', '    es_module_started = 1;',
+        ...starts.map((n) => `    ${cFn(n)}();`), '}',
+        'ES_EXPORT void es_module_end(void) {', `    ${structC(STATE)} was = ${STATE_C};`,
+        `    memset(&${STATE_C}, 0, sizeof ${STATE_C});`, `    ${STATE_C}.es_hdr.rc = 1u;`, '    es_module_started = 0;', '    (void)was;',
+        ...def.fields.filter(([, t]) => isRef(t)).map(([n, t]) => `    ${refFns(t).release}(was.${cField(n)});`), '}',
+    ];
+}
+
 /** A number that may be undefined or null: told apart by a NaN's bits (runtime/nil.h). */
 export const nilNumber = (t: EirType): boolean => t.k === 'f64' && !!t.nil;
 
@@ -99,7 +111,11 @@ export function emitModuleC(
                 throw new Error(`codegen: '${name}' cannot be a C symbol; rename the export`);
             }
         }
-        const reached = reachableFns(fns, exports);
+        // The module's variables take their first values together: one's may be made of another's.
+        const starts = [...fns.keys()].filter((n) => n.startsWith(START));
+        const stateful = usesState(reachableFns(fns, exports).map((f) => f.body));
+        const reached = reachableFns(fns, stateful ? [...exports, ...starts] : exports);
+        const enters = new Set(reached.filter((f) => stateful && usesState(reachableFns(fns, [f.name]).map((g) => g.body))).map((f) => f.name));
         const trig = JSON.stringify(reached.map((f) => f.body)).match(/"fn":"(sin|cos)"/);
         const exact = trig ? engine().exact.coefficients : null;
         const layout: AbiLayout = { comps: new Map(), resources: new Map() };
@@ -128,17 +144,18 @@ export function emitModuleC(
             const f = fns.get(name)!;
             const params = f.params.map(paramDecl).join(', ');
             const args = f.params.map((p) => (p.type.k === 'array' ? `${cName(p)}, ${cName(p)}_len` : cName(p)));
+            const start = enters.has(name) ? 'es_module_start(); ' : '';
             // An object comes back by value: the caller's C, not this module's storage.
             if (f.ret.k === 'struct') {
                 const T = structC(f.ret.name);
                 return {
                     head: `ES_EXPORT ${T} ${name}(${params || 'void'})`,
-                    body: `{ ${T} r; ${cFn(f.name)}(${[...args, '&r'].join(', ')}); return r; }`,
+                    body: `{ ${T} r; ${start} ${cFn(f.name)}(${[...args, '&r'].join(', ')}); return r; }`,
                 };
             }
             // A throw is the caller's to take with es_take_thrown; what the call returns then is no value.
             const call = `${cFn(f.name)}(${args.join(', ')})`;
-            return { head: `ES_EXPORT ${cType(f.ret)} ${name}(${params || 'void'})`, body: f.ret.k === 'void' ? `{ ${call}; }` : `{ return ${call}; }` };
+            return { head: `ES_EXPORT ${cType(f.ret)} ${name}(${params || 'void'})`, body: f.ret.k === 'void' ? `{ ${start}${call}; }` : `{ ${start}return ${call}; }` };
         });
         // A NaN's bits do not cross a wasm call as a number, so a number that may be nothing crosses in memory.
         if (nilInMemory) {
@@ -150,7 +167,7 @@ export function emitModuleC(
                 const back = nilNumber(f.ret) ? VOID : f.ret;
                 exported.push({
                     head: `ES_EXPORT ${cType(back)} ${inMemoryName(f.name)}(${['double *es_v', ...params].join(', ')})`,
-                    body: `{ (void)es_v; ${nilNumber(f.ret) ? `es_v[0] = ${call};` : back.k === 'void' ? `${call};` : `return ${call};`} }`,
+                    body: `{ (void)es_v; ${enters.has(f.name) ? 'es_module_start(); ' : ''}${nilNumber(f.ret) ? `es_v[0] = ${call};` : back.k === 'void' ? `${call};` : `return ${call};`} }`,
                 });
             }
         }
@@ -163,10 +180,13 @@ export function emitModuleC(
             '',
             ...(counted ? ['#ifdef ES_REF_COUNT', 'long es_ref_live = 0;', '#endif', ...statics, ''] : []),
             ...typedefs,
+            // The module's variables: an object nothing counts away.
+            ...(stateful ? [`static ${structC(STATE)} ${STATE_C} = { .es_hdr = { .rc = 1u } };`, ''] : []),
             // Declared first, so one function may call another written after it.
             ...reached.map((f) => `${fnSignature(f)};`),
             '',
             ...bodies,
+            ...(stateful ? moduleStart(structs.get(STATE)!, starts) : []),
             ...exported.map((x) => `${x.head} ${x.body}`),
             ...(strings ? ['', STRING_EXPORTS] : []),
             ...(lists ? ['', LIST_EXPORTS] : []),
@@ -195,6 +215,7 @@ export function emitModuleC(
             ...(stringLists ? ['ES_EXPORT void es_obj_put_slist(void *o, uint32_t k, es_slist *v);'] : []),
             ...(objectLists ? ['ES_EXPORT void es_obj_put_olist(void *o, uint32_t k, es_olist *v);'] : []),
             ...(objectLists ? [OBJECT_LIST_DECLS] : []),
+            ...(stateful ? ['/* The module\'s variables as they were before its first call, what they held let go. */', 'ES_EXPORT void es_module_end(void);'] : []),
             ...exported.map((x) => `${x.head};`),
             '',
         ].join('\n');
