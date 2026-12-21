@@ -367,12 +367,13 @@ export abstract class RefEmitter extends PlaceEmitter {
     /** A collection operation's arguments in order: collections, strings and objects borrowed, keys as doubles. */
     protected collArgs(e: Expr & { e: 'cop' }): { pre: string[]; vals: string[] } {
         // Each operation counts what it keeps before it lets go of what it replaces (runtime/collection.h).
-        return this.ordered(e.args, (c, x) => (isRef(x.type) ? (x.type.k === 'obj' ? `(es_obj *)${c}` : c) : coerce(c, x.type, F64)), true);
+        return this.ordered(e.args, (c, x) => (isRef(x.type) ? (x.type.k === 'obj' ? `(es_obj *)${c}` : c) : coerce(c, x.type, x.type.k === 'bool' ? BOOL : F64)), true);
     }
 
     /** A collection operation that answers a collection, a string or an object, as its receiver owns it. */
     protected collOwned(e: Expr & { e: 'cop' }): string {
         if (e.op === 'make') return `${collC(e.type)}_new()`;
+        if (e.op === 'copy') { const { pre, vals } = this.collArgs(e); return seq(pre, `${collC(e.type)}_copy(${vals[0]})`); }
         if (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt') return `${refFns(e.type).retain}(${this.borrowed(e)})`;
         throw new Error(`codegen: coll.${e.op} makes no counted value`);
     }

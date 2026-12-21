@@ -246,6 +246,29 @@ describe('build', () => {
         expect(several['answered']!({ kind: 'circle', r: 4 })).toEqual({ kind: 'box', w: 4, h: 1, tags: [] });
         const own2 = { kind: 'box', w: 1, h: 1, tags: ['x'] };
         expect(several['answered']!(own2)).toBe(own2);
+        // A table crosses as a plain object, with the entries it has after the call in the order JS would list them.
+        const tableFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/tables.ts');
+        const tableOut = mkdtempSync(join(tmpdir(), 'estella-build-tables-'));
+        const tableReport = build({ files: [tableFile], out: tableOut, target: 'wasm' });
+        const tableLowered = lowerModule([tableFile]);
+        const tables = (await import(pathToFileURL(join(tableOut, 'tables.js')).href)) as Native;
+        const tableNative = (await import(pathToFileURL(tableFile).href)) as Native;
+        expect(tableReport.kept.map((k) => k.name)).toEqual([]);
+        const tabc = codec(tableLowered, { calls: 60, seed: 15 });
+        const tableWrong: string[] = [];
+        for (const name of tableLowered.exports) {
+            const f = tableLowered.fns.get(name)!;
+            for (const args of tabc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args), b = copyArgs(args);
+                const want = tabc.decode(answerOf(() => tableNative[name]!(...a)), a, f);
+                const got = tabc.decode(answerOf(() => tables[name]!(...b)), b, f);
+                if (got !== want) tableWrong.push(`${name}(${tabc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(tableWrong.slice(0, 5)).toEqual([]);
+        const own3 = { a: 1, b: 2, c: 3 };
+        (tables as unknown as Record<string, (...a: unknown[]) => unknown>)['given']!(own3, 'z');
+        expect(Object.entries(own3)).toEqual([['b', 2], ['c', 3], ['z', 1], ['n', 2]]);
         // A module's variables and classes, call after call, each seeing what the ones before it left.
         const classFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/classes.ts');
         const classOut = mkdtempSync(join(tmpdir(), 'estella-build-classes-'));

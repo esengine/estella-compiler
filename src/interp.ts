@@ -143,6 +143,15 @@ export class EirColl {
         this.size++;
     }
     get(k: unknown): unknown { const i = this.at.get(k); return i === undefined ? undefined : this.values[i]; }
+    /** Another of its entries, as an object lists its keys: the array indices by size, then the rest as they were added. */
+    copy(): EirColl {
+        const place = (k: unknown): number => { const n = Number(k); return Number.isInteger(n) && n >= 0 && n < 4294967295 && String(n) === String(k) ? n : Infinity; };
+        const out = new EirColl();
+        const live = this.keys.map((k, i) => [k, this.values[i]] as const).filter((_, i) => this.live[i]);
+        const sorted = [...live.filter(([k]) => place(k) < Infinity).sort(([a], [b]) => place(a) - place(b)), ...live.filter(([k]) => place(k) === Infinity)];
+        for (const [k, v] of sorted) out.put(k, v);
+        return out;
+    }
     delete(k: unknown): boolean {
         const i = this.at.get(k);
         if (i === undefined) return false;
@@ -197,8 +206,22 @@ export function bufOp(op: BufOp, a: readonly unknown[], type: EirType): unknown 
 }
 
 /** A Set's or a Map's operation on the interpreter's own (EirColl); exported for the SSA's interpreter in the tests. */
-export function collOp(op: CollOp, a: readonly unknown[], number: boolean): unknown {
+export function collOp(op: CollOp, a: readonly unknown[], number: boolean, of?: EirType): unknown {
     const c = a[0] as EirColl;
+    // A table is a plain object, and a walk is over the entries a copy of one lists.
+    if (op === 'make' && of?.k === 'map' && of.table) return {};
+    if (a.length > 0 && !(c instanceof EirColl)) {
+        const o = a[0] as Record<string, unknown>;
+        const k = a[1] as string;
+        switch (op) {
+            case 'has': return Object.hasOwn(o, k);
+            case 'get': return Object.hasOwn(o, k) ? o[k] : number ? NaN : undefined;
+            case 'set': o[k] = a[2]; return undefined;
+            case 'delete': return Object.hasOwn(o, k) && delete o[k];
+            case 'copy': { const out = new EirColl(); for (const [x, v] of Object.entries(o)) out.put(of?.k === 'map' && of.key.k === 'f64' ? Number(x) : x, v); return out; }
+            default: throw new Error(`coll.${op} on a table`);
+        }
+    }
     switch (op) {
         case 'make': return new EirColl();
         case 'has': return c.has(a[1]);
@@ -213,6 +236,7 @@ export function collOp(op: CollOp, a: readonly unknown[], number: boolean): unkn
         case 'liveAt': return c.live[a[1] as number] === true;
         case 'keyAt': return c.keys[a[1] as number];
         case 'valueAt': return c.values[a[1] as number];
+        case 'copy': return c.copy();
     }
 }
 
@@ -238,7 +262,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             return textOp(e.op, [receiver, ...rest]) as number;
         }
         case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
-        case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
+        case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil, e.type) as number;
         case 'bop': return bufOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type) as number;
         case 'mix': case 'pick': return evalExpr(e.v, frame, fns, host, owners);
         case 'is': return isKind(evalExpr(e.v, frame, fns, host, owners), e.kinds);

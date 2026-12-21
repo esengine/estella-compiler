@@ -302,3 +302,12 @@ static inline int es_str_lt(es_str *a, es_str *b) { return a != ES_STR_UNDEF && 
 static inline int es_str_le(es_str *a, es_str *b) { return a != ES_STR_UNDEF && b != ES_STR_UNDEF && es_str_cmp(a, b) <= 0; }
 static inline int es_str_gt(es_str *a, es_str *b) { return a != ES_STR_UNDEF && b != ES_STR_UNDEF && es_str_cmp(a, b) > 0; }
 static inline int es_str_ge(es_str *a, es_str *b) { return a != ES_STR_UNDEF && b != ES_STR_UNDEF && es_str_cmp(a, b) >= 0; }
+
+/* The array index a string is, written as JS writes one ("7", not "07"), or -1: collection.h ES_CL_KEY_PLACE. */
+static inline double es_key_str_place(es_str *s) {
+    double v = 0.0;
+    uint32_t i;
+    if (s->len == 0u || s->len > 10u || (s->len > 1u && es_units(s)[0] == '0')) return -1.0;
+    for (i = 0; i < s->len; i++) { uint16_t u = es_units(s)[i]; if (u < '0' || u > '9') return -1.0; v = v * 10.0 + (double)(u - '0'); }
+    return v < 4294967295.0 ? v : -1.0;
+}

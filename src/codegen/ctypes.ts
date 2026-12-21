@@ -5,7 +5,7 @@
  * @brief   EIR names and types as C: identifiers, declarations, the runtime helpers each operation is.
  */
 
-import { cyclicShapes, isRef, type ArrayElem, type BitOp, type EirFn, type EirType, type LeafEnc, type ListOp, type Local, type MathFn, type StructDef } from '../eir';
+import { cyclicShapes, isRef, collKind, type ArrayElem, type BitOp, type EirFn, type EirType, type LeafEnc, type ListOp, type Local, type MathFn, type StructDef } from '../eir';
 
 export { isRef };
 
@@ -84,9 +84,7 @@ export const MUTATES: ReadonlySet<ListOp> = new Set<ListOp>(['set', 'setLength',
 
 /** A Set's or a Map's C type: by its key (`n` a number, `s` a string) and a Map's value (`o` an object). */
 export function collC(t: EirType): string {
-    const k = (x: EirType): string => (x.k === 'string' ? 's' : x.k === 'obj' ? 'o' : 'n');
-    if (t.k === 'set') return `es_set_${k(t.key)}`;
-    if (t.k === 'map') return `es_map_${k(t.key)}${k(t.value)}`;
+    if (t.k === 'set' || t.k === 'map') return `es_${t.k}_${collKind(t)}`;
     throw new Error(`codegen: a ${t.k} is not a collection`);
 }
 /** What raises, lowers and lowers-if-made a counted value of type `t`. */
@@ -149,7 +147,7 @@ export function structTypedefs(defs: readonly StructDef[]): string[] {
             const refs = d.fields.filter(([, t]) => isRef(t));
             const drop = refs.length > 0 ? `es_drop_${d.name}` : 'NULL';
             // What may be in a cycle is traced (runtime/cycle.h), and let go of with it.
-            const node = (t: EirType): boolean => cyclic.size > 0 && (t.k === 'obj' || (t.k === 'list' && t.elem.k === 'obj') || (t.k === 'map' && t.value.k === 'obj'));
+            const node = (t: EirType): boolean => cyclic.size > 0 && (t.k === 'obj' || (t.k === 'list' && t.elem.k === 'obj') || (t.k === 'map' && (t.value.k === 'obj' || t.value.k === 'mix' || (t.value.k === 'list' && t.value.elem.k === 'obj'))));
             out.push(`struct ${T} {`, '    es_obj es_hdr;', ...fields, '};');
             if (refs.length > 0) {
                 out.push(`static void es_drop_${d.name}(void *es_p, int es_m) {`, `    ${T} *es_o = (${T} *)es_p;`, ...(cyclic.size > 0 ? [] : ['    (void)es_m;']),

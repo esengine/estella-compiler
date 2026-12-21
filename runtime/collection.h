@@ -21,6 +21,8 @@
      ES_CL_KEY_RETAIN(k) / ES_CL_KEY_RELEASE(k)
      ES_CL_HAS_VALUE     1 for a Map
      ES_CL_VAL, ES_CL_VAL_RETAIN(v), ES_CL_VAL_RELEASE(v), ES_CL_VAL_UNDEF   a Map's values
+     ES_CL_VAL_VISIT(v, mode)   cycle.h es_node_contents, of one value
+     ES_CL_KEY_PLACE(k)  the place among an object's own keys of one that is an array index, or -1
    --------------------------------------------------------------------------- */
 #define ES_CL_PASTE2(a, b) a##b
 #define ES_CL_PASTE(a, b) ES_CL_PASTE2(a, b)
@@ -69,9 +71,8 @@ static void ES_CL_F(contents)(ES_CL *c, int mode) {
     uint32_t i;
     for (i = 0; i < c->n; i++) {
         if (!c->alive[i]) continue;
-        if (mode == 1) { es_seen(c->vals[i]); continue; }
-        ES_CL_KEY_RELEASE(c->keys[i]);
-        if (mode == 0) { ES_CL_VAL_RELEASE(c->vals[i]); }
+        if (mode != 1) { ES_CL_KEY_RELEASE(c->keys[i]); }
+        ES_CL_VAL_VISIT(c->vals[i], mode);
     }
     if (mode == 1) return;
     if (c->keys) ES_DISCARD(c->keys, (size_t)c->cap * sizeof(ES_CL_KEY));
@@ -223,6 +224,29 @@ static inline void ES_CL_F(set)(ES_CL *c, ES_CL_KEY k, ES_CL_VAL v) {
     e = ES_CL_F(append)(c, k);
     c->vals[e] = ES_CL_VAL_RETAIN(v);
 }
+/* Another of the same entries, in the order an object lists its keys: the array indices by size, then the rest as they
+   were added. */
+ES_ALLOC_FN ES_CL *ES_CL_F(copy)(ES_CL *c) {
+    ES_CL *out = ES_CL_F(new)();
+    uint32_t i, j, n = 0u, gap;
+    for (i = 0; i < c->n; i++) if (c->alive[i] && ES_CL_KEY_PLACE(c->keys[i]) >= 0.0) n++;
+    if (n > 0u) {
+        uint32_t *at = (uint32_t *)es_alloc((size_t)n * sizeof(uint32_t));
+        for (i = 0, j = 0; i < c->n; i++) if (c->alive[i] && ES_CL_KEY_PLACE(c->keys[i]) >= 0.0) at[j++] = i;
+        for (gap = n / 2u; gap > 0u; gap /= 2u) {
+            for (i = gap; i < n; i++) {
+                uint32_t e = at[i];
+                double p = ES_CL_KEY_PLACE(c->keys[e]);
+                for (j = i; j >= gap && ES_CL_KEY_PLACE(c->keys[at[j - gap]]) > p; j -= gap) at[j] = at[j - gap];
+                at[j] = e;
+            }
+        }
+        for (i = 0; i < n; i++) ES_CL_F(set)(out, c->keys[at[i]], c->vals[at[i]]);
+        ES_DISCARD(at, (size_t)n * sizeof(uint32_t));
+    }
+    for (i = 0; i < c->n; i++) if (c->alive[i] && ES_CL_KEY_PLACE(c->keys[i]) < 0.0) ES_CL_F(set)(out, c->keys[i], c->vals[i]);
+    return out;
+}
 #else
 /* add: a key it has stays where it was first added. */
 static inline void ES_CL_F(add)(ES_CL *c, ES_CL_KEY k) {
@@ -249,3 +273,5 @@ static inline void ES_CL_F(add)(ES_CL *c, ES_CL_KEY k) {
 #undef ES_CL_VAL_RETAIN
 #undef ES_CL_VAL_RELEASE
 #undef ES_CL_VAL_UNDEF
+#undef ES_CL_VAL_VISIT
+#undef ES_CL_KEY_PLACE

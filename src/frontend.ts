@@ -51,7 +51,9 @@ export interface SharedBinding {
 import { analyzeModule, mistakenPlain, undefinedComparison, undefinedList, undefinedPlus, undefinedText } from './ranges';
 import { buildSsa, type SsaFn } from './ssa';
 import { hoistViews } from './hoist';
-import { listFn, type Called, type ListMethod } from './listFns';
+import { libFns } from './lib';
+import { listFn, listOfLength, reversedFn, splicedFn, type Called, type ListMethod } from './listFns';
+import { pourFn, type Taken } from './pourFns';
 import { LOADING, memberText, ModuleNames, type Entry, type ModuleVar } from './moduleNames';
 import {
     BOOL, ENTITY, F64, HOST_ENC, NUMBERS, STR, STRING, VOID, type ListOp, type StrOp,
@@ -59,7 +61,7 @@ import {
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type LeafEnc, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
-    type MathFn, type ArrayElem, typeName, KIND, mixKind, mixOf, type FamilyMember, type MixKind, CALL, START, STATE, usesState, ARRAY_CTORS, type FnEnv, type StructDef, isRef, heldBy, sameType, withNil, type Nil,
+    type MathFn, type ArrayElem, typeName, mapHolds, KIND, mixKind, mixOf, type FamilyMember, type MixKind, CALL, START, STATE, usesState, ARRAY_CTORS, type FnEnv, type StructDef, isRef, heldBy, sameType, withNil, type Nil,
 } from './eir';
 
 /** How a module function's types are read: through the checker, objects included. */
@@ -419,6 +421,8 @@ export interface Closures {
 }
 
 type FnShape = NonNullable<StructDef['fn']>;
+/** An object used as a table, lowered. */
+type Table = Expr & { readonly type: { readonly k: 'map'; readonly key: EirType; readonly value: EirType } };
 type Written = ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration;
 
 /** The module's variables, as the object they are fields of. */
@@ -664,7 +668,12 @@ class SystemLowerer {
         if (ts.isCallExpression(node)) return this.callStmt(node);
         if (isAssigning(node)) return this.assignment(node);
         if (ts.isIdentifier(node) && node.text === 'undefined') return [];
-        const value = this.expr(node);
+        return this.dropped(this.expr(node));
+    }
+
+    /** `value`, evaluated for what it does. */
+    private dropped(value: Expr): Stmt[] {
+        if (value.e === 'call' || value.e === 'lop' || value.e === 'cop' || value.e === 'bop') return [{ s: 'do', value }];
         const local: Local = { id: this.next++, name: `%dropped${this.next}`, type: value.type };
         this.locals.push(local);
         return [{ s: 'let', id: local.id, value }];
@@ -675,6 +684,8 @@ class SystemLowerer {
         if (p.dotDotDotToken) throw new NotInSubset(p, 'a rest parameter');
         const whole = this.types!.checker.getTypeAtLocation(p);
         const t = this.types!.of(whole);
+        // One nothing reads (`(_, i) => i`) needs no place.
+        if (!t && ts.isIdentifier(p.name) && !p.initializer && 'body' in p.parent && p.parent.body && !uses(p.parent.body, p.name.text)) return [];
         if (!t) throw new NotInSubset(p, `a parameter is of a type this layer does not hold: ${this.types!.blame(whole)}`);
         const want = p.initializer ? withNil(t, (t.nil ?? 0) & ~1) : t;
         let value = given;
@@ -823,6 +834,24 @@ class SystemLowerer {
         if (!this.closures.has(name)) this.closures.add(listFn(name, method, list, called, out), this.title);
         const rest = method === 'reduce' ? [this.valueFor(given[1]!, out, `reduce's initial value`)] : [];
         return { e: 'call', target: { k: 'fn', name }, args: [xs, ...(f ? [f] : []), ...rest], type: out };
+    }
+
+    /** `Array.from({ length: n }, (_, i) => ...)`. */
+    private listFrom(node: ts.CallExpression, length: ts.Expression, list: EirType & { k: 'list' }): Expr {
+        if (!this.closures) throw new NotInSubset(node, 'Array.from is not in this layer');
+        const n = this.listNumber(length, 'a length');
+        let fn = node.arguments[1]!;
+        while (ts.isParenthesizedExpression(fn)) fn = fn.expression;
+        if (!(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || fn.parameters.length > 2) throw new NotInSubset(fn, 'Array.from calls a function written there, of an element and its index');
+        const [nothing] = fn.parameters;
+        if (nothing && (!ts.isIdentifier(nothing.name) || uses(fn.body, nothing.name.text))) throw new NotInSubset(fn, 'Array.from({ length }) hands on no element: its function takes only the index');
+        const params = [withNil(F64, 1), F64].slice(0, fn.parameters.length);
+        const self = this.types!.fnType(params, list.elem);
+        const { value, runs } = this.closure(fn, self, { direct: true, asked: false });
+        const called: Called = { name: runs, self, params, ret: list.elem };
+        const name = `%from ${typeName(list)} ${runs}`;
+        if (!this.closures.has(name)) this.closures.add(listOfLength(name, list, called), this.title);
+        return { e: 'call', target: { k: 'fn', name }, args: [n, value], type: list };
     }
 
     /** `this`: a method's receiver, or the object a constructor has made. */
@@ -1392,6 +1421,11 @@ throw new NotInSubset(p.type ?? p, this.types
 
     /** `'r' in shape`: whether it is of one of the types that have the field. */
     private hasField(node: ts.BinaryExpression): Expr {
+        const table = this.types!.of(this.kindAt(node.right));
+        if (table?.k === 'map' && table.table) {
+            // The key first, as JS takes it: held, where the table takes any reading.
+            return this.reading(this.tableKey(node.left, { type: table } as Table), (key) => ({ e: 'cop', op: 'has', args: [this.tableOf(node.right)!, key], type: BOOL }));
+        }
         if (!ts.isStringLiteralLike(node.left)) throw new NotInSubset(node, 'in, of a name only known when it runs');
         const name = node.left.text;
         const o = this.expr(node.right);
@@ -1901,10 +1935,11 @@ throw new NotInSubset(p.type ?? p, this.types
         if (ts.isForOfStatement(node)) {
             const elements = this.names ? this.forOfElements(node) : null;
             if (elements) return elements;
-            const values = this.types ? this.valuesOf(node.expression) : null;
-            if (values) return this.forOfValues(node, values);
+            const walked = this.types ? this.valuesOf(node.expression) : null;
+            if (walked) return this.forOfValues(node, walked.from, walked.taken);
             return [this.inLoop([], () => this.rowLoop(node))];
         }
+        if (this.names && ts.isForInStatement(node)) return this.forIn(node);
         if (ts.isForStatement(node)) return this.forLoop(node);
         if (ts.isWhileStatement(node)) {
             const cond = this.loopCond(node.expression);
@@ -1990,6 +2025,8 @@ throw new NotInSubset(p.type ?? p, this.types
             let value = holds ? this.valueFor(d.initializer, holds, `'${d.name.text}'`, true) : this.freshExpr(d.initializer);
             // An element TypeScript says is there, held as one that may not be, for what asks later.
             if (this.precise && value.e === 'as' && value.type.k === 'f64' && value.v.type.nil) value = value.v;
+            // So is an entry a table may lack.
+            if ((value.e === 'as' || value.e === 'needs') && value.v.e === 'cop' && value.v.op === 'get' && value.type.k !== 'f64' && (value.v.args[0]!.type as { table?: true }).table) value = value.v;
             if (value.type.k === 'struct') {
                 // A `let` could be pointed at another object later, and one made
                 // in a loop would then outlive the pass that made it.
@@ -2111,9 +2148,23 @@ throw new NotInSubset(p.type ?? p, this.types
     }
 
     /** What a `for…of` walks when it is no query: an array, a Set or a Map, lowered; else null. */
-    private valuesOf(node: ts.Expression): Expr | null {
+    private valuesOf(node: ts.Expression): { readonly from: Expr; readonly taken: Taken } | null {
         if (ts.isIdentifier(node) && this.tryLookup(node.text)?.type.k === 'query') return null;
-        return this.listOf(node) ?? this.collOf(node);
+        const walked = this.walkedOf(node);
+        if (walked) return walked;
+        const from = this.names ? null : this.listOf(node) ?? this.collOf(node);
+        return from && { from, taken: from.type.k === 'map' ? 'entries' : 'keys' };
+    }
+
+    /** `for (const k in t)`: its keys as they stood, those deleted since passed over. */
+    private forIn(node: ts.ForInStatement): Stmt[] {
+        return this.scoped(() => {
+            const table = this.tableOf(node.expression);
+            if (!table) throw new NotInSubset(node, 'a for…in over anything but an object used as a table');
+            const t = this.define(`%in${this.next}`, table.type);
+            const of: Expr = { e: 'read', place: { p: 'local', id: t.id }, type: t.type };
+            return [{ s: 'let', id: t.id, value: table }, ...this.forOfValues(node, of, 'keys', of)];
+        });
     }
 
     /**
@@ -2121,9 +2172,11 @@ throw new NotInSubset(p.type ?? p, this.types
      * iterator walks — the array's length and the collection's entries read again each step, so what is added
      * during the walk is reached, and a deleted entry is passed over.
      */
-    private forOfValues(node: ts.ForOfStatement, values: Expr): Stmt[] {
+    private forOfValues(node: ts.ForOfStatement | ts.ForInStatement, values: Expr, taken: Taken, still?: Expr): Stmt[] {
         return this.scoped(() => {
             const t = values.type;
+            // An object's keys are listed in an order of their own, as they stood when it was asked.
+            if (t.k === 'map' && t.table) values = { e: 'cop', op: 'copy', args: [values], type: t };
             const of = this.define(`%of${this.next}`, t);
             const i = this.define(`%at${this.next}`, F64);
             const read = (l: Local): Expr => ({ e: 'read', place: { p: 'local', id: l.id }, type: l.type });
@@ -2143,6 +2196,10 @@ throw new NotInSubset(p.type ?? p, this.types
                 };
                 if (t.k === 'list') bind(decl.name, this.element({ e: 'lop', op: 'get', args: [read(of), read(i)], type: t.elem }));
                 else if (t.k === 'set') bind(decl.name, at('keyAt', t.key));
+                else if (t.k === 'map' && taken === 'keys') {
+                    const key = at('keyAt', t.key);
+                    bind(decl.name, t.table && t.key.k === 'f64' ? { e: 'strop', op: 'fromNumber', args: [key], type: STRING } : key);
+                } else if (t.k === 'map' && taken === 'values') bind(decl.name, at('valueAt', t.value));
                 else if (t.k === 'map') {
                     const pattern = decl.name;
                     // `[k, v]`, `[, v]` or `[k]`: a place left empty binds nothing.
@@ -2151,14 +2208,14 @@ throw new NotInSubset(p.type ?? p, this.types
                         throw new NotInSubset(decl.name, 'a for…of over a Map binds [key, value]');
                     }
                     const [k, v] = pattern.elements;
-                    if (k && ts.isBindingElement(k)) bind(k.name, at('keyAt', t.key));
+                    if (k && ts.isBindingElement(k)) bind(k.name, t.table && t.key.k === 'f64' ? { e: 'strop', op: 'fromNumber', args: [at('keyAt', F64)], type: STRING } : at('keyAt', t.key));
                     if (v && ts.isBindingElement(v)) bind(v.name, at('valueAt', t.value));
                 }
                 return [...binds, ...this.stmt(node.statement)];
             }));
             // An entry deleted is passed over, the place still counted.
             const skip: Stmt[] = t.k === 'list' ? [] : [{
-                s: 'if', cond: { e: 'not', v: { e: 'cop', op: 'liveAt', args: [read(of), read(i)], type: BOOL }, type: BOOL },
+                s: 'if', cond: { e: 'not', v: still ? { e: 'cop', op: 'has', args: [still, at('keyAt', (t as { key: EirType }).key)], type: BOOL } : { e: 'cop', op: 'liveAt', args: [read(of), read(i)], type: BOOL }, type: BOOL },
                 then: [structuredClone(step), { s: 'continue' }], otherwise: [],
             }];
             return [
@@ -2258,7 +2315,9 @@ throw new NotInSubset(p.type ?? p, this.types
         }
         // `xs.push(v)`, `xs.fill(0)`: an array changed, its answer dropped.
         const list = this.types ? this.listCall(node) : null;
-        if (list) return [{ s: 'do', value: list }];
+        if (list) return this.dropped(list);
+        const walked = this.names ? this.objectCall(node) : null;
+        if (walked) return this.dropped(walked);
         // `seen.add(e)`, `counts.set(k, n)`: a Set or a Map changed.
         const buf = this.types ? this.bufCall(node) : null;
         if (buf) return [{ s: 'do', value: buf }];
@@ -2501,6 +2560,9 @@ throw new NotInSubset(p.type ?? p, this.types
 
     private assignment(node: ts.Expression): Stmt[] {
         while (this.types && ts.isParenthesizedExpression(node)) node = node.expression;
+        if (this.names && (ts.isDeleteExpression(node) || (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken))) {
+            return this.dropped(this.expr(node));
+        }
         if (this.types && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
             && (ts.isArrayLiteralExpression(node.left) || ts.isObjectLiteralExpression(node.left))) return this.apartAssign(node.left, node.right);
         const store = this.elementWrite(node);
@@ -2525,7 +2587,7 @@ throw new NotInSubset(p.type ?? p, this.types
         while (ts.isParenthesizedExpression(right)) right = right.expression;
         // An object held by reference is pointed at a new one; a component's composite field is filled.
         if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isObjectLiteralExpression(right)
-            && (this.inHostRow(node.left) || !(this.types && this.literalType(right)?.k === 'obj'))) {
+            && (this.inHostRow(node.left) || !(this.types && (this.tableWanted(right) || this.literalType(right)?.k === 'obj')))) {
             return this.compositeAssign(node, right);
         }
         return [this.plainAssignment(node)];
@@ -2628,6 +2690,8 @@ throw new NotInSubset(p.type ?? p, this.types
             const o = this.objOf(to.expression);
             if (o) return set(o, to.name.text, this.objField(to, o, to.name.text));
         }
+        const entry = this.entryAt(to);
+        if (entry) return [{ s: 'do', value: { e: 'cop', op: 'set', args: [entry.t, entry.key, plain(entry.t.type.value)], type: VOID } }];
         if (ts.isElementAccessExpression(to)) {
             const tuple = this.tupleAt(to.expression);
             const at = tuple && this.indexAt(to.argumentExpression);
@@ -2681,6 +2745,8 @@ throw new NotInSubset(p.type ?? p, this.types
 
     /** `{ x: a, y: b }` as a new object of its shape; each field holding an object is given a new one. */
     private objectLiteral(node: ts.ObjectLiteralExpression): Expr {
+        const table = this.tableWanted(node);
+        if (table) return this.tableLiteral(node, table);
         const type = this.literalType(node);
         if (type && this.fnOf(type)) throw new NotInSubset(node, 'an object literal where a function is wanted');
         if (type && this.types!.structs.get(type.name)?.cls) throw new NotInSubset(node, 'an object literal where an instance of a class is wanted');
@@ -2784,6 +2850,19 @@ throw new NotInSubset(p.type ?? p, this.types
         return out;
     }
 
+    /** `...(c ? { a } : {})`, `...(c && { a })`: the test and the literal each way gives, or null for any other. */
+    private eitherLiteral(node: ts.Expression): { readonly cond: ts.Expression; readonly then: ts.ObjectLiteralExpression | null; readonly otherwise: ts.ObjectLiteralExpression | null } | null {
+        const plain = (e: ts.Expression): ts.Expression => { while (ts.isParenthesizedExpression(e)) e = e.expression; return e; };
+        const literal = (e: ts.Expression): ts.ObjectLiteralExpression | null | undefined => {
+            const x = plain(e);
+            return ts.isObjectLiteralExpression(x) && !x.properties.some(ts.isSpreadAssignment) ? x : x.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(x) && x.text === 'undefined') ? null : undefined;
+        };
+        const at = plain(node);
+        const [cond, a, b] = ts.isConditionalExpression(at) ? [at.condition, literal(at.whenTrue), literal(at.whenFalse)]
+            : ts.isBinaryExpression(at) && at.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ? [at.left, literal(at.right), null] : [];
+        return cond && a !== undefined && b !== undefined ? { cond, then: a, otherwise: b } : null;
+    }
+
     /** `{ ...a, x: 1 }`: each field of what is spread, then those written, a later one in place of an earlier; every value taken in turn. */
     private spreadLiteral(node: ts.ObjectLiteralExpression, type: EirType & { k: 'obj' }, def: StructDef): Expr {
         if (type.k !== 'obj' as string) throw new NotInSubset(node, 'a spread into an object held by value');
@@ -2799,6 +2878,29 @@ throw new NotInSubset(p.type ?? p, this.types
         const given = new Map<string, Expr>();
         for (const prop of node.properties) {
             if (ts.isSpreadAssignment(prop)) {
+                const either = this.eitherLiteral(prop.expression);
+                if (either) {
+                    const cond = hold(this.cond(either.cond));
+                    const arms = [either.then, either.otherwise].map((arm) => new Map((arm?.properties ?? []).map((p): [string, ts.Expression] => {
+                        const n = p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : null;
+                        if (n === null || !(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p))) throw new NotInSubset(p, 'a field spread where a test holds must be `name: value` or `name`');
+                        return [n, ts.isPropertyAssignment(p) ? p.initializer : p.name];
+                    })));
+                    for (const n of new Set([...arms[0]!.keys(), ...arms[1]!.keys()])) {
+                        const want = def.fields.find(([m]) => m === n)?.[1];
+                        if (!want) throw new NotInSubset(prop, `a spread of '${n}', which ${def.name} has not`);
+                        const [then, otherwise] = arms.map((arm): Expr => {
+                            const x = arm.get(n);
+                            if (x) return this.valueFor(x, want, `field '${n}'`);
+                            const was = given.get(n);
+                            if (was) return was;
+                            if (!((want.nil ?? 0) & 1)) throw new NotInSubset(prop, `a spread that may leave out '${n}'`);
+                            return { e: 'nil', which: 1, type: want };
+                        });
+                        given.set(n, hold({ e: 'select', cond, then: then!, otherwise: otherwise!, type: want }));
+                    }
+                    continue;
+                }
                 const o = hold(this.expr(prop.expression));
                 const from = o.type.k === 'obj' && !o.type.nil ? this.types!.structs.get(o.type.name)! : null;
                 if (!from || from.cls || from.fn || from.tuple) throw new NotInSubset(prop, `a spread of a ${typeName(o.type)}`);
@@ -2904,7 +3006,7 @@ throw new NotInSubset(p.type ?? p, this.types
     private collOf(node: ts.Expression): Expr | null {
         if (!this.types) return null;
         const t = this.types.of(this.kindAt(node));
-        if (t?.k !== 'set' && t?.k !== 'map') return null;
+        if ((t?.k !== 'set' && t?.k !== 'map') || (t.k === 'map' && t.table)) return null;
         const e = this.expr(node);
         return e.type.k === 'set' || e.type.k === 'map' ? this.member(node, e) : null;
     }
@@ -2924,11 +3026,254 @@ throw new NotInSubset(p.type ?? p, this.types
         return { e: 'needs', v: e.v, name, type: e.type, ...(write ? { write } : {}) };
     }
 
-    /** `new Set<number>()`, `new Map<string, Hit>()`: an empty one, of the type it is written or wanted as. */
-    private newCollection(node: ts.NewExpression): Expr {
-        if ((node.arguments?.length ?? 0) > 0) {
-            throw new NotInSubset(node, `new ${(node.expression as ts.Identifier).text}(...) of values is not lowered: make it empty and add them`);
+    /**
+     * `x ** 2`, which every engine rounds as it does `x * x`, and `2 ** 53`, of a power of two known here. ECMAScript
+     * leaves any other to the engine, which may be a last bit away from what is compiled.
+     */
+    private power(node: ts.BinaryExpression): Expr {
+        const l = this.expr(node.left), r = this.expr(node.right);
+        const by = r.e === 'const' ? r.value : r.e === 'neg' && r.v.e === 'const' ? -Number(r.v.value) : null;
+        if (l.type.k === 'f64' && !l.type.nil && by === 2) return this.reading(l, (x) => ({ e: 'bin', op: '*', l: x, r: x, type: F64 }));
+        if (l.e === 'const' && l.value === 2 && typeof by === 'number' && Number.isInteger(by)) return { e: 'const', value: 2 ** by, type: F64 };
+        throw new NotInSubset(node, "'**' but for a square and a constant power of two is not exactly specified by ECMAScript, so a compiled build may disagree with the engine: write the product");
+    }
+
+    /** The table `node` is (an object of whatever keys it is given), lowered, or null; nothing is lowered twice. */
+    private tableOf(node: ts.Expression): Table | null {
+        if (!this.names) return null;
+        const t = this.types!.of(this.kindAt(node));
+        if (t?.k !== 'map' || !t.table) return null;
+        const e = this.expr(node);
+        if (e.type.k !== 'map' || !e.type.table) return null;
+        // Read or written, one that may be nothing throws.
+        return (e.e === 'as' && e.v.type.nil ? { e: 'needs', v: e.v, name: node.getText(), type: e.type } : e) as Table;
+    }
+
+    /** `node` as a key of `t`: the string JS makes of it, or the number it is where only numbers are keys. */
+    private tableKey(node: ts.Expression, t: Table): Expr {
+        const e = this.nilExpr(node);
+        if (t.type.key.k !== 'f64') return e.type.k === 'string' && !this.mayLack(e) ? e : shown(this.toText(node, e));
+        if (e.type.k !== 'f64' || e.type.nil) throw new NotInSubset(node, `a table keyed by numbers read at a ${typeName(e.type)}`);
+        return e;
+    }
+
+    /** Whether `e`, a string, is read from where there may be none. */
+    private mayLack(e: Expr): boolean {
+        return (e.type.nil ?? 0) !== 0 || !(e.e === 'text' || e.e === 'strop' || (e.e === 'read' && e.place.p === 'local'));
+    }
+
+    /** The table and the key `node` (`t[k]`, `t.k`) names, or null. */
+    private entryAt(node: ts.Expression): { readonly t: Table; readonly key: Expr } | null {
+        while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
+        const at = ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node) ? node : null;
+        if (!at || (ts.isPropertyAccessExpression(at) && ts.isPrivateIdentifier(at.name))) return null;
+        const t = this.tableOf(at.expression);
+        if (!t) return null;
+        if (ts.isElementAccessExpression(at)) return { t, key: this.tableKey(at.argumentExpression, t) };
+        if (t.type.key.k !== 'string') throw new NotInSubset(at, 'a name read of a table keyed by numbers');
+        return { t, key: { e: 'text', value: at.name.text, type: STRING } };
+    }
+
+    private entryRead(t: Table, key: Expr): Expr {
+        return { e: 'cop', op: 'get', args: [t, key], type: withNil(t.type.value, (t.type.value.nil ?? 0) | 1) };
+    }
+
+    /** `t[k] = v`, `t[k] += v`, `t.k++`, or null where the target is no table's. */
+    private entryWrite(node: ts.Expression, target: ts.Expression, unary: boolean): Stmt[] | null {
+        const at = this.entryAt(target);
+        if (!at) return null;
+        const pre: Stmt[] = [];
+        const reads = unary || (node as ts.BinaryExpression).operatorToken.kind !== ts.SyntaxKind.EqualsToken;
+        const { value: want } = at.t.type;
+        // The table and the key, each taken once, as JS takes them, though read and written.
+        const t = (reads ? this.once(at.t, pre) : at.t) as Table;
+        const key = reads ? this.once(at.key, pre) : at.key;
+        const value = reads ? this.fit(node, this.stepped(node, unary, this.narrowed(target, this.entryRead(t, key)), 'an entry'), want, 'an entry')
+            : this.valueFor((node as ts.BinaryExpression).right, want, 'an entry');
+        return [...pre, { s: 'do', value: { e: 'cop', op: 'set', args: [t, key, value], type: VOID } }];
+    }
+
+    /** `delete t[k]`: true, whether or not there was one. */
+    private deleted(node: ts.DeleteExpression): Expr {
+        const at = this.entryAt(node.expression);
+        if (!at) throw new NotInSubset(node, 'delete of anything but an entry of an object used as a table');
+        return { e: 'seq', first: { e: 'cop', op: 'delete', args: [at.t, at.key], type: BOOL }, body: { e: 'const', value: true, type: BOOL }, type: BOOL };
+    }
+
+    /** `a ??= b`: `a`, given `b` where it was nothing. */
+    private filled(node: ts.BinaryExpression): Expr {
+        let target = node.left as ts.Expression;
+        while (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target)) target = target.expression;
+        const given = (was: Expr, want: EirType, set: (v: Expr) => Expr): Expr => this.reading(was, (v) => {
+            const type = withNil(want, this.types!.of(this.types!.checker.getTypeAtLocation(node))?.nil ?? 0);
+            if (!v.type.nil) return this.fit(node, v, type);
+            return {
+                e: 'select', cond: { e: 'isnil', which: 3, v, type: BOOL }, type,
+                then: this.reading(this.valueFor(node.right, want), (x) => ({ e: 'seq', first: set(x), body: this.fit(node, x, type), type })), otherwise: this.fit(node, v, type),
+            };
+        });
+        const entry = this.entryAt(target);
+        if (entry) {
+            return this.reading(entry.t, (t) => this.reading(entry.key, (key) => given(this.entryRead(t as Table, key), entry.t.type.value,
+                (x) => ({ e: 'cop', op: 'set', args: [t, key, x], type: VOID }))));
         }
+        const field = (o: Expr, name: string, type: EirType): Expr => given({ e: 'oop', op: 'get', args: [o], field: name, type }, type, (x) => ({ e: 'oop', op: 'set', args: [o, x], field: name, type: VOID }));
+        const variable = this.moduleVar(target);
+        if (variable) return field(variable.of, variable.name, variable.type);
+        if (ts.isPropertyAccessExpression(target) && !this.names?.entry(target.name)) {
+            const { name } = target;
+            const o = this.objOf(target.expression);
+            if (o) return this.reading(o, (x) => field(x, name.text, this.objField(name, o, name.text)));
+        }
+        throw new NotInSubset(node, '??= to a place this layer does not give so');
+    }
+
+    /** The table an object literal is where one is wanted, or null. */
+    private tableWanted(node: ts.ObjectLiteralExpression): (EirType & { k: 'map' }) | null {
+        if (!this.names) return null;
+        const ctx = this.types!.checker.getContextualType(node);
+        const t = this.types!.of(ctx ? this.types!.checker.getNonNullableType(ctx) : this.types!.checker.getTypeAtLocation(node));
+        return t?.k === 'map' && t.table ? t : null;
+    }
+
+    /** `{ a: 1, [k]: 2, ...t }` as a table: each entry given in turn. */
+    private tableLiteral(node: ts.ObjectLiteralExpression, type: EirType & { k: 'map' }): Expr {
+        const local: Local = { id: this.next++, name: `%t${this.next}`, type };
+        this.locals.push(local);
+        const t = { e: 'read', place: { p: 'local', id: local.id }, type } as Expr as Table;
+        const steps: Expr[] = node.properties.map((prop): Expr => {
+            if (ts.isSpreadAssignment(prop)) {
+                const from = this.tableOf(prop.expression);
+                if (!from || !sameType(from.type, type)) throw new NotInSubset(prop, 'a spread into a table of anything but one like it');
+                return this.pour(from, 'entries', t);
+            }
+            if (!(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) throw new NotInSubset(prop, 'a table is given its entries as `name: value`');
+            const { name } = prop;
+            const said = ts.isIdentifier(name) || ts.isStringLiteralLike(name) ? name.text : ts.isNumericLiteral(name) ? String(Number(name.text)) : null;
+            const key = ts.isComputedPropertyName(name) ? this.tableKey(name.expression, t)
+                : type.key.k === 'string' ? { e: 'text', value: said!, type: STRING } as Expr : { e: 'const', value: Number(said), type: F64 } as Expr;
+            if (said === '__proto__' || (key.e === 'const' && Number.isNaN(key.value))) throw new NotInSubset(prop, `an entry named '${said}'`);
+            return { e: 'cop', op: 'set', args: [t, key, this.valueFor(ts.isPropertyAssignment(prop) ? prop.initializer : name as ts.Identifier, type.value, 'an entry')], type: VOID };
+        });
+        const body = steps.reduceRight<Expr>((rest, first) => ({ e: 'seq', first, body: rest, type }), t);
+        return { e: 'bind', id: local.id, v: { e: 'cop', op: 'make', args: [], type }, body, type };
+    }
+
+    /** What `from` holds put into `into`, which it answers. */
+    private pour(from: Expr, taken: Taken, into: Expr): Expr {
+        const name = `%pour ${typeName(from.type)} ${taken} ${typeName(into.type)}`;
+        if (!this.closures!.has(name)) this.closures!.add(pourFn(name, from.type, taken, into.type), this.title);
+        return { e: 'call', target: { k: 'fn', name }, args: [from, into], type: into.type };
+    }
+
+    /** What `node` hands out one by one: a collection, and which part of each of its entries; null for anything else. */
+    private walkedOf(node: ts.Expression): { readonly from: Expr; readonly taken: Taken } | null {
+        while (ts.isParenthesizedExpression(node)) node = node.expression;
+        if (!this.names) return null;
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+            const taken = node.expression.name.text;
+            const { expression: on } = node.expression;
+            const walk = taken === 'keys' || taken === 'values' || taken === 'entries' ? taken : null;
+            if (walk && ts.isIdentifier(on) && on.text === 'Object' && !this.tryLookup('Object') && node.arguments.length === 1) {
+                const t = this.tableOf(node.arguments[0]!);
+                return t && { from: t, taken: walk };
+            }
+            const from = walk && node.arguments.length === 0 ? this.collOf(on) : null;
+            if (from) return { from, taken: from.type.k === 'set' ? 'keys' : walk! };
+        }
+        const from = this.listOf(node) ?? this.collOf(node);
+        return from && { from, taken: from.type.k === 'map' ? 'entries' : 'keys' };
+    }
+
+    /** `Object.keys(t)`, `Object.entries(t)`, `Array.from(m.values())`, `Object.hasOwn(t, k)`, `Array.from({ length: n }, f)`; or null. */
+    private objectCall(node: ts.CallExpression): Expr | null {
+        const callee = node.expression;
+        if (!this.names || !ts.isPropertyAccessExpression(callee)) return null;
+        const name = callee.name.text;
+        if (name === 'hasOwnProperty' && node.arguments.length === 1) {
+            const t = this.tableOf(callee.expression);
+            return t && { e: 'cop', op: 'has', args: [t, this.tableKey(node.arguments[0]!, t)], type: BOOL };
+        }
+        if (!ts.isIdentifier(callee.expression) || this.tryLookup(callee.expression.text)) return null;
+        const on = callee.expression.text;
+        const [first, second] = node.arguments;
+        if (on === 'Object' && name === 'hasOwn' && node.arguments.length === 2) {
+            const t = this.tableOf(first!);
+            return t && { e: 'cop', op: 'has', args: [t, this.tableKey(second!, t)], type: BOOL };
+        }
+        const list = (): EirType & { k: 'list' } => {
+            const of = this.types!.of(this.types!.checker.getTypeAtLocation(node));
+            if (of?.k !== 'list') throw new NotInSubset(node, `${on}.${name} answers a value this layer does not hold: ${this.types!.blame(this.types!.checker.getTypeAtLocation(node))}`);
+            return of;
+        };
+        if (on === 'Array' && name === 'from' && node.arguments.length === 1) {
+            const w = this.walkedOf(first!);
+            return w && this.poured(node, w, list());
+        }
+        if (on === 'Array' && name === 'from' && node.arguments.length === 2 && ts.isObjectLiteralExpression(first!)) {
+            const [length] = first.properties;
+            if (first.properties.length !== 1 || !length || !ts.isPropertyAssignment(length) || !ts.isIdentifier(length.name) || length.name.text !== 'length') return null;
+            return this.listFrom(node, length.initializer, list());
+        }
+        if (on !== 'Object' || (name !== 'keys' && name !== 'values' && name !== 'entries')) return null;
+        const w = this.walkedOf(node);
+        return w && this.poured(node, w, list());
+    }
+
+    /** What `w` hands out as a new array of `type`. */
+    private poured(node: ts.Node, w: { readonly from: Expr; readonly taken: Taken }, type: EirType & { k: 'list' }): Expr {
+        this.pours(node, w, type.elem);
+        return this.pour(w.from, w.taken, { e: 'lop', op: 'make', args: [], type });
+    }
+
+    /** Refused where what `w` hands out is no `elem`. */
+    private pours(node: ts.Node, { from, taken }: { readonly from: Expr; readonly taken: Taken }, elem: EirType): void {
+        const { type } = from;
+        const pair = this.tupleOf(elem);
+        const key = type.k === 'map' ? (type.table ? STRING : type.key) : null;
+        const ok = type.k === 'list' ? sameType(type.elem, elem) : type.k === 'set' ? sameType(type.key, elem)
+            : type.k !== 'map' ? false : taken === 'keys' ? sameType(key!, elem) : taken === 'values' ? sameType(type.value, elem)
+                : pair !== null && pair.fields.length === 2 && sameType(pair.fields[0]![1], key!) && sameType(pair.fields[1]![1], type.value);
+        if (!ok) throw new NotInSubset(node, `the ${taken} of a ${typeName(type)} as ${typeName(elem)}s`);
+    }
+
+    /** `xs.push(a, ...ys)`: every value taken, then each pushed. */
+    private pushedAll(node: ts.CallExpression, xs: Expr): Expr {
+        const list = xs.type as EirType & { k: 'list' };
+        return this.reading(xs, (to) => {
+            const alone = node.arguments.length === 1 ? this.walkedOf((node.arguments[0] as ts.SpreadElement).expression) : null;
+            if (alone) this.pours(node, alone, list.elem);
+            const from = alone ?? { from: this.spreadList(node.arguments, list), taken: 'keys' as const };
+            return { e: 'seq', first: this.pour(from.from, from.taken, to), body: { e: 'lop', op: 'length', args: [to], type: F64 }, type: F64 };
+        });
+    }
+
+    /** `[a, ...xs, b]`: a new array, given each in turn. */
+    private spreadList(given: readonly ts.Expression[], type: EirType & { k: 'list' }): Expr {
+        const local: Local = { id: this.next++, name: `%l${this.next}`, type };
+        this.locals.push(local);
+        const xs: Expr = { e: 'read', place: { p: 'local', id: local.id }, type };
+        const steps = given.map((x): Expr => {
+            if (ts.isOmittedExpression(x)) throw new NotInSubset(x, 'a hole written in an array literal');
+            if (!ts.isSpreadElement(x)) return { e: 'lop', op: 'push', args: [xs, this.listValue(x, type.elem, 'an array element')], type: F64 };
+            const tuple = this.tupleAt(x.expression);
+            if (tuple) {
+                return this.reading(this.objOf(x.expression)!, (o) => ({
+                    e: 'lop', op: 'push', type: F64,
+                    args: [xs, ...tuple.fields.map(([n, t]) => this.fit(x, { e: 'oop', op: 'get', args: [o], field: n, type: t }, type.elem, 'an array element'))],
+                }));
+            }
+            const w = this.closures && this.walkedOf(x.expression);
+            if (!w) throw new NotInSubset(x, 'a spread of something this layer does not walk');
+            this.pours(x, w, type.elem);
+            return this.pour(w.from, w.taken, xs);
+        });
+        const body = steps.reduceRight<Expr>((rest, first) => ({ e: 'seq', first, body: rest, type }), xs);
+        return { e: 'bind', id: local.id, v: { e: 'lop', op: 'make', args: [], type }, body, type };
+    }
+
+    /** `new Set<number>()`, `new Map<string, Hit>()`, `new Set(xs)`, `new Map([[k, v]])`, of the type it is written or wanted as. */
+    private newCollection(node: ts.NewExpression): Expr {
         const checker = this.types!.checker;
         const ctx = checker.getContextualType(node);
         const t = (ctx ? this.types!.of(checker.getNonNullableType(ctx)) : null) ?? this.types!.of(checker.getTypeAtLocation(node));
@@ -2936,7 +3281,28 @@ throw new NotInSubset(p.type ?? p, this.types
             throw new NotInSubset(node, 'a Set or a Map keyed by numbers or strings, holding numbers, strings or objects, '
                 + 'its types written (`new Set<number>()`) or wanted (`const s: Set<string> = new Set()`)');
         }
-        return { e: 'cop', op: 'make', args: [], type: t };
+        const made: Expr = { e: 'cop', op: 'make', args: [], type: t };
+        let [of] = node.arguments ?? [];
+        while (of && (ts.isParenthesizedExpression(of) || (ts.isAsExpression(of) && ts.isTypeReferenceNode(of.type) && of.type.getText() === 'const'))) of = of.expression;
+        if (!of) return made;
+        // What it is given in the source, each in turn.
+        if (ts.isArrayLiteralExpression(of) && !of.elements.some(ts.isSpreadElement) && (t.k === 'set' || of.elements.every((x) => ts.isArrayLiteralExpression(x) && x.elements.length === 2))) {
+            const local: Local = { id: this.next++, name: `%c${this.next}`, type: t };
+            this.locals.push(local);
+            const into = { e: 'read', place: { p: 'local', id: local.id }, type: t } as Expr & { type: { k: 'set' | 'map' } };
+            const steps = of.elements.map((x): Expr => {
+                if (t.k === 'set') return { e: 'cop', op: 'add', args: [into, this.collKey(x, into)], type: VOID };
+                const [k, v] = (x as ts.ArrayLiteralExpression).elements;
+                return { e: 'cop', op: 'set', args: [into, this.collKey(k!, into), this.valueFor(v!, t.value, 'what the Map holds')], type: VOID };
+            });
+            return { e: 'bind', id: local.id, v: made, body: steps.reduceRight<Expr>((rest, first) => ({ e: 'seq', first, body: rest, type: t }), into), type: t };
+        }
+        const w = this.closures && this.walkedOf(of);
+        const { type: from } = w?.from ?? {};
+        const fits = w && from && (t.k === 'map' ? from.k === 'map' && w.taken === 'entries' && sameType(from.value, t.value) && sameType(from.table ? STRING : from.key, t.key) && (!from.table || from.key.k === 'string')
+            : from.k === 'list' ? sameType(from.elem, t.key) : w.taken === 'keys' ? sameType((from as { key: EirType }).key, t.key) : w.taken === 'values' && sameType((from as { value: EirType }).value, t.key));
+        if (!fits) throw new NotInSubset(node, `new ${(node.expression as ts.Identifier).text}(...) of something this layer does not walk`);
+        return this.pour(w.from, w.taken, made);
     }
 
     /** A key for `coll`: of its key type, or an entity where it is keyed by numbers (an entity is a number in JS). */
@@ -3073,14 +3439,73 @@ throw new NotInSubset(p.type ?? p, this.types
         switch (name) {
             case 'forEach': case 'map': case 'filter': case 'some': case 'every': case 'find': case 'findIndex': case 'reduce': case 'sort':
                 return this.listEach(node, receiver, name);
-            case 'push': return op('push', F64, n);
+            case 'push': return node.arguments.some(ts.isSpreadElement) ? this.pushedAll(node, receiver as Expr & { type: { k: 'list' } }) : op('push', F64, n);
             case 'pop': arity(0, 0); return this.element(op('pop', elem, 0));
             case 'slice': arity(0, 2); return op('slice', receiver.type, 0);
             case 'indexOf': arity(1, 2); return op('indexOf', F64, 1);
             case 'includes': arity(1, 2); return op('includes', BOOL, 1);
             case 'fill': arity(1, 3); return op('fill', receiver.type, 1);
-            default: throw new NotInSubset(node, `array method '${name}' is not in this layer`);
+            case 'join': {
+                arity(0, 1);
+                const by: Expr = node.arguments[0] ? this.expr(node.arguments[0]) : { e: 'text', value: ',', type: STRING };
+                if (by.type.k !== 'string' || (elem.k !== 'string' && elem.k !== 'f64')) throw new NotInSubset(node, `join of a ${typeName(receiver.type)}`);
+                return this.lib(node, elem.k === 'string' ? 'join' : 'joinNumbers', [receiver, by], STRING);
+            }
+            case 'at': {
+                arity(1, 1);
+                return this.reading(receiver, (xs) => this.reading(this.listNumber(node.arguments[0]!, 'an index'), (i) => {
+                    const whole: Expr = { e: 'call', target: { k: 'math', fn: 'trunc' }, args: [i], type: F64 };
+                    const back: Expr = { e: 'bin', op: '+', l: whole, r: { e: 'lop', op: 'length', args: [xs], type: F64 }, type: F64 };
+                    const zero: Expr = { e: 'const', value: 0, type: F64 };
+                    const at: Expr = { e: 'select', cond: { e: 'bin', op: '!=', l: i, r: i, type: BOOL }, then: zero, type: F64,
+                        otherwise: { e: 'select', cond: { e: 'bin', op: '<', l: whole, r: zero, type: BOOL }, then: back, otherwise: whole, type: F64 } };
+                    return { e: 'lop', op: 'get', args: [xs, at], type: withNil(elem, (elem.nil ?? 0) | 1) };
+                }));
+            }
+            case 'reverse': {
+                arity(0, 0);
+                if (!this.closures) break;
+                const f = `%reverse ${typeName(receiver.type)}`;
+                if (!this.closures.has(f)) this.closures.add(reversedFn(f, receiver.type as EirType & { k: 'list' }), this.title);
+                return { e: 'call', target: { k: 'fn', name: f }, args: [receiver], type: receiver.type };
+            }
+            case 'splice': case 'shift': case 'unshift': {
+                if (!this.closures) break;
+                if (name === 'splice') arity(1, 100); else if (name === 'shift') arity(0, 0);
+                const type = receiver.type as EirType & { k: 'list' };
+                const f = `%splice ${typeName(type)}`;
+                if (!this.closures.has(f)) this.closures.add(splicedFn(f, type), this.title);
+                const num = (value: number): Expr => ({ e: 'const', value, type: F64 });
+                const [start, count] = name === 'splice' ? node.arguments : [];
+                return this.reading(receiver, (xs) => {
+                    const cut = (from: Expr, many: Expr, items: readonly ts.Expression[]): Expr => ({
+                        e: 'call', target: { k: 'fn', name: f }, type, args: [xs, from, many, items.some(ts.isSpreadElement) ? this.spreadList(items, type)
+                            : { e: 'lop', op: 'make', args: items.map((x) => this.listValue(x, elem, 'an array element')), type }],
+                    });
+                    if (name === 'splice') return cut(this.listNumber(start!, 'a start'), count ? this.listNumber(count, 'a count') : num(Infinity), node.arguments.slice(2));
+                    if (name === 'unshift') return { e: 'seq', first: cut(num(0), num(0), node.arguments), body: { e: 'lop', op: 'length', args: [xs], type: F64 }, type: F64 };
+                    return { e: 'lop', op: 'get', args: [cut(num(0), num(1), []), num(0)], type: withNil(elem, (elem.nil ?? 0) | 1) };
+                });
+            }
+            case 'concat': {
+                if (!this.closures) break;
+                // A new array: what this one holds, then each argument's elements, or the argument where it is no array.
+                const type = receiver.type as EirType & { k: 'list' };
+                const local: Local = { id: this.next++, name: `%l${this.next}`, type };
+                this.locals.push(local);
+                const xs: Expr = { e: 'read', place: { p: 'local', id: local.id }, type };
+                const steps = node.arguments.map((a): Expr => {
+                    if (ts.isSpreadElement(a)) throw new NotInSubset(a, 'concat of a spread');
+                    const list = this.listOf(a);
+                    if (list && !sameType(list.type, type)) throw new NotInSubset(a, `concat of a ${typeName(list.type)}`);
+                    return list ? this.pour(list, 'keys', xs) : { e: 'lop', op: 'push', args: [xs, this.listValue(a, elem, 'an array element')], type: F64 };
+                });
+                const body = steps.reduceRight<Expr>((rest, first) => ({ e: 'seq', first, body: rest, type }), xs);
+                return { e: 'bind', id: local.id, v: { e: 'lop', op: 'slice', args: [receiver], type }, body, type };
+            }
+            default: break;
         }
+        throw new NotInSubset(node, `array method '${name}' is not in this layer`);
     }
 
     /** `e` if nothing it reads can change by the time it is read again, else a local holding it, set by `pre`. */
@@ -3174,9 +3599,89 @@ throw new NotInSubset(p.type ?? p, this.types
             case 'includes': case 'startsWith': case 'endsWith':
                 arity(1, 2);
                 return { e: 'strop', op: name, args: [receiver, search(), ...nums(1)], type: BOOL };
+            case 'split': arity(1, 1); return this.lib(node, 'split', [receiver, search()], { k: 'list', elem: STRING });
+            case 'replace': case 'replaceAll': {
+                arity(2, 2);
+                const what = search(), to = this.expr(node.arguments[1]!);
+                if (to.type.k !== 'string') throw new NotInSubset(node, `${name} takes a string to put there`);
+                return this.lib(node, name, [receiver, what, to], STRING);
+            }
+            case 'trim': case 'trimStart': case 'trimEnd': arity(0, 0); return this.lib(node, name, [receiver], STRING);
+            case 'padStart': case 'padEnd': {
+                arity(1, 2);
+                const n = this.listNumber(node.arguments[0]!, 'a length');
+                const by: Expr = node.arguments[1] ? this.expr(node.arguments[1]) : { e: 'text', value: ' ', type: STRING };
+                if (by.type.k !== 'string') throw new NotInSubset(node, `${name} takes a string to fill with`);
+                return this.lib(node, name, [receiver, n, by], STRING);
+            }
+            case 'repeat': arity(1, 1); return this.lib(node, 'repeat', [receiver, ...nums(0)], STRING);
+            case 'at': arity(1, 1); return this.lib(node, 'charFrom', [receiver, ...nums(0)], withNil(STRING, 1));
             default:
                 throw new NotInSubset(node, `string method '${name}' is not in this layer`);
         }
+    }
+
+    /** A call of the language's own library (lib.ts). */
+    private lib(node: ts.Node, name: string, args: readonly Expr[], type: EirType): Expr {
+        if (!this.closures) throw new NotInSubset(node, `${name} is not in this layer`);
+        for (const f of libFns(name)) if (!this.closures.has(f.name)) this.closures.add(f, this.title);
+        // A string there may be none of is what JS throws for, which a call would only find later.
+        const given = args.map((a): Expr => (a.type.k === 'string' && this.mayLack(a) ? { e: 'needs', v: a, name, type: STRING } : a));
+        return { e: 'call', target: { k: 'fn', name: `%lib.${name}` }, args: given, type };
+    }
+
+    /** `Number.isFinite(x)`, `isNaN(x)` and their like, or null. */
+    private numberTest(node: ts.CallExpression): Expr | null {
+        const callee = node.expression;
+        const own = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'Number' && !this.tryLookup('Number') ? callee.name.text : null;
+        const name = own ?? (ts.isIdentifier(callee) && (callee.text === 'isNaN' || callee.text === 'isFinite') && !this.tryLookup(callee.text) && !this.fns.has(this.fnName(callee)) ? callee.text : null);
+        if (!name || !['isFinite', 'isNaN', 'isInteger', 'isSafeInteger'].includes(name) || node.arguments.length !== 1) return null;
+        const e = this.nilExpr(node.arguments[0]!);
+        const no: Expr = { e: 'const', value: false, type: BOOL };
+        const both = (l: Expr, r: Expr): Expr => ({ e: 'logic', op: '&&', l, r, type: BOOL });
+        const is = (op: BinOp, l: Expr, r: Expr): Expr => ({ e: 'bin', op, l, r, type: BOOL });
+        const num = (value: number): Expr => ({ e: 'const', value, type: F64 });
+        const math = (fn: 'abs' | 'trunc', v: Expr): Expr => ({ e: 'call', target: { k: 'math', fn }, args: [v], type: F64 });
+        const test = (v: Expr): Expr => {
+            const finite = is('<=', math('abs', v), num(Number.MAX_VALUE));
+            return name === 'isNaN' ? is('!=', v, v) : name === 'isFinite' ? finite : name === 'isInteger' ? both(finite, is('==', math('trunc', v), v))
+                : both(is('<=', math('abs', v), num(Number.MAX_SAFE_INTEGER)), is('==', math('trunc', v), v));
+        };
+        return this.reading(e, (v): Expr => {
+            // The global ones take a number of whatever they are given; Number's are only true of one.
+            if (!own) {
+                if (v.type.k !== 'f64') throw new NotInSubset(node, `${name} of a ${typeName(v.type)}`);
+                return test(v.type.nil ? { e: 'as', v, type: F64 } : v);
+            }
+            if (v.type.k === 'mix') return v.type.of.some((t) => t.k === 'f64') ? both({ e: 'is', kinds: ['num'], v, type: BOOL }, test({ e: 'pick', v, type: F64 })) : no;
+            if (v.type.k !== 'f64') return no;
+            return v.type.nil ? both({ e: 'not', v: { e: 'isnil', which: 3, v, type: BOOL }, type: BOOL }, test({ e: 'as', v, type: F64 })) : test(v);
+        });
+    }
+
+    /** `o[k]` of an object of fields, `k` of a type naming some of them: whichever it is; null for any other. */
+    private fieldAt(node: ts.ElementAccessExpression): Expr | null {
+        if (!this.names) return null;
+        const t = this.types!.of(this.kindAt(node.expression));
+        const def = t?.k === 'obj' ? this.types!.structs.get(t.name)! : null;
+        if (!def || def.tuple || def.fn || def.family) return null;
+        const key = this.kindAt(node.argumentExpression);
+        const names = (key.isUnion() ? key.types : [key]).map((k) => (k.isStringLiteral() || k.isNumberLiteral() ? k.value : null));
+        const fields = names.map((n) => def.fields.find(([f]) => f === String(n))?.[1]);
+        if (names.length === 0 || names.some((n) => n === null) || fields.some((f) => !f || f.k === 'struct')) return null;
+        const get = (o: Expr, i: number): Expr => ({ e: 'oop', op: 'get', args: [o], field: String(names[i]), type: fields[i]! });
+        if (names.length === 1) return get(this.receiver(node.expression, String(names[0])), 0);
+        const all = fields.every((f) => sameType(f!, fields[0]!)) ? fields[0]! : mixOf(fields as EirType[]);
+        if (!all) throw new NotInSubset(node, 'a field of any of several types this layer cannot tell apart');
+        const type = withNil(all, (all.nil ?? 0) | 1);
+        return this.reading(this.receiver(node.expression, node.argumentExpression.getText()), (o) => this.reading(this.expr(node.argumentExpression), (k) => {
+            const some = names.reduceRight<Expr>((rest, n, i) => ({
+                e: 'select', type, cond: this.equal(node, k, typeof n === 'string' ? { e: 'text', value: n, type: STRING } : { e: 'const', value: n!, type: F64 }),
+                then: this.fit(node, get(o, i), type), otherwise: rest,
+            }), { e: 'nil', which: 1, type });
+            // One of none of the names its type says: JS has undefined there.
+            return (all.nil ?? 0) & 1 || all.k === 'mix' ? { e: 'as', v: some, type: all } : { e: 'needs', v: some, name: node.argumentExpression.getText(), type: all };
+        }));
     }
 
     /** The typed array an expression names, as a place, or null when it names none. */
@@ -3211,6 +3716,8 @@ throw new NotInSubset(p.type ?? p, this.types
             : ts.isBinaryExpression(node) ? node.left : null;
         // `a[i]! += v`: under noUncheckedIndexedAccess the target is written with a `!`.
         while (target && (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))) target = target.expression;
+        const entry = target && this.entryWrite(node, target, unary);
+        if (entry) return entry;
         if (target && ts.isPropertyAccessExpression(target)) {
             const setter = this.names?.setter(target.name);
             if (setter || this.names?.entry(target.name)?.kind === 'get') {
@@ -3678,7 +4185,7 @@ throw new NotInSubset(p.type ?? p, this.types
 
     private mathCall(node: ts.CallExpression, fresh = false): Expr {
         const callee = node.expression;
-        const array = this.arrayTest(node);
+        const array = this.arrayTest(node) ?? this.objectCall(node) ?? (this.names ? this.numberTest(node) : null);
         if (array) return array;
         const text = this.types ? this.textCall(node) : null;
         if (text) return text;
@@ -3871,7 +4378,14 @@ throw new NotInSubset(p.type ?? p, this.types
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
             return { e: 'not', v: this.cond(node.operand), type: BOOL };
         }
+        if (this.names && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken) return this.filled(node);
         if (this.types && isAssigning(node)) return this.assigned(node);
+        if (this.names && ts.isDeleteExpression(node)) return this.deleted(node);
+        if (this.names && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AsteriskAsteriskToken) return this.power(node);
+        if (ts.isElementAccessExpression(node) || (ts.isPropertyAccessExpression(node) && this.names)) {
+            const at = this.entryAt(node);
+            if (at) return this.entryRead(at.t, at.key);
+        }
         if (this.names && ts.isTypeOfExpression(node)) return this.typeWord(node);
         if (this.names && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InKeyword) return this.hasField(node);
         if (this.names && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) return this.instanceTest(node);
@@ -3977,7 +4491,7 @@ throw new NotInSubset(p.type ?? p, this.types
         if (ts.isCallExpression(node)) return this.mathCall(node);
         if (ts.isObjectLiteralExpression(node) && this.types) {
             // An object held by reference may be made anywhere: it is counted, and lives as long as something holds it.
-            if (this.literalType(node)?.k === 'obj') return this.objectLiteral(node);
+            if (this.tableWanted(node) || this.literalType(node)?.k === 'obj') return this.objectLiteral(node);
             throw new NotInSubset(node, 'a new object stands only as a const\'s value, a return value or a field of another new object');
         }
         if (ts.isElementAccessExpression(node)) {
@@ -4005,9 +4519,9 @@ throw new NotInSubset(p.type ?? p, this.types
             const ctx = some?.isUnion() ? some.types.find((x) => checker.isArrayType(x)) : some;
             const said = (ctx && checker.isArrayType(ctx) ? this.types.of(ctx) : null) ?? this.types.of(checker.getTypeAtLocation(node));
             const type = (said && said.k === 'list' ? said : NUMBERS) as EirType & { k: 'list' };
+            if (node.elements.some(ts.isSpreadElement)) return this.spreadList(node.elements, type);
             const elems = node.elements.map((x) => {
                 if (ts.isOmittedExpression(x)) throw new NotInSubset(x, 'a hole written in an array literal');
-                if (ts.isSpreadElement(x)) throw new NotInSubset(x, 'a spread in an array literal');
                 return this.listValue(x, type.elem, 'an array element');
             });
             return { e: 'lop', op: 'make', args: elems, type };
@@ -4035,6 +4549,17 @@ throw new NotInSubset(p.type ?? p, this.types
             if (list) return { e: 'lop', op: 'length', args: [list], type: F64 };
             const text = this.textOf(node.expression);
             if (text) return { e: 'strop', op: 'length', args: [text], type: F64 };
+        }
+        if (ts.isElementAccessExpression(node)) {
+            const text = this.names ? this.textOf(node.expression) : null;
+            if (text) return this.lib(node, 'unitAt', [text, this.listNumber(node.argumentExpression, 'an index')], withNil(STRING, 1));
+            const field = this.fieldAt(node);
+            if (field) return field;
+        }
+        if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Number' && this.names && !this.tryLookup('Number')) {
+            const value = ({ MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER, MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER, MAX_VALUE: Number.MAX_VALUE, MIN_VALUE: Number.MIN_VALUE,
+                EPSILON: Number.EPSILON, POSITIVE_INFINITY: Infinity, NEGATIVE_INFINITY: -Infinity, NaN } as Record<string, number>)[node.name.text];
+            if (value !== undefined) return { e: 'const', value, type: F64 };
         }
         if (ts.isElementAccessExpression(node) && this.textOf(node.expression)) {
             throw new NotInSubset(node, 's[i] is undefined past the end, which no string is: use s.charAt(i)');
@@ -4910,6 +5435,11 @@ function isAssigning(n: ts.Expression): boolean {
     return ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
 }
 
+/** Whether the name `name` is written in `n`. */
+function uses(n: ts.Node, name: string): boolean {
+    return (ts.isIdentifier(n) && n.text === name) || (ts.forEachChild(n, (c) => uses(c, name)) ?? false);
+}
+
 function usesThis(n: ts.Node): boolean {
     return n.kind === ts.SyntaxKind.ThisKeyword || (ts.forEachChild(n, usesThis) ?? false);
 }
@@ -4996,6 +5526,7 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
     const fieldsOf = (t: ts.Type): readonly ts.Symbol[] | null => {
         const cls = instanceOf(t);
         if (cls) return cls.why ? null : cls.fields;
+        if (tableOf(t)) return null;
         if (checker.isTupleType(t)) {
             // Each element is there: an optional or a rest one is an array of some other length.
             const { elementFlags } = (t as ts.TupleTypeReference).target;
@@ -5018,7 +5549,20 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
     };
     const elemOf = (t: ts.Type): ts.Type | null => (checker.isArrayType(t) ? checker.getTypeArguments(t as ts.TypeReference)[0] ?? null : null);
     /** The standard library's `Set<K>` or `Map<K, V>`, with its type arguments, or null. */
-    const collOf = (t: ts.Type): { kind: 'set' | 'map'; args: readonly ts.Type[] } | null => {
+    /** What a plain object used as a table is keyed by and holds (`{ [name: string]: number }`), or null. */
+    const tableOf = (t: ts.Type): { kind: 'table'; args: readonly ts.Type[] } | null => {
+        if (!names || !(t.flags & ts.TypeFlags.Object) || checker.isArrayType(t) || checker.isTupleType(t) || t.isClass()) return null;
+        const infos = checker.getIndexInfosOfType(t);
+        const by = infos.find((i) => i.keyType.flags & ts.TypeFlags.String) ?? infos.find((i) => i.keyType.flags & ts.TypeFlags.Number);
+        if (!by || infos.length > 2 || checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return null;
+        // An array's or the library's own object, which is more than its entries.
+        const symbol = t.getSymbol();
+        if (symbol && !symbol.name.startsWith('__') && symbol.declarations?.some((d) => /[\\/]lib\.[^\\/]+\.d\.ts$/.test(d.getSourceFile().fileName))) return null;
+        return { kind: 'table', args: [by.keyType, by.type] };
+    };
+    const collOf = (t: ts.Type): { kind: 'set' | 'map' | 'table'; args: readonly ts.Type[] } | null => {
+        const table = tableOf(t);
+        if (table) return table;
         const symbol = t.getSymbol();
         // Read only is TypeScript's word: it is one Set or Map whoever may write it.
         const name = symbol?.name.replace(/^Readonly/, '');
@@ -5120,7 +5664,11 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         if (stringLike(t)) return 'string';
         const typed = typedArrayOf(t);
         if (typed) return `buf:${typed}`;
-        if (names && nil === 0 && t.isUnion()) return unionKey(t, stack);
+        if (names && nil === 0 && t.isUnion()) {
+            // One that holds itself with no object between (`type Json = string | Json[]`) has no key written out.
+            for (let i = stack.length - 1; i >= 0 && stack[i]!.isUnion(); i--) if (stack[i] === t) return null;
+            return unionKey(t, [...stack, t]);
+        }
         const elem = elemOf(t);
         if (elem) {
             const e = keyOf(elem, stack);
@@ -5131,7 +5679,7 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         if (at >= 0) {
             // A system's heap is the engine's, which nothing looks through for a cycle.
             if (!names) return null;
-            for (const x of stack.slice(at)) if (!recursive.has(x)) recursive.set(x, `{own ${recursive.size}}`);
+            for (const x of stack.slice(at)) if (!x.isUnion() && !recursive.has(x)) recursive.set(x, `{own ${recursive.size}}`);
             return instanceOf(t)?.key ?? recursive.get(t)!;
         }
         const known = keys.get(t);
@@ -5170,6 +5718,20 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
     /** Each shape seen, by key: what its fields are (a number, an array, a shape) and the shapes they hold. */
     const seen = new Map<string, { arrays: boolean; inside: string[] }>();
     const inArrays = new Set<string>();
+    const heldNoted = new Set<ts.Type>();
+    /** A type a collection holds: what it is, or its elements are, is held by reference. */
+    const noteHeld = (t: ts.Type): void => {
+        if (heldNoted.has(t)) return;
+        heldNoted.add(t);
+        for (let at: ts.Type | null = t; at;) {
+            const base: ts.Type = split(at).t;
+            const k = note(base);
+            if (k?.startsWith('{')) inArrays.add(k);
+            const inner = collOf(base);
+            if (inner) { inner.args.forEach(noteHeld); return; }
+            at = elemOf(base);
+        }
+    };
     const note = (whole: ts.Type): string | null => {
         const { t, nil } = split(whole);
         const key = keyOf(t);
@@ -5203,7 +5765,7 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
             const coll = collOf(ft);
             if (coll) {
                 info.arrays = true;
-                for (const a of coll.args) { const k = note(a); if (k?.startsWith('{')) inArrays.add(k); }
+                coll.args.forEach(noteHeld);
                 continue;
             }
             while (elemOf(ft)) {
@@ -5234,30 +5796,51 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
     /** The shapes made so far, in turn, and the keys of those refused. */
     const made: { readonly key: string; readonly name: string }[] = [];
     const refusedKeys = new Set<string>();
+    /** What `of` is asked now, each inside the one before. */
+    const asking: ts.Type[] = [];
+    /** Whether the last asked holds itself with no object between: a table of itself, an array of arrays of itself. */
+    const endless = (): boolean => {
+        const t = asking[asking.length - 1]!;
+        for (let i = asking.length - 2; i >= 0; i--) {
+            const x = asking[i]!;
+            if (x === t) return true;
+            if (x.isUnion() ? x.types.some(isShape) : fieldsOf(x) !== null) return false;
+        }
+        return false;
+    };
     const of = (whole: ts.Type, depth = 0): EirType | null => {
+        asking.push(split(whole).t);
+        try {
+            return ofType(whole, depth);
+        } finally {
+            asking.pop();
+        }
+    };
+    const ofType = (whole: ts.Type, depth: number): EirType | null => {
         if (noted) { noted = false; settle(); }
         const { t, nil } = split(whole);
         if (nil && names && t.flags & ts.TypeFlags.Never) return withNil(F64, nil);
         if (nil) {
-            const plain = t.flags & ts.TypeFlags.Never ? null : of(t, depth);
+            const plain = t.flags & ts.TypeFlags.Never ? null : ofType(t, depth);
             return plain && plain.k !== 'struct' && plain.k !== 'array' ? withNil(plain, nil) : null;
         }
         if (numberLike(t) || branded(t)) return F64;
         const coll = collOf(t);
+        if (coll && endless()) return null;
         if (coll) {
             const key = of(coll.args[0]!, depth + 1);
             if (!key || key.nil || (key.k !== 'f64' && key.k !== 'string')) return null;
             if (coll.kind === 'set') return { k: 'set', key };
             const value = of(coll.args[1]!, depth + 1);
-            if (!value || (value.k !== 'f64' && value.k !== 'string' && value.k !== 'obj')) return null;
-            return { k: 'map', key, value };
+            if (!value || !mapHolds(value)) return null;
+            return { k: 'map', key, value, ...(coll.kind === 'table' ? { table: true } : {}) };
         }
         if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
         if (stringLike(t)) return STRING;
         const typed = typedArrayOf(t);
         if (typed) return { k: 'buf', elem: typed };
         if (names && t.isUnion()) {
-            if (!keyOf(t)) return null;
+            if ((!t.types.some(isShape) && endless()) || !keyOf(t)) return null;
             const objs = t.types.filter(isShape);
             const each = t.types.filter((u) => !isShape(u)).map((u) => of(u, depth + 1));
             if (objs.length > 0) each.push(familyShape(objs[0]!, depth));
@@ -5413,8 +5996,11 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
                 const k = note(base);
                 if (k?.startsWith('{')) inArrays.add(k);
             }
+            // One left out is nothing until it is given its default.
+            const default_ = names && ts.isParameter(node) && node.initializer ? keyOf(split(t).t) : null;
+            if (default_?.startsWith('{')) inArrays.add(default_);
             // What a Set or a Map holds is held as an array's elements are.
-            for (const a of collOf(base)?.args ?? []) { const k = note(a); if (k?.startsWith('{')) inArrays.add(k); }
+            collOf(base)?.args.forEach(noteHeld);
             note(base);
         }
         ts.forEachChild(node, walk);
@@ -5467,7 +6053,7 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
             const parts = coll.args.map((a) => of(a));
             const bad = parts.findIndex((p) => !p);
             if (bad >= 0) return blame(coll.args[bad]!, `${bad === 0 ? 'a key' : 'a value'} of ${at}`, inside);
-            return `${at} is a ${coll.kind === 'set' ? 'Set' : 'Map'} of ${parts.map((p) => typeName(p!)).join(' to ')}`;
+            return `${at} is a ${coll.kind === 'set' ? 'Set' : coll.kind === 'map' ? 'Map' : 'table'} of ${parts.map((p) => typeName(p!)).join(' to ')}`;
         }
         const name = t.getSymbol()?.name ?? '';
         const own = !cls && !collOf(t) && t.getSymbol()?.declarations?.some((d) => /[\\/]lib\.[^\\/]+\.d\.ts$/.test(d.getSourceFile().fileName));

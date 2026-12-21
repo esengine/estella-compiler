@@ -86,8 +86,10 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   `String.fromCharCode`, and `=== !== < <= > >=` by code unit, each with
   ECMAScript's index rules. A parameter is borrowed, a returned string is the
   caller's; a caller outside C makes one with `es_str_make`/`es_str_data` and
-  lets go of one with `es_str_drop`. `s[i]` and `repeat` are refused, and a
-  parallel loop takes no string;
+  lets go of one with `es_str_drop`. `s[i]`, `at`, `split`, `replace` and
+  `replaceAll` of a string, `trim`, `padStart`, `repeat` and their like are
+  written in the language itself (`lib/text.ts`). Upper and lower case and
+  regular expressions are not there yet; a parallel loop takes no string;
 - `number[]`, as JS has it: `es_list *` in C, counted by reference and held
   by reference (two names for one array see each other's writes). Literals,
   `a[k]` read and written, `.length` read and written, `push`, `pop`,
@@ -155,7 +157,22 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   arrays of values of several kinds (`(number | string)[]`), two kinds of array in
   one value that only their elements tell apart, `x as Box` with no test before it;
 - **`switch`**, falling through included, of numbers, strings and `typeof`;
-- **Spread in an object literal**: `{ ...o, x: 1 }`;
+- **Spreads**: `{ ...o, x: 1 }`, `...(c ? { a } : {})`, `[...xs, 1]`, `xs.push(...ys)`;
+- **Objects used as tables**: `Record<string, number>`, `{ [id: number]: P }`:
+  read, written, `delete`, `in`, `??=`, `for...in`, `Object.keys`, `values`,
+  `entries` and `hasOwn`, listed as JS lists an object's keys: the array indices
+  by size, then the rest as they were added. A Map (`runtime/collection.h`) that
+  crosses to JS as a plain object. It has its own keys alone: `t['toString']`,
+  where none was put, is undefined, not `Object.prototype`'s. Not yet: a table or
+  a Map of tables, Maps or Sets;
+- **Sets and Maps** made of another, an array or `[k, v]` pairs; `keys()`,
+  `values()` and `entries()` in a `for...of`, a spread or `Array.from`;
+- **More of arrays**: `join`, `concat`, `reverse`, `splice`, `shift`, `unshift`,
+  `at`, `Array.from({ length: n }, (_, i) => ...)`. Copied so, a hole is undefined,
+  which an array of numbers cannot hold: a TypeError;
+- **`o[k]`** of an object with fields, `k` of a type that names some of them;
+- **`x ** 2`** and constant powers of two; ECMAScript leaves the last bit of any
+  other to the engine, so it is refused, as `Math.pow` is;
 - **Assignments as values**: `i++`, `x = y = 0`, `(o.f += v)`;
 - **`undefined` and `null`**: any number, boolean, string, array, object, `Set`
   or `Map` may be typed `| undefined`, `| null` or both, a field or a parameter
@@ -259,6 +276,7 @@ interpreter and C emitter.
 | `codegen/` | `emitModuleC` (language, `functions.ts`) and `emitC` (ECS, `systems.ts`) share one emitter and one runtime. The emitter is layered, each layer a class over the one before: `emitState.ts` (lines, locals, temps, throws), `emitPlaces.ts` (numbers, fields, array elements, operand order, calls), `emitRefs.ts` (strings, arrays, objects, borrowed or owned), `emitLoops.ts` (fast copies, speculated regions, parallel loops), `emitFn.ts` (expressions, statements, a module function), `emitSystem.ts` (row loops, commands, events); `ctypes.ts` names EIR types in C, `walk.ts` asks questions of statements |
 | `ownership.ts` | which locals of strings, arrays and objects borrow what they hold (no count): ones that take only what something else holds, live across nothing that could let go of it (liveness over the SSA, by type) |
 | `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask |
+| `lib/text.ts`, `lib.ts` | methods of strings and arrays written in the language, kept lowered in `src/lib.generated.ts`: `ESTELLA_LIB_WRITE=1` with `tests/lib.test.ts` writes it again |
 | `runtime/*.h`, `runtime.ts` | the runtime the emitted C runs on (Math, strings, arrays, objects), as C files; `runtime.ts` puts the parts a module needs together, from the copy `node tools/embed-runtime.mjs` writes into `src/runtime.generated.ts` |
 | `engine.ts`, `abi.ts`, `builtins.ts`, `moduleState.ts` | ECS dialect only |
 
@@ -305,6 +323,7 @@ pnpm typecheck
 - `closures.test.ts`, `cycles.test.ts` — functions as values, and values that hold each other with nothing left alive, the three ways;
 - `tuples.test.ts`, `bufs.test.ts` — tuples and patterns, and typed arrays held by reference, the three ways;
 - `classes.test.ts` — module variables and classes through a sequence of calls, the three ways;
+- `tables.test.ts`, `lib.test.ts` — objects used as tables, spreads, and the methods written in the language, the three ways and beside JS's own;
 - `unions.test.ts` — unions, `switch` and spreads, the three ways;
 - `nil.test.ts` — undefined and null in every kind of value, the three ways;
 - `words.test.ts` — `string[]`, the three ways with undefined joined, compared, searched for and its methods throwing;

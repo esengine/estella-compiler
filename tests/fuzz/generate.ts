@@ -107,6 +107,9 @@ interface Scope {
     /** Values of several types, and objects of several, whose fields only a test tells. */
     readonly mixes: string[];
     readonly figs: string[];
+    /** Objects used as tables, of numbers, and of arrays of numbers. */
+    readonly tables: string[];
+    readonly shelves: string[];
     /** 'for' where a `continue` takes the step; 'while' where it would skip it; null outside loops. */
     readonly loop: 'for' | 'while' | null;
     readonly depth: number;
@@ -348,7 +351,7 @@ class Generator {
      */
     constructor(private readonly r: () => number, private readonly collections = false, private readonly nothing = false,
         /** What the program's module variables are named after, or null where it has none and uses no class. */
-        private readonly module: string | null = null, private readonly several = false) {
+        private readonly module: string | null = null, private readonly several = false, private readonly keyed = false) {
         this.strings = r() < 0.5;
         this.arrays = r() < 0.4;
         this.objects = r() < 0.35;
@@ -396,6 +399,7 @@ class Generator {
         if (roll < 0.72) return `(${this.cond(sc, depth + 1)} ? ${this.expr(sc, depth + 1)} : ${this.expr(sc, depth + 1)})`;
         if (roll < 0.75) return `(${this.pick(['-', '~'])}(${this.expr(sc, depth + 1)}))`;
         if (this.several && this.chance(0.2)) return this.mixNumber(sc, depth);
+        if (this.keyed && this.chance(0.2)) return this.tableNumber(sc, depth);
         if (this.module && depth < 3 && this.chance(0.1)) return this.viaFunction(sc, depth);
         if (this.module && this.chance(0.15)) return this.stateNumber(sc, depth);
         if (this.nothing && this.chance(0.2)) return this.nilNumber(sc, depth);
@@ -463,13 +467,14 @@ class Generator {
         const inner: Scope = { ...sc, arrays: [...sc.arrays], reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites],
             lists: [...sc.lists], listWrites: [...sc.listWrites],
             objs: [...sc.objs], objWrites: [...sc.objWrites], items: [...sc.items], itemWrites: [...sc.itemWrites],
-            bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words], sets: [...sc.sets], maps: [...sc.maps], nils: [...sc.nils], nilPts: [...sc.nilPts], mixes: [...sc.mixes], figs: [...sc.figs] };
+            bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words], sets: [...sc.sets], maps: [...sc.maps], nils: [...sc.nils], nilPts: [...sc.nilPts], mixes: [...sc.mixes], figs: [...sc.figs], tables: [...sc.tables], shelves: [...sc.shelves] };
         for (let k = 0; k < n; k++) out.push(...this.stmt(inner));
         return out;
     }
 
     private stmt(sc: Scope): string[] {
         if (this.several && this.chance(0.3)) return this.mixStmt(sc);
+        if (this.keyed && this.chance(0.3)) return this.tableStmt(sc);
         if (this.module && this.chance(0.2)) return this.functionStmt(sc);
         if (this.module && this.chance(0.3)) return this.stateStmt(sc);
         if (this.nothing && this.chance(0.3)) return this.nilStmt(sc);
@@ -517,6 +522,61 @@ class Generator {
             case 'Pt[]': return this.objList(sc, 0);
             case 'Pt': return this.item(sc, 0);
             default: return this.expr(sc, 0);
+        }
+    }
+
+    /** A table's key: few, so they meet; array indices among them, which an object lists first. */
+    private entryKey(sc: Scope): string {
+        if (this.chance(0.3)) return this.pick(['`k${', '`${', '`0${']) + `((${this.expr(sc, 2)}) | 0) & 3}\``;
+        return this.strings && this.chance(0.2) ? `${this.text(sc, 2)}.slice(0, 2)` : JSON.stringify(this.pick(['a', 'b', '7', '10', '01', '', 'k1', '-1', '4294967295']));
+    }
+
+    private tableNumber(sc: Scope, depth: number): string {
+        if (this.chance(0.25)) {
+            const s = this.lit(), t = this.lit();
+            return this.pick([`${s}.split(${t}).length`, `${s}.replace(${t}, ${this.lit()}).length`, `${s}.trim().length`, `(${s}[${this.index(sc)}] ?? 'none').length`, `(${s}.at(${this.index(sc)}) ?? '').length`,
+                `[${this.known(sc, depth + 1)}, 2].join(${t}).length`, `(Number.isInteger(${this.expr(sc, depth + 1)}) ? 1 : 0)`, `[3, ${this.known(sc, depth + 1)}].concat(1, [2]).reverse()[0]! * 1`, `((${this.known(sc, depth + 1)}) ** 2)`]);
+        }
+        if (sc.shelves.length > 0 && this.chance(0.3)) {
+            const s = this.pick(sc.shelves), k = this.entryKey(sc);
+            return this.pick([`(${s}[${k}]?.length ?? 0)`, `Object.keys(${s}).length`, `(${s}[${k}] ??= [1]).length`, `(${s}[${k}] ??= []).push(${this.known(sc, depth + 1)})`]);
+        }
+        if (sc.tables.length === 0) return '1';
+        const t = this.pick(sc.tables), k = this.entryKey(sc);
+        return this.pick([`(${t}[${k}] ?? ${this.expr(sc, depth + 1)})`, `(${t}[${k}] ?? 0)`, `Object.keys(${t}).length`, `(${k} in ${t} ? 1 : 0)`, `(${t}[${k}] === undefined ? 1 : 0)`,
+            `Object.keys(${t}).join().length`, `Object.values(${t}).reduce((s, x) => s + x, 0)`, `Object.entries(${t}).length`, `[...Object.values(${t}), 1].length`, `new Set(Object.keys(${t})).size`]);
+    }
+
+    private tableStmt(sc: Scope): string[] {
+        if (sc.tables.length === 0 || this.chance(0.15)) {
+            const t = this.fresh('T');
+            const from = sc.tables.length > 0 && this.chance(0.6) ? `...${this.pick(sc.tables)}, ` : '';
+            const line = `let ${t}: Record<string, number> = { ${from}${this.chance(0.5) ? `a: ${this.known(sc, 1)}, 10: 1, ` : ''}[${this.entryKey(sc)}]: ${this.known(sc, 1)} };`;
+            sc.tables.push(t);
+            return [line];
+        }
+        if (sc.shelves.length === 0 && this.chance(0.3)) {
+            const s = this.fresh('H');
+            sc.shelves.push(s);
+            return [`const ${s}: Record<string, number[]> = {};`];
+        }
+        const t = this.pick(sc.tables), k = this.entryKey(sc);
+        switch (this.pick(['set', 'set', 'add', 'delete', 'walk', 'walk', 'shelf', 'step'])) {
+            case 'set': return [`${t}[${k}] = ${this.known(sc, 0)};`];
+            case 'add': return [`${t}[${k}] = (${t}[${k}] ?? 0) ${this.pick(['+', '*', '-'])} ${this.known(sc, 1)};`];
+            case 'step': return [`if (${JSON.stringify('a')} in ${t}) ${t}.a!++;`];
+            case 'delete': return [`delete ${t}[${k}];`];
+            case 'shelf': return sc.shelves.length > 0 ? [`(${this.pick(sc.shelves)}[${k}] ??= []).push(${this.known(sc, 1)});`] : [`delete ${t}.b;`];
+            default: {
+                if (sc.depth >= 2 || sc.counters.length >= 2) return [`delete ${t}.a;`];
+                const x = this.fresh('n'), v = this.fresh('v');
+                const inner: Scope = { ...sc, depth: sc.depth + 1, loop: 'for', counters: [...sc.counters], reads: [...sc.reads, v] };
+                this.hasLoop = true;
+                // What the walk adds is not reached, and what it deletes is passed over.
+                return this.chance(0.5)
+                    ? [`for (const ${x} in ${t}) {`, `    const ${v} = ${t}[${x}]! * 1;`, ...this.block(inner, 1).map((l) => `    ${l}`), ...(this.chance(0.3) ? [`    delete ${t}[${x} + '0'];`] : []), '}']
+                    : [`for (const [${x}, ${v}] of Object.entries(${t})) {`, ...(sc.writes.length > 0 ? [`    ${this.pick(sc.writes)} = ${x}.length + ${v};`] : [`    ${t}[${x}] = 1;`]), ...this.block(inner, 1).map((l) => `    ${l}`), '}'];
+            }
         }
     }
 
@@ -965,7 +1025,7 @@ class Generator {
         this.hasLoop = false;
         const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays: [...arrays], texts: [...texts], textWrites: [], lists: [...lists], listWrites: [],
             objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], words: [...words],
-            sets: [], maps: [], walking: [], nils: [], nilPts: [], mixes: [], figs: [], loop: null, depth: 0 };
+            sets: [], maps: [], walking: [], nils: [], nilPts: [], mixes: [], figs: [], tables: [], shelves: [], loop: null, depth: 0 };
         for (const b of bags) this.holdBag(sc, b);
         this.declare();
         this.fnsIn = [];
@@ -1002,7 +1062,7 @@ export function generateModule(seed: number, programs: number): { source: string
     for (let p = 0; p < programs; p++) {
         const at = Math.floor(r() * 2 ** 31);
         const g = new Generator(stream(at), stream(at ^ 0x2545f491)() < 0.35, stream(at ^ 0x6c078965)() < 0.4,
-            stream(at ^ 0x1b873593)() < 0.4 ? `M${p}_` : null, stream(at ^ 0x5bd1e995)() < 0.4);
+            stream(at ^ 0x1b873593)() < 0.4 ? `M${p}_` : null, stream(at ^ 0x5bd1e995)() < 0.4, stream(at ^ 0x27d4eb2f)() < 0.4);
         const count = 1 + Math.floor(r() * 3);
         for (let k = 0; k < count; k++) {
             const f = g.fn(`f${p}_`);

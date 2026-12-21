@@ -99,6 +99,62 @@ export function listFn(name: string, method: ListMethod, list: EirType & { k: 'l
     return { name, params: b.params, locals: b.locals.filter((l) => !params.has(l.id)), body, ret: out };
 }
 
+/**
+ * `xs.splice(start, count, ...items)`: what is cut out, `items` in its place. A hole past them is undefined, which an
+ * array of numbers cannot hold and throws for.
+ */
+export function splicedFn(name: string, list: EirType & { k: 'list' }): EirFn {
+    const b = new Body();
+    const xs = b.param('xs', list), from = b.param('from', F64), many = b.param('many', F64), items = b.param('items', list);
+    const body: Stmt[] = [];
+    const held = (n: string, v: Expr): Expr => { const [x, s] = b.let(n, v); body.push(s); return x; };
+    const math = (fn: 'min' | 'max' | 'trunc', ...args: Expr[]): Expr => ({ e: 'call', target: { k: 'math', fn }, args, type: F64 });
+    const choose = (cond: Expr, then: Expr, otherwise: Expr): Expr => ({ e: 'select', cond, then, otherwise, type: F64 });
+    const whole = (e: Expr): Expr => choose({ e: 'bin', op: '==', l: e, r: e, type: BOOL }, math('trunc', e), num(0));
+    const len = held('len', lop('length', [xs], F64));
+    const start = held('start', whole(from));
+    body.push(set(start, choose(bin('<', start, num(0)), math('max', bin('+', len, start), num(0)), math('min', start, len))));
+    const end = held('end', bin('+', start, math('min', math('max', whole(many), num(0)), { e: 'bin', op: '-', l: len, r: start, type: F64 })));
+    const out = held('out', lop('slice', [xs, start, end], list));
+    const tail = held('tail', lop('slice', [xs, end], list));
+    body.push(run(lop('setLength', [xs, start], VOID)));
+    for (const from of [items, tail]) {
+        const i = held('i', num(0));
+        const x: Expr = list.elem.k === 'f64' ? { e: 'needs', v: lop('get', [from, i], withNil(F64, 1)), name: 'element', type: F64 } : lop('get', [from, i], list.elem);
+        body.push({ s: 'while', cond: bin('<', i, lop('length', [from], F64)), body: [run(lop('push', [xs, x], F64)), set(i, bin('+', i, num(1)))] });
+    }
+    return { name, params: b.params, locals: b.locals.slice(4), body: [...body, back(out)], ret: list };
+}
+
+/** `xs.reverse()`, answering the array. A hole is undefined, which an array of numbers cannot hold and throws for. */
+export function reversedFn(name: string, list: EirType & { k: 'list' }): EirFn {
+    const b = new Body();
+    const xs = b.param('xs', list);
+    const at = (i: Expr): Expr => (list.elem.k === 'f64' ? { e: 'needs', v: lop('get', [xs, i], withNil(F64, 1)), name: 'element', type: F64 } : lop('get', [xs, i], list.elem));
+    const [i, start] = b.let('i', num(0));
+    const [j, end] = b.let('j', bin('+', lop('length', [xs], F64), num(-1)));
+    const [l, left] = b.let('l', at(i));
+    const [r, right] = b.let('r', at(j));
+    const body: Stmt[] = [start, end, { s: 'while', cond: bin('<', i, j), body: [
+        left, right, run(lop('set', [xs, i, r], VOID)), run(lop('set', [xs, j, l], VOID)), set(i, bin('+', i, num(1))), set(j, bin('+', j, num(-1)))] }, back(xs)];
+    return { name, params: b.params, locals: b.locals.slice(1), body, ret: list };
+}
+
+/** `Array.from({ length: n }, f)`: each element what `f` answers of its index. A length that is none makes none. */
+export function listOfLength(name: string, list: EirType & { k: 'list' }, f: Called): EirFn {
+    const b = new Body();
+    const n = b.param('n', F64);
+    const self = b.param('f', f.self);
+    const [out, made] = b.let('out', lop('make', [], list));
+    const [i, start] = b.let('i', num(0));
+    const none: Expr = { e: 'nil', which: 1, type: withNil(F64, 1) };
+    const [x, call] = b.let('x', { e: 'call', target: { k: 'fn', name: f.name }, args: [self, ...[none, i].slice(0, f.params.length)], type: f.ret });
+    // ToLength: a part of one is none.
+    const body: Stmt[] = [made, start, { s: 'while', cond: bin('>=', n, bin('+', i, num(1))), body: [call, run(lop('push', [out, x], F64)), set(i, bin('+', i, num(1)))] }, back(out)];
+    const params = new Set(b.params.map((p) => p.id));
+    return { name, params: b.params, locals: b.locals.filter((l) => !params.has(l.id)), body, ret: list };
+}
+
 /** Whether `l` comes after `r` where no function says: by their strings' code units. */
 function after(elem: EirType): (l: Expr, r: Expr) => Expr {
     const text = (e: Expr): Expr => (elem.k === 'string' ? e : { e: 'strop', op: 'fromNumber', args: [e], type: { k: 'string' } });

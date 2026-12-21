@@ -17,7 +17,7 @@ import { engine } from './engine';
 import {
     MATH_FNS, F64, sameType,
     type CompShape, type EirFn, type EirSystem, type EirType, type Expr, type Local, type Place, type Stmt,
-    typeName, withNil,
+    typeName, withNil, mapHolds,
     type StructDef,
 } from './eir';
 
@@ -234,19 +234,19 @@ class Verifier {
                 if (!coll || (coll.k !== 'set' && coll.k !== 'map')) { this.fail(`coll.${e.op} on a ${coll ? typeName(coll) : '?'}`); return e.type; }
                 const map = coll.k === 'map';
                 if (coll.key.k !== 'f64' && coll.key.k !== 'string') this.fail(`a collection keyed by ${typeName(coll.key)}`);
-                if (map && coll.value.k !== 'f64' && coll.value.k !== 'string' && coll.value.k !== 'obj') this.fail(`a Map of ${typeName(coll.value)}`);
+                if (map && !mapHolds(coll.value)) this.fail(`a Map of ${typeName(coll.value)}`);
                 if ((e.op === 'add' && map) || ((e.op === 'set' || e.op === 'get' || e.op === 'valueAt') && !map)) this.fail(`coll.${e.op} on a ${typeName(coll)}`);
                 // The collection, then a key (a number key may be given an entity, a number in JS), then a map's value.
                 const key = (t: EirType | null): boolean => !t || sameType(t, coll.key) || (coll.key.k === 'f64' && t.k === 'entity');
                 const ARITY: Record<string, number> = {
-                    make: 0, has: 2, add: 2, set: 3, get: 2, delete: 2, clear: 1, size: 1, slots: 1, liveAt: 2, keyAt: 2, valueAt: 2,
+                    make: 0, has: 2, add: 2, set: 3, get: 2, delete: 2, clear: 1, size: 1, slots: 1, liveAt: 2, keyAt: 2, valueAt: 2, copy: 1,
                 };
                 if (e.args.length !== ARITY[e.op]) this.fail(`coll.${e.op} with ${e.args.length} arguments`);
                 const keyed = e.op === 'has' || e.op === 'add' || e.op === 'set' || e.op === 'get' || e.op === 'delete';
                 if (keyed && !key(ts[1] ?? null)) this.fail(`coll.${e.op} given a ${typeName(ts[1]!)} key where it takes a ${typeName(coll.key)}`);
                 if ((e.op === 'liveAt' || e.op === 'keyAt' || e.op === 'valueAt') && ts[1] && ts[1].k !== 'f64') this.fail(`coll.${e.op} at a ${typeName(ts[1])}`);
                 if (e.op === 'set' && map && ts[2] && !sameType(ts[2], coll.value)) this.fail(`coll.set given a ${typeName(ts[2])} where the Map holds ${typeName(coll.value)}`);
-                const gives: EirType = e.op === 'make' ? coll
+                const gives: EirType = e.op === 'make' || e.op === 'copy' ? coll
                     : e.op === 'get' ? withNil((coll as { value: EirType }).value, ((coll as { value: EirType }).value.nil ?? 0) | 1)
                     : e.op === 'valueAt' ? (coll as { value: EirType }).value
                         : e.op === 'keyAt' ? coll.key

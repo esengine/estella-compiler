@@ -232,8 +232,10 @@ export abstract class EmitterState {
     /** `o`, an object of type `t`, tested first: undefined throws (`kind` 1 a read, 2 a write of `field`). */
     protected defined(o: string, t: EirType, kind: 1 | 2, field: string): string {
         const v = this.temp('o');
-        const test = t.k === 'string' ? `if (es_str_nil(${v})) { es_throw(${v} == ES_STR_UNDEF ? ${kind} : ${kind + 2}, ${this.throwName(field)}u); goto ${this.throwTo()}; } ` : this.throwNil(v, kind, field);
-        return `({ ${cType(t)}${v} = ${o}; ${test}${v}; })`;
+        const test = t.k === 'string' ? `if (es_str_nil(${v})) { es_throw(${v} == ES_STR_UNDEF ? ${kind} : ${kind + 2}, ${this.throwName(field)}u); goto ${this.throwTo()}; } `
+            : t.k === 'bool' ? `if (es_bool_nil(${v}, 3)) { es_throw(es_bool_nil(${v}, 1) ? ${kind} : ${kind + 2}, ${this.throwName(field)}u); goto ${this.throwTo()}; } `
+            : t.k === 'f64' ? `if (es_num_nil(${v}, 3)) { es_throw(es_num_nil(${v}, 1) ? ${kind} : ${kind + 2}, ${this.throwName(field)}u); goto ${this.throwTo()}; } ` : this.throwNil(v, kind, field);
+        return `({ ${decl(cType(t), v)} = ${o}; ${test}${v}; })`;
     }
 
     /** The test of `v`, an object's address, for nothing: it throws JS's TypeError, naming which nothing it was. */

@@ -88,8 +88,11 @@ export type EirType = (
      * way. Undefined and null are said by `nil`, as of any type.
      */
     | { readonly k: 'mix'; readonly of: readonly EirType[] }
-    /** A JS `Map` of number or string keys to numbers, strings or objects held by reference. */
-    | { readonly k: 'map'; readonly key: EirType; readonly value: EirType }
+    /**
+     * A JS `Map` of number or string keys to any value held here but a Set or a Map; or, a `table`, a plain object of
+     * whatever keys it is given (`Record<string, number>`), whose own keys it lists as an object does (`copy`).
+     */
+    | { readonly k: 'map'; readonly key: EirType; readonly value: EirType; readonly table?: true }
     /**
      * An object a module function holds by reference, as JS holds every
      * object: two names, or a name and an array's element, are one object, and
@@ -270,6 +273,16 @@ export function cyclicShapes(structs: ReadonlyMap<string, StructDef>): Set<strin
     return out;
 }
 
+/** Whether a Map or a table may hold values of `t`. */
+export const mapHolds = (t: EirType): boolean => ['f64', 'bool', 'string', 'obj', 'list', 'buf', 'mix'].includes(t.k);
+
+/** A Set's or a Map's kind, as its C is named (runtime.ts CollKey, CollVal): its key's letter, then a Map's value's. */
+export function collKind(t: EirType): string {
+    const letter = (x: EirType): string => (x.k === 'list' ? (x.elem.k === 'obj' ? 'L' : x.elem.k === 'string' ? 'S' : 'l')
+        : x.k === 'string' ? 's' : x.k === 'obj' ? 'o' : x.k === 'bool' ? 'b' : x.k === 'buf' ? 'B' : x.k === 'mix' ? 'm' : 'n');
+    return t.k === 'set' || t.k === 'map' ? letter(t.key) + (t.k === 'map' ? letter(t.value) : '') : '';
+}
+
 /** The types a counted value of type `t` holds directly, and so may let go of: elements, keys, values, fields. */
 export function heldBy(t: EirType, structs: ReadonlyMap<string, StructDef>): readonly EirType[] {
     switch (t.k) {
@@ -293,7 +306,7 @@ export function sameType(a: EirType, b: EirType): boolean {
     if (a.k === 'list' && b.k === 'list') return sameType(a.elem, b.elem);
     if (a.k === 'mix' && b.k === 'mix') return a.of.length === b.of.length && a.of.every((t, i) => sameType(t, b.of[i]!));
     if (a.k === 'set' && b.k === 'set') return sameType(a.key, b.key);
-    if (a.k === 'map' && b.k === 'map') return sameType(a.key, b.key) && sameType(a.value, b.value);
+    if (a.k === 'map' && b.k === 'map') return a.table === b.table && sameType(a.key, b.key) && sameType(a.value, b.value);
     return true;
 }
 
@@ -404,7 +417,9 @@ export type CollOp =
     /** (coll, number) -> key */
     | 'keyAt'
     /** (map, number) -> value */
-    | 'valueAt';
+    | 'valueAt'
+    /** (map) -> map: a new one of its entries, in the order an object lists its keys */
+    | 'copy';
 
 /** The collection operations that change the collection they are given. */
 export const COLL_WRITES: ReadonlySet<CollOp> = new Set<CollOp>(['add', 'set', 'delete', 'clear']);
@@ -791,6 +806,7 @@ export function typeName(t: EirType): string {
         case 'struct': return `struct<${t.name}>`;
         case 'string': return 'string';
         case 'list': return `${typeName(t.elem)}[]`;
+        case 'map': return `${t.table ? 'table' : 'map'}<${typeName(t.key)}, ${typeName(t.value)}>`;
         case 'obj': return `obj<${t.name}>`;
         case 'query': return `query<${t.args.map((a) => (a.mut ? `mut ${a.comp}` : a.comp)).join(', ')}>`;
         default: return t.k;
