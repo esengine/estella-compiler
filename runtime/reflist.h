@@ -16,6 +16,7 @@
      ES_RL_RETAIN(x)    x counted once more, as an ES_RL_ELEM *
      ES_RL_RELEASE(x)   x let go of
      ES_RL_UNDEF        what an element that is not there reads as
+     ES_RL_KIND         which of the values that may be in a cycle it is (cycle.h), or -1: only in a module with one
      ES_RL_EQ(a, b)     whether two elements are one (the same object, equal strings)
    --------------------------------------------------------------------------- */
 #define ES_RL_PASTE2(a, b) a##b
@@ -24,8 +25,17 @@
 
 typedef struct ES_RL_F(kv) { double key; ES_RL_ELEM *value; } ES_RL_F(kv);
 
+#if defined(ES_CYCLES) && ES_RL_KIND >= 0
+#define ES_RL_NODE 1
+#else
+#define ES_RL_NODE 0
+#endif
+
 typedef struct ES_RL {
     uint32_t rc;
+#if ES_RL_NODE
+    uint32_t mark;
+#endif
     uint32_t len;
     uint32_t cap;
     uint32_t nprops;
@@ -37,6 +47,9 @@ typedef struct ES_RL {
 ES_ALLOC_FN ES_RL *ES_RL_F(new)(uint32_t cap) {
     ES_RL *l = (ES_RL *)es_alloc(sizeof(ES_RL));
     l->rc = 1;
+#if ES_RL_NODE
+    l->mark = ES_CYCLIC | ES_KIND(ES_RL_KIND);
+#endif
     l->len = 0;
     l->cap = cap;
     l->nprops = 0;
@@ -48,6 +61,20 @@ ES_ALLOC_FN ES_RL *ES_RL_F(new)(uint32_t cap) {
 }
 
 static inline ES_RL *ES_RL_F(retain)(ES_RL *l) { if (ES_HELD(l)) { ES_LIVE(l->rc); l->rc++; } return l; }
+#if ES_RL_NODE
+/* cycle.h es_node_contents, of one of these. */
+static void ES_RL_F(contents)(ES_RL *l, int mode) {
+    uint32_t i;
+    if (mode < 2) {
+        for (i = 0; i < l->len; i++) if (mode == 0) { ES_RL_RELEASE(l->data[i]); } else es_seen(l->data[i]);
+        for (i = 0; i < l->nprops; i++) if (mode == 0) { ES_RL_RELEASE(l->props[i].value); } else es_seen(l->props[i].value);
+    }
+    if (mode == 1) return;
+    if (l->data) ES_DISCARD(l->data, (size_t)l->cap * sizeof(ES_RL_ELEM *));
+    if (l->props) ES_DISCARD(l->props, (size_t)l->capprops * sizeof(ES_RL_F(kv)));
+}
+static inline void ES_RL_F(release)(ES_RL *l) { if (!ES_HELD(l)) return; ES_LIVE(l->rc); es_node_release((es_node *)l); }
+#else
 ES_ALLOC_FN void ES_RL_F(free)(ES_RL *l) {
     uint32_t i;
     for (i = 0; i < l->len; i++) ES_RL_RELEASE(l->data[i]);
@@ -61,7 +88,12 @@ ES_ALLOC_FN void ES_RL_F(free)(ES_RL *l) {
 #endif
 }
 static inline void ES_RL_F(release)(ES_RL *l) { if (!ES_HELD(l)) return; ES_LIVE(l->rc); if (--l->rc == 0) ES_RL_F(free)(l); }
+#endif
 static inline void ES_RL_F(release_made)(ES_RL *l) { ES_RL_F(release)(l); }
+
+/* Whether index k, below the length, holds an element, undefined or not; and the one it does, borrowed. */
+static inline int ES_RL_F(holds)(const ES_RL *l, double k) { uint32_t i = (uint32_t)k; return i < l->len && l->data[i] != NULL; }
+static inline ES_RL_ELEM *ES_RL_F(at)(const ES_RL *l, double k) { uint32_t i = (uint32_t)k; return i < l->len && l->data[i] ? l->data[i] : ES_RL_UNDEF; }
 
 /* Room for n elements, holes from the old length up to n. */
 static inline void ES_RL_F(grow)(ES_RL *l, uint32_t n) {
@@ -214,3 +246,5 @@ static inline ES_RL *ES_RL_F(fill)(ES_RL *l, ES_RL_ELEM *v, int hasStart, double
 #undef ES_RL_RELEASE
 #undef ES_RL_UNDEF
 #undef ES_RL_EQ
+#undef ES_RL_KIND
+#undef ES_RL_NODE

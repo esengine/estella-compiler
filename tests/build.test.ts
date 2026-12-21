@@ -202,7 +202,7 @@ describe('build', () => {
         const bufs = (await import(pathToFileURL(join(bufOut, 'bufs.js')).href)) as Native;
         const bufNative = (await import(pathToFileURL(bufFile).href)) as Native;
         // `store` keeps the caller's own array in a variable, so it and what reaches that variable, or one with it, are JS's.
-        expect(bufReport.kept.map((k) => k.name).sort()).toEqual(['lent', 'store', 'stored', 'viewed']);
+        expect(bufReport.kept.map((k) => k.name).sort()).toEqual(['lent', 'store', 'stored', 'variablePass', 'viewed']);
         const bc = codec(bufLowered, { calls: 60, seed: 12 });
         const bufWrong: string[] = [];
         for (const name of bufLowered.exports) {

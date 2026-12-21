@@ -44,6 +44,7 @@ export type SsaOp =
     | { readonly op: 'bop'; readonly fn: BufOp; readonly args: readonly ValueId[] }
     /** args[0]'s elements, as an array a load and a store take. */
     | { readonly op: 'view'; readonly args: readonly ValueId[] }
+    | { readonly op: 'cast'; readonly args: readonly ValueId[] }
     | { readonly op: 'nil'; readonly which: 1 | 2; readonly args: readonly ValueId[] }
     /** The module's variables' object (eir.ts `state`). */
     | { readonly op: 'state'; readonly args: readonly ValueId[] }
@@ -315,6 +316,7 @@ class Builder {
                 const args = e.args.map((a) => this.expr(a));
                 return this.emit({ op: 'bop', fn: e.op, args }, e.type);
             }
+            case 'cast': return this.emit({ op: 'cast', args: [this.expr(e.v)] }, e.type);
             case 'view': return this.emit({ op: 'view', args: [this.expr(e.v)] }, e.type);
             case 'nil': return this.emit({ op: 'nil', which: e.which, args: [] }, e.type);
             case 'seq': this.expr(e.first); return this.expr(e.body);

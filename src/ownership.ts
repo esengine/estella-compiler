@@ -28,9 +28,9 @@ function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<num
     const local = (x: Expr): boolean => x.e === 'read' && x.place.p === 'local';
     switch (e.e) {
         case 'text': case 'nil': return true;
-        case 'as': case 'needs': return source(e.v, params, borrowing);
+        case 'as': case 'needs': case 'cast': return source(e.v, params, borrowing);
         case 'read': return e.place.p === 'local' && (params.has(e.place.id) || borrowing.has(e.place.id));
-        case 'lop': return e.op === 'get' && local(e.args[0]!);
+        case 'lop': return (e.op === 'get' || e.op === 'at') && local(e.args[0]!);
         case 'cop': return (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt') && local(e.args[0]!);
         case 'oop': return e.op === 'get' && local(e.args[0]!);
         default: return false;

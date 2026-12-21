@@ -24,7 +24,8 @@ export abstract class RefEmitter extends PlaceEmitter {
     protected borrowed(e: Expr): string {
         if (e.e === 'as') return this.borrowed(e.v);
         if (e.e === 'needs') return this.needed(e, this.borrowed(e.v));
-        if (e.e === 'lop' && e.op === 'get') return `((${cType(e.type)})${this.listValue(e)})`;
+        if (e.e === 'cast') return `((${cType(e.type)})${this.borrowed(e.v)})`;
+        if (e.e === 'lop' && (e.op === 'get' || e.op === 'at')) return `((${cType(e.type)})${this.listValue(e)})`;
         if (e.e === 'oop' && e.op === 'get') return this.objValue(e);
         if (e.e === 'cop' && (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt')) return `((${cType(e.type)})${this.collValue(e)})`;
         return this.strBorrow(e);
@@ -36,6 +37,7 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'text': return this.lit(e.value);
             case 'nil': return this.nothing(e);
             case 'as': return this.strBorrow(e.v);
+            case 'cast': return `((${cType(e.type)})${this.strBorrow(e.v)})`;
             case 'state': return `(&${STATE_C})`;
             case 'needs': return this.needed(e, this.strBorrow(e.v));
             case 'bind': return this.bound(e, () => this.strBorrow(e.body));
@@ -54,6 +56,7 @@ export abstract class RefEmitter extends PlaceEmitter {
             // Nothing is counted by no one.
             case 'nil': return this.nothing(e);
             case 'as': return this.strOwned(e.v);
+            case 'cast': return `((${cType(e.type)})${this.strOwned(e.v)})`;
             case 'state': return `${refFns(e.type).retain}(&${STATE_C})`;
             case 'needs': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'bind': return this.bound(e, () => this.strOwned(e.body));
@@ -177,6 +180,8 @@ export abstract class RefEmitter extends PlaceEmitter {
         if (e.op === 'get') {
             // An object read for its field alone is borrowed: nothing runs between the read and the field's.
             const base = this.writes(o) ? this.expr(o) : this.borrowed(o);
+            // Which function it is, read of whatever environment it has.
+            if (o.type.k === 'obj' && this.unit.structDefs.get(o.type.name)?.fn) return `es_fn_id(${this.mayBeUndefined(o) ? this.defined(base, o.type, 1, e.field) : base})`;
             return `(${this.mayBeUndefined(o) ? this.defined(base, o.type, 1, e.field) : base}->${cField(e.field)})`;
         }
         const v = e.args[1]!;
@@ -209,8 +214,8 @@ export abstract class RefEmitter extends PlaceEmitter {
                 // The same array back: one more count, for the receiver to own.
                 case 'fill': return `${L('retain')}(${L('fill')}(${a[0]}, ${a[1]}, ${opt(2)}, ${opt(3)}))`;
                 // An element of an array of objects, counted once more for the receiver; pop hands its count over.
-                case 'get': return elem === 'string' ? `es_retain(es_slist_get(${a[0]}, ${a[1]}))`
-                    : `((${cType(e.type)})es_obj_retain(es_olist_get(${a[0]}, ${a[1]})))`;
+                case 'get': case 'at': return elem === 'string' ? `es_retain(es_slist_${e.op}(${a[0]}, ${a[1]}))`
+                    : `((${cType(e.type)})es_obj_retain(es_olist_${e.op}(${a[0]}, ${a[1]})))`;
                 case 'pop': return elem === 'string' ? `es_slist_pop(${a[0]})` : `((${cType(e.type)})es_olist_pop(${a[0]}))`;
                 default: throw new Error(`codegen: list.${e.op} makes no array`);
             }
@@ -227,6 +232,7 @@ export abstract class RefEmitter extends PlaceEmitter {
             switch (e.op) {
                 // An element of an array of objects, borrowed: only an object's field read takes one so.
                 case 'get': return `${L(e.type.k === 'f64' && e.type.nil ? 'get_nil' : 'get')}(${a[0]}, ${a[1]})`;
+                case 'at': case 'holds': return `${L(e.op)}(${a[0]}, ${a[1]})`;
                 case 'length': return `${L('length')}(${a[0]})`;
                 case 'set': return `${L('set')}(${a[0]}, ${a[1]}, ${a[2]})`;
                 case 'setLength': return `${L('set_length')}(${a[0]}, ${a[1]})`;

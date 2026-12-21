@@ -74,15 +74,17 @@ interface CountedKind {
     readonly release: string;
     readonly undef: string;
     readonly eq: string;
+    /** Among what may be in a cycle (cycle.h): 0 is an object, -1 none of them. */
+    readonly kind: number;
 }
 
 const OBJECTS: CountedKind = {
     list: 'es_olist', elem: 'es_obj', retain: '((es_obj *)es_obj_retain(x))', release: 'es_obj_release(x)',
-    undef: 'ES_UNDEF', eq: '((a) == (b))',
+    undef: 'ES_UNDEF', eq: '((a) == (b))', kind: 1,
 };
 const STRINGS: CountedKind = {
     list: 'es_slist', elem: 'es_str', retain: 'es_retain(x)', release: 'es_release(x)',
-    undef: 'ES_STR_UNDEF', eq: 'es_str_eq((a), (b))',
+    undef: 'ES_STR_UNDEF', eq: 'es_str_eq((a), (b))', kind: -1,
 };
 
 /** `file`, a template of reflist's, written in for `k`: its macros defined before it, as it undefines them after. */
@@ -92,7 +94,7 @@ function writtenFor(k: CountedKind, file: 'reflist.h' | 'reflist_exports.h'): st
         `#define ES_RL_ELEM ${k.elem}`,
         `#define ES_RL_RETAIN(x) ${k.retain}`,
         `#define ES_RL_RELEASE(x) ${k.release}`,
-        ...(file === 'reflist.h' ? [`#define ES_RL_UNDEF ${k.undef}`, `#define ES_RL_EQ(a, b) ${k.eq}`] : []),
+        ...(file === 'reflist.h' ? [`#define ES_RL_UNDEF ${k.undef}`, `#define ES_RL_EQ(a, b) ${k.eq}`, `#define ES_RL_KIND ${k.kind}`] : []),
         RUNTIME[file],
     ].join('\n');
 }
@@ -118,6 +120,19 @@ const VALUES: Readonly<Record<CollVal, readonly string[]>> = {
 /** The number keys' helpers, once before every collection. */
 export const collectionKeysRuntime = (): string => RUNTIME['collection_keys.h'];
 
+/** The Maps of objects among what may be in a cycle (cycle.h). */
+const MAP_KINDS: Readonly<Record<CollKey, number>> = { n: 2, s: 3 };
+
+/** What finds the cycles of a module whose types allow one, before anything that may be in one. */
+export const cycleRuntime = (): string => `#define ES_CYCLES 1\n${RUNTIME['cycle.h']}`;
+
+/** What each kind of value in one holds, after them all: `lists` arrays of objects, `maps` the Maps of objects by key. */
+export function cycleKinds(lists: boolean, maps: readonly CollKey[]): string {
+    const cases = [...(lists ? ['case 1: es_olist_contents((es_olist *)n, mode); break;'] : []),
+        ...maps.map((k) => `case ${MAP_KINDS[k]}: es_map_${k}o_contents((es_map_${k}o *)n, mode); break;`)];
+    return `#define ES_NODE_KINDS ${cases.join(' ')}\n${RUNTIME['cycle_kinds.h']}`;
+}
+
 /** collection.h written in for a Set of `key` (value null) or a Map of `key` to `value`: es_set_n, es_map_so, ... */
 export function collectionRuntime(key: CollKey, value: CollVal | null): string {
     const [K, hash, eq, norm, retain, release] = KEYS[key];
@@ -130,6 +145,7 @@ export function collectionRuntime(key: CollKey, value: CollVal | null): string {
         `#define ES_CL_KEY_RETAIN(k) ${retain}`,
         `#define ES_CL_KEY_RELEASE(k) ${release}`,
         `#define ES_CL_HAS_VALUE ${value === null ? 0 : 1}`,
+        `#define ES_CL_KIND ${value === 'o' ? MAP_KINDS[key] : -1}`,
         ...(value === null ? [] : (() => {
             const [V, vretain, vrelease, undef] = VALUES[value];
             return [`#define ES_CL_VAL ${V}`, `#define ES_CL_VAL_RETAIN(v) ${vretain}`, `#define ES_CL_VAL_RELEASE(v) ${vrelease}`, `#define ES_CL_VAL_UNDEF ${undef}`];
@@ -157,7 +173,7 @@ export const STRING_LIST_EXPORTS = writtenFor(STRINGS, 'reflist_exports.h');
  * held by reference (es_obj_new's kind), null for one holding only numbers.
  */
 export function objectExports(drops: readonly (string | null)[]): string {
-    return `static void (*const es_obj_drops[])(void *) = { ${drops.map((d) => d ?? 'NULL').join(', ') || 'NULL'} };\n${RUNTIME['object_exports.h']}`;
+    return `static void (*const es_obj_drops[])(void *, int) = { ${drops.map((d) => d ?? 'NULL').join(', ') || 'NULL'} };\n${RUNTIME['object_exports.h']}`;
 }
 
 export const STRING_DECLS = `ES_EXPORT es_str *es_str_make(uint32_t len);

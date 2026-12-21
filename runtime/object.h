@@ -27,7 +27,7 @@
    --------------------------------------------------------------------------- */
 /* The head: the count, the bytes the object takes (which class of small block it goes back to), and what lets
    go of what the fields hold (NULL when they hold only numbers). */
-typedef struct es_obj { uint32_t rc; uint32_t size; union { void (*drop)(void *); uint64_t pad; } d; } es_obj;
+typedef struct es_obj { uint32_t rc; uint32_t size; union { void (*drop)(void *, int); uint64_t pad; } d; } es_obj;
 
 /* undefined: an address no allocation gives (in the null page), compared and never read, written, counted or freed.
    Not an object of the module's: a module sharing the engine's memory holds none. */
@@ -39,8 +39,12 @@ typedef struct es_obj { uint32_t rc; uint32_t size; union { void (*drop)(void *)
 static inline void es_throw(int kind, uint32_t field) { es_thrown = kind; es_thrown_field = field; }
 
 /* A new object of size bytes, zeroed, its count 1: one of its size let go of before, when one is kept. */
-ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *)) {
-    es_obj *o = (es_obj *)es_small_alloc(size);
+ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *, int)) {
+    es_obj *o;
+#ifdef ES_CYCLES
+    if (es_roots.n >= es_root_limit) es_collect();
+#endif
+    o = (es_obj *)es_small_alloc(size);
     memset(o, 0, size);
     o->rc = 1;
     o->size = (uint32_t)size;
@@ -48,6 +52,8 @@ ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *)) {
     ES_REF_MADE();
     return o;
 }
+/* A function value's id, the first field of whichever environment it is (read as bytes: the caller knows not which). */
+static inline double es_fn_id(const void *f) { double id; memcpy(&id, (const unsigned char *)f + sizeof(es_obj), 8); return id; }
 /* Under ES_REF_COUNT an object let go is kept, its fields made 0xFF and its count ES_DEAD (ref.h ES_DISCARD). */
 #ifdef ES_REF_COUNT
 static inline void *es_obj_retain(void *p) {
@@ -56,6 +62,13 @@ static inline void *es_obj_retain(void *p) {
     ((es_obj *)p)->rc++;
     return p;
 }
+#ifdef ES_CYCLES
+static inline void es_obj_release(void *p) {
+    if ((uintptr_t)p <= (uintptr_t)ES_UNDEF) return;
+    if (((es_obj *)p)->rc == ES_DEAD) abort();
+    es_node_release((es_node *)p);
+}
+#else
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
     /* NULL and undefined in one compare: GCC threading a path where o was found == ES_UNDEF past two compares
@@ -65,16 +78,21 @@ static inline void es_obj_release(void *p) {
     if (--o->rc == 0) {
         ES_REF_FREED();
         o->rc = ES_DEAD;
-        if (o->d.drop) o->d.drop(o);
+        if (o->d.drop) o->d.drop(o, 0);
         memset((unsigned char *)o + 16u, 0xFF, o->size - 16u);
     }
 }
+#endif
 #else
 static inline void *es_obj_retain(void *p) { if (ES_HELD(p)) ((es_obj *)p)->rc++; return p; }
+#ifdef ES_CYCLES
+static inline void es_obj_release(void *p) { if ((uintptr_t)p > (uintptr_t)ES_UNDEF) es_node_release((es_node *)p); }
+#else
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
-    if ((uintptr_t)o > (uintptr_t)ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o); es_small_free(o, o->size); }
+    if ((uintptr_t)o > (uintptr_t)ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o, 0); es_small_free(o, o->size); }
 }
+#endif
 #endif
 /* A statement's own object, released if the statement made it. */
 static inline void es_obj_release_made(void *p) { es_obj_release(p); }

@@ -50,3 +50,10 @@ export function writeAnyway(i: number, v: number): number { maybe![i] = v; list!
 export function writeOrder(): number { let k = 0; const f = (list ?? [0]).length; maybe![k++] = f; return k; }
 export function found(xs: number[], i: number): number { const x = xs[i]; if (x === undefined) return -1; return x; }
 export function selfSame(a: Float64Array, i: number): number { const v = a[i]; const w = a[i + 1]; return (v === v ? 1 : 0) + (v === w ? 10 : 0); }
+/** An array read of a field on every pass: taken once where nothing points it elsewhere, and not where something does. */
+export function eachPass(g: Grid, k: number): number { for (let r = 0; r < 3; r++) for (let i = 0; i < g.data.length; i++) g.data[i]! += i * k; return g.data[2] ?? -1; }
+export function repointed(g: Grid): number { let s = 0; for (let i = 0; i < 6; i++) { s += g.data[i] ?? 100; if (i === 2) g.data = new Float32Array([7, 8, 9, 10, 11]); } return s; }
+function renew(g: Grid, i: number): number { if (i === 1) g.data = new Float32Array(4).fill(3); return i; }
+export function renewed(g: Grid): number { let s = 0; for (let i = 0; i < 5; i++) s += renew(g, i) + (g.data[i] ?? 50); return s; }
+export function noObject(gs: Grid[], n: number): number { const g = gs[0]!; let s = 0; for (let i = 0; i < n && i < 7; i++) s += g.data[i & 3] ?? 1; return s; }
+export function variablePass(v: number): number { let s = 0; for (let i = 0; i < 4; i++) { kept[i] = v + i; s += kept[i] ?? 0.5; } return s + kept.length; }

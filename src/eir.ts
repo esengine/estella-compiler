@@ -127,12 +127,31 @@ export function usesState(body: unknown): boolean {
     return JSON.stringify(body).includes('"e":"state"');
 }
 
+/** What a call of a function held as a value goes through, before the name of its shape. */
+export const CALL = '%call ';
+
+/** One function value's object: its shape, its id among those of its type, and the function it runs, which takes it first. */
+export interface FnEnv {
+    readonly shape: string;
+    readonly id: number;
+    readonly runs: string;
+    /** Never called through its type: only by name, where it is made. */
+    readonly direct: boolean;
+}
+
 /** A fixed object shape: its fields, each a number, a boolean or another shape. */
 export interface StructDef {
     readonly name: string;
     readonly fields: readonly (readonly [string, EirType])[];
     /** Held by reference (`obj`), because the module keeps the shape in arrays. */
     readonly boxed?: boolean;
+    /**
+     * A function held as a value: one of `envs`, objects of an `id` and what the function took from around it, told
+     * apart by the id. A call of one is a call of CALL + the shape's name, which calls the function the id says.
+     */
+    readonly fn?: { readonly params: readonly EirType[]; readonly ret: EirType; readonly envs: readonly FnEnv[] };
+    /** Made for the module's own ends, and no type of the program's: a function's environment, a shared local. */
+    readonly own?: boolean;
     /** Of a tuple: an array to JS, its fields its elements, `0`, `1`, ... */
     readonly tuple?: boolean;
     /** Of a class: only its constructor makes one, and one handed to JS would lack its methods. */
@@ -167,13 +186,48 @@ export function isRef(t: EirType): boolean {
     return t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map' || t.k === 'buf';
 }
 
+/** The shapes held by reference an object of which may come to hold itself, through whatever it holds. */
+export function cyclicShapes(structs: ReadonlyMap<string, StructDef>): Set<string> {
+    const next = new Map<string, Set<string>>();
+    const shapesIn = (t: EirType, out: Set<string>): Set<string> => {
+        if (t.k === 'obj') out.add(t.name);
+        else if (isRef(t)) for (const h of heldBy(t, structs)) shapesIn(h, out);
+        return out;
+    };
+    for (const d of structs.values()) {
+        if (!d.boxed) continue;
+        const to = new Set<string>();
+        for (const h of heldBy({ k: 'obj', name: d.name }, structs)) shapesIn(h, to);
+        // A function value is its environments, and one of those is held as one.
+        for (const e of d.fn?.envs ?? []) to.add(e.shape);
+        next.set(d.name, to);
+    }
+    const out = new Set<string>();
+    for (const from of next.keys()) {
+        const seen = new Set<string>();
+        const work = [...next.get(from)!];
+        while (work.length > 0) {
+            const at = work.pop()!;
+            if (at === from) { out.add(from); break; }
+            if (seen.has(at)) continue;
+            seen.add(at);
+            work.push(...(next.get(at) ?? []));
+        }
+    }
+    return out;
+}
+
 /** The types a counted value of type `t` holds directly, and so may let go of: elements, keys, values, fields. */
 export function heldBy(t: EirType, structs: ReadonlyMap<string, StructDef>): readonly EirType[] {
     switch (t.k) {
         case 'list': return [t.elem];
         case 'set': return [t.key];
         case 'map': return [t.key, t.value];
-        case 'obj': return (structs.get(t.name)?.fields ?? []).map(([, f]) => f);
+        case 'obj': {
+            const def = structs.get(t.name);
+            // A function's own fields are its environment's, whichever that is.
+            return def?.fn ? def.fn.envs.flatMap((e) => (structs.get(e.shape)?.fields ?? []).map(([, f]) => f)) : (def?.fields ?? []).map(([, f]) => f);
+        }
         default: return [];
     }
 }
@@ -231,6 +285,10 @@ export type ListOp =
     | 'includes'
     /** (list, number[, number[, number]]) -> list: the same array */
     | 'fill'
+    /** (list, number) -> boolean: whether an index below the length holds an element, undefined or not, and no hole */
+    | 'holds'
+    /** (list, number) -> the element `holds` said is there */
+    | 'at'
     /** (list, list) -> boolean: `a === b`, the same array */
     | 'same';
 
@@ -422,6 +480,8 @@ export type Expr =
     | { readonly e: 'nil'; readonly which: 1 | 2; readonly type: EirType }
     /** `v` typed otherwise as to `nil`: a plain value taken as one that may be nothing, or one that is not here read as plain. */
     | { readonly e: 'as'; readonly v: Expr; readonly type: EirType }
+    /** `v`, an object, as one of another shape: a function value as its environment, and back. */
+    | { readonly e: 'cast'; readonly v: Expr; readonly type: EirType }
     /** Whether `v` is undefined (1), null (2) or either (3). */
     | { readonly e: 'isnil'; readonly which: Nil; readonly v: Expr; readonly type: EirType }
     /** `l === r` of two numbers or two booleans, either of which may be nothing: each nil is itself only. */
@@ -698,6 +758,7 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'nil': return e.which === 1 ? 'undefined' : 'null';
         case 'state': return 'module';
         case 'seq': return `(${exprText(e.first, locals)}, ${exprText(e.body, locals)})`;
+        case 'cast': return exprText(e.v, locals);
         case 'needs': return `${exprText(e.v, locals)}!`;
         case 'as': return `(${exprText(e.v, locals)} as ${typeName(e.type)})`;
         case 'isnil': return `isnil${e.which}(${exprText(e.v, locals)})`;
@@ -804,7 +865,7 @@ export function eachExpr(e: Expr, visit: (x: Expr) => void): void {
 export function partsOf(e: Expr): readonly Expr[] {
     switch (e.e) {
         case 'bin': case 'logic': case 'nileq': return [e.l, e.r];
-        case 'neg': case 'not': case 'as': case 'isnil': case 'needs': case 'view': return [e.v];
+        case 'neg': case 'not': case 'as': case 'isnil': case 'needs': case 'view': case 'cast': return [e.v];
         case 'bind': return [e.v, e.body];
         case 'seq': return [e.first, e.body];
         case 'select': return [e.cond, e.then, e.otherwise];

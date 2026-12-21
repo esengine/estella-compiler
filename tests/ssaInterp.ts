@@ -127,7 +127,7 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                     set(inst, { value: bufOp(inst.fn, args, inst.type) as Value, undef: miss });
                     break;
                 }
-                case 'view': set(inst, get(a[0]!)); break;
+                case 'cast': case 'view': set(inst, get(a[0]!)); break;
                 case 'cop': {
                     const args = a.map((x) => get(x).value as unknown);
                     // A key it lacks answers undefined: NaN for a number, as the layer reads it.

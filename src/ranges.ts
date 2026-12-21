@@ -331,7 +331,7 @@ export interface Ranges {
     readonly reachable: ReadonlySet<number>;
     /** What the analysis took the function's callers to pass, and the module to hold: a region reads it again. */
     readonly paramUndef: (index: number) => boolean;
-    readonly strings: boolean;
+    readonly strings: ReadonlySet<string>;
 }
 
 const WIDEN = [-(2 ** 53), -4294967296, -2147483648, -1, 0, 1, 2147483647, 4294967295, 2 ** 53];
@@ -355,8 +355,8 @@ export function analyzeRanges(
     paramUndef: (index: number) => boolean = () => false,
     /** Values taken to be whole numbers within their bounds, never NaN or -0: each one a check makes so. */
     assume: ReadonlyMap<ValueId, Bounds> = new Map(),
-    /** The module holds arrays of strings: a string read from a field may be undefined. */
-    strings = false,
+    /** The fields (`Shape.name`) some function of the module may store an undefined string in. */
+    strings: ReadonlySet<string> = new Set(),
 ): Ranges {
     const assumed = new Set<ValueId>();
     const ranges = new Map<ValueId, Range>();
@@ -435,11 +435,13 @@ export function analyzeRanges(
                 // An element may be any number, or a hole or a missing key: undefined.
                 // An object's undefined is an object of its own (ES_UNDEF), not a number NaN stands for, but undefined still.
                 if (i.fn === 'get' || i.fn === 'pop') return i.type.k === 'f64' ? { ...TOP, undef: true } : mayBeUndefined(i.type) ? { ...NONE, undef: true } : NONE;
+                if (i.fn === 'at') return i.type.k === 'f64' ? TOP : { ...NONE, undef: true };
                 if (i.fn === 'length') return interval(0, 4294967295);
                 if (i.fn === 'push') return interval(0, 4294967295);
                 if (i.fn === 'indexOf') return interval(-1, 4294967294);
                 return NONE;
             case 'view': return NONE;
+            case 'cast': return a[0]!;
             case 'bop': {
                 if (i.fn === 'length') return { ...NONE, lo: 0, hi: 4294967295 };
                 const elem = (f.values[i.args[0]!]?.type as { elem?: ArrayElem } | undefined)?.elem;
@@ -453,7 +455,7 @@ export function analyzeRanges(
             case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
             // A field of an object kept in arrays is a number or a boolean: undefined is never stored in one (undefinedList).
             // An object in a field may be one an array did not have: a field is not followed from where it was set.
-            case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : i.fn === 'get' && i.type.k === 'string' ? { ...NONE, undef: strings }
+            case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : i.fn === 'get' && i.type.k === 'string' ? { ...NONE, undef: strings.has(`${(f.values[i.args[0]!]!.type as { name: string }).name}.${i.field}`) }
                 : i.fn === 'get' && i.type.k === 'obj' ? { ...NONE, undef: true } : NONE;
             case 'store': case 'setField': return NONE;
             // The receiver, once read without throwing: whatever it is, it is not undefined.
@@ -556,12 +558,13 @@ export function analyzeModule(
     // A parameter may be undefined when some call passes it an outside read: which
     // calls do is only known once their callers are analysed, so to a fixpoint.
     const undefParams = new Map<string, Set<number>>();
-    const strings = [...fns.values()].some((f) => f.values.some((v) => v.type.k === 'list' && v.type.elem.k === 'string'));
+    // So may a field of a string, where some function stores one: every read of it, whoever made the object.
+    const strings = new Set<string>();
     // What a function being analysed returns, as a call to it (from itself, or around a cycle) reads it: no value at
     // first, then each round's answer, widened after a few, until a round changes none.
     const guesses = new Map<string, Range>();
     for (let round = 0; ; round++) {
-        if (round > fns.size + 12) throw new Error('ranges: parameters reached no fixpoint');
+        if (round > fns.size + strings.size + 12) throw new Error('ranges: parameters reached no fixpoint');
         const out = new Map<string, Ranges>();
         const analysing = new Set<string>();
         const consulted = new Set<string>();
@@ -592,7 +595,15 @@ export function analyzeModule(
         for (const [name, f] of fns) {
             const r = out.get(name)!;
             for (const inst of f.values) {
-                if (inst.op !== 'call' || !r.reachable.has(inst.block)) continue;
+                if (!r.reachable.has(inst.block)) continue;
+                const stored = (shape: EirType, field: string, v: ValueId): void => {
+                    if (shape.k !== 'obj' || f.values[v]!.type.k !== 'string' || f.values[v]!.type.nil || !gone(r.of(v)) || strings.has(`${shape.name}.${field}`)) return;
+                    strings.add(`${shape.name}.${field}`);
+                    grew = true;
+                };
+                if (inst.op === 'object') inst.args.forEach((v, k) => stored(inst.type, inst.names[k]!, v));
+                if (inst.op === 'oop' && inst.fn === 'set') stored(f.values[inst.args[0]!]!.type, inst.field, inst.args[1]!);
+                if (inst.op !== 'call') continue;
                 inst.args.forEach((a, k) => {
                     // A parameter that may be nothing says so itself.
                     if (!gone(r.of(a)) || f.values[a]!.type.nil) return;

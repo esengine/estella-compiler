@@ -8,10 +8,10 @@
  *          their runtime from one answer, so a value one of them can hold the other can too.
  */
 import {
-    allocRuntime, bufRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
+    allocRuntime, bufRuntime, cycleKinds, cycleRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
     stringListRuntime, stringRuntime, type CollKey, type CollVal,
 } from '../runtime';
-import type { EirFn, StructDef } from '../eir';
+import { cyclicShapes, type EirFn, type StructDef } from '../eir';
 
 /** The counted values a module holds: strings, arrays of numbers, objects, and arrays of objects or strings. */
 export interface RefParts {
@@ -22,6 +22,8 @@ export interface RefParts {
     readonly stringLists: boolean;
     /** A string may be undefined or null: an array of them lacks one, or a type says so. A method of one may throw. */
     readonly nilStrings: boolean;
+    /** Its types allow values that hold each other. */
+    readonly cycles: boolean;
     /** Typed arrays held by reference. */
     readonly bufs: boolean;
     /** Each kind of Set (`n`, `s`) and Map (`nn`, `so`, ...) held: a key, then a Map's value. */
@@ -40,6 +42,7 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
         objectLists,
         stringLists: shown.includes('"k":"list","elem":{"k":"string"'),
         nilStrings: shown.includes('"k":"list","elem":{"k":"string"') || shown.includes('"k":"string","nil"'),
+        cycles: cyclicShapes(new Map(boxed.map((d) => [d.name, d]))).size > 0,
         bufs: shown.includes('"k":"buf"'),
         collections: collectionsIn(shown),
     };
@@ -68,6 +71,7 @@ export function mayThrow(p: RefParts): boolean {
 export function refRuntimeOf(p: RefParts): string {
     return [
         counted(p) || p.objectLists ? allocRuntime() + refRuntime() : '',
+        p.cycles ? cycleRuntime() : '',
         p.strings ? stringRuntime() : '',
         p.lists ? listRuntime() : '',
         mayThrow(p) ? objectRuntime() : '',
@@ -76,5 +80,6 @@ export function refRuntimeOf(p: RefParts): string {
         p.bufs ? bufRuntime(p.lists) : '',
         p.collections.length > 0 ? collectionKeysRuntime() : '',
         ...p.collections.map((c) => collectionRuntime(c[0] as CollKey, (c[1] ?? null) as CollVal | null)),
+        p.cycles ? cycleKinds(p.objectLists, p.collections.filter((c) => c[1] === 'o').map((c) => c[0] as CollKey)) : '',
     ].join('');
 }

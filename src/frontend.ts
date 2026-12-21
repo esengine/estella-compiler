@@ -50,6 +50,8 @@ export interface SharedBinding {
 }
 import { analyzeModule, mistakenPlain, undefinedComparison, undefinedList, undefinedPlus, undefinedText } from './ranges';
 import { buildSsa, type SsaFn } from './ssa';
+import { hoistViews } from './hoist';
+import { listFn, type Called, type ListMethod } from './listFns';
 import { LOADING, memberText, ModuleNames, type Entry, type ModuleVar } from './moduleNames';
 import {
     BOOL, ENTITY, F64, HOST_ENC, NUMBERS, STR, STRING, VOID, type ListOp, type StrOp,
@@ -57,7 +59,7 @@ import {
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type LeafEnc, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
-    type MathFn, type ArrayElem, typeName, START, STATE, usesState, ARRAY_CTORS, type StructDef, isRef, sameType, withNil, type Nil,
+    type MathFn, type ArrayElem, typeName, CALL, START, STATE, usesState, ARRAY_CTORS, type FnEnv, type StructDef, isRef, heldBy, sameType, withNil, type Nil,
 } from './eir';
 
 /** How a module function's types are read: through the checker, objects included. */
@@ -73,6 +75,12 @@ export interface ModuleTypes {
     scan(node: ts.Node): void;
     /** Note that something holds a value of `t` from one call to the next: a shape is then held by reference. */
     hold(t: ts.Type): void;
+    /** The type of a function taking `params` and answering `ret`, held as a value. */
+    fnType(params: readonly EirType[], ret: EirType): EirType & { k: 'obj' };
+    /** An object holding one `t`: a local a function and one inside it both write. */
+    cellType(t: EirType): EirType & { k: 'obj' };
+    /** A new environment for a function value of type `of` that runs `runs`: fields may be added until it is made. */
+    env(of: string, runs: string, direct: boolean): { readonly type: EirType & { k: 'obj' }; readonly id: number; readonly fields: [string, EirType][] };
     /** What in a type that has no EIR type is not compiled, as a refusal says it: `Hit.owner is a function`. */
     blame(t: ts.Type): string;
 }
@@ -396,6 +404,21 @@ interface Collected {
     readonly kind: RefusalKind;
 }
 
+/** What the functions a module makes as values share: each lowered as a function of the module's own. */
+export interface Closures {
+    /** A function made while `owner` was lowered. */
+    add(f: EirFn, owner: string): void;
+    has(name: string): boolean;
+    /** A name of the module's own, after `said`. */
+    name(said: string): string;
+    lowerer(precise: boolean): SystemLowerer;
+    /** The field of the module's that holds a function declared by name as a value: one object, wherever it is named. */
+    named(entry: Entry): { readonly name: string; readonly type: EirType } | string;
+}
+
+type FnShape = NonNullable<StructDef['fn']>;
+type Written = ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration;
+
 /** The module's variables, as the object they are fields of. */
 const MODULE: Expr = { e: 'state', type: { k: 'obj', name: STATE } };
 
@@ -490,20 +513,334 @@ class SystemLowerer {
     names: ModuleNames | null = null;
     /** The module's variables, as fields of one object: the field `v` is, or why it has none. */
     variables: ((v: ModuleVar) => { readonly name: string; readonly type: EirType } | string) | null = null;
+    closures: Closures | null = null;
+    /** In a function written inside another: that one, its scopes as they are where this one stands. */
+    private parent: SystemLowerer | null = null;
+    /** What this function takes from around it: the fields that hold it, what `parent` gives each, and this function itself. */
+    private env: { readonly type: EirType & { k: 'obj' }; readonly fields: [string, EirType][]; readonly given: [string, Expr][]; view: Local | null; readonly self: Local; readonly node: Written } | null = null;
+    /** The name this function calls itself by. */
+    private ownName: string | null = null;
+    /** Whether what it returns is dropped: its type says it answers nothing. */
+    private drops = false;
+    /** Whether what it returns is only asked whether it is true. */
+    private asksTruth = false;
+    /** The locals held in a cell, each with what the cell holds. */
+    private readonly cells = new Map<number, EirType>();
+    /** The locals that hold one function known here, by the function's name: called so. */
+    private readonly known = new Map<number, string>();
+    /** What the functions this one makes are named after. */
+    private title = '';
+
+    /** Whether a name is a local's here, or of a function this one is in. */
+    private inScope(name: string): boolean {
+        return this.scopes.some((sc) => sc.has(name)) || name === this.ownName || (this.parent?.inScope(name) ?? false);
+    }
+
+    /** `value` given the name `id` declares: a local, or a cell where a function inside this one shares it. */
+    private bind(id: ts.Identifier, value: Expr, constant: boolean, from: ts.Node = id.parent): Stmt[] {
+        if (this.names?.shares(from)) {
+            if (value.type.k === 'struct' || value.type.k === 'array') throw new NotInSubset(id, `'${id.text}', shared with a function inside, holds a ${typeName(value.type)}`);
+            const type = this.types!.cellType(value.type);
+            const local = this.define(id.text, type);
+            this.cells.set(local.id, value.type);
+            return [{ s: 'let', id: local.id, value: { e: 'object', type, fields: [['v', value]] } }];
+        }
+        const local = this.define(id.text, value.type);
+        const made: Stmt = { s: 'let', id: local.id, value };
+        return value.type.k === 'buf' && !value.type.nil && constant ? [made, this.view(local)] : [made];
+    }
+
+    /** This function once it has `this`, taken from the one it is in where it has none of its own. */
+    private around(node: ts.Expression): SystemLowerer {
+        if (!this.self && this.parent) this.expr(node);
+        return this;
+    }
+
+    /** A local of the function this one is in, as one of its own: taken into its environment, and out of it at its start. */
+    private fromAround(name: string): Local | null {
+        if (!this.parent || !this.env) return null;
+        if (name === this.ownName) { this.scopes[0]!.set(name, this.env.self); return this.env.self; }
+        const from = this.parent.tryLookup(name);
+        if (!from) return null;
+        if (from.type.k === 'array' || from.type.k === 'struct') throw new NotInSubset(this.env.node, `'${name}', used in a function inside, is held by value`);
+        const own = this.fromEnv(name, { e: 'read', place: { p: 'local', id: from.id }, type: from.type });
+        this.scopes[0]!.set(name, own);
+        const cell = this.parent.cells.get(from.id);
+        if (cell) this.cells.set(own.id, cell);
+        const known = this.parent.known.get(from.id);
+        if (known) this.known.set(own.id, known);
+        if (this.parent.viewOf.has(from.id)) this.prelude.push(this.view(own));
+        return own;
+    }
+
+    private fromEnv(name: string, value: Expr): Local {
+        const env = this.env!;
+        const field = `${name}${env.fields.length}`;
+        env.fields.push([field, value.type]);
+        env.given.push([field, value]);
+        if (!env.view) {
+            env.view = { id: this.next++, name: '%env', type: env.type };
+            this.locals.push(env.view);
+            this.prelude.unshift({ s: 'let', id: env.view.id, value: { e: 'cast', v: { e: 'read', place: { p: 'local', id: env.self.id }, type: env.self.type }, type: env.type } });
+        }
+        const own: Local = { id: this.next++, name, type: value.type };
+        this.locals.push(own);
+        this.prelude.push({ s: 'let', id: own.id, value: { e: 'oop', op: 'get', args: [{ e: 'read', place: { p: 'local', id: env.view.id }, type: env.type }], field, type: value.type } });
+        return own;
+    }
+
+    /** The shape of `t` where it is a function held as a value. */
+    private fnOf(t: EirType | null | undefined): FnShape | null {
+        return t?.k === 'obj' && this.types ? this.types.structs.get(t.name)?.fn ?? null : null;
+    }
+
+    /**
+     * A function written as a value: lowered as one of the module's own that takes its environment first, and an
+     * object of what it takes from here. `given` is the type it is held as, which its context says where it is null.
+     */
+    private closure(node: Written, given: EirType | null = null,
+        own: { readonly name?: string; readonly direct?: boolean; readonly asked?: boolean } = {}): { readonly value: Expr; readonly runs: string } {
+        const { checker } = this.types!;
+        if (node.asteriskToken || ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) throw new NotInSubset(node, 'an async function or a generator');
+        if (!ts.isArrowFunction(node) && usesThis(node.body!)) throw new NotInSubset(node, 'this in a function that is no method');
+        if (!this.closures) throw new NotInSubset(node, 'a function as a value');
+        const ctx = ts.isFunctionDeclaration(node) ? undefined : checker.getContextualType(node);
+        const asked = ctx ? this.types!.of(checker.getNonNullableType(ctx)) : null;
+        const type = (given ?? (this.fnOf(asked) ? asked : null) ?? this.types!.of(checker.getTypeAtLocation(node))) as EirType & { k: 'obj' };
+        const shape = this.fnOf(type);
+        if (!shape) throw new NotInSubset(node, `a function of a type this layer does not hold: ${this.types!.blame(checker.getTypeAtLocation(node))}`);
+        const runs = this.closures.name(`${this.title}.${own.name ?? 'fn'}`);
+        const made = this.types!.env(type.name, runs, own.direct ?? false);
+        const child = this.closures.lowerer(this.precise);
+        child.parent = this;
+        child.title = runs;
+        child.ownName = own.name ?? (ts.isFunctionExpression(node) && node.name ? node.name.text : null);
+        child.drops = shape.ret.k === 'void';
+        child.asksTruth = own.asked ?? false;
+        const self: Local = { id: child.next++, name: '%self', type };
+        child.locals.push(self);
+        child.known.set(self.id, runs);
+        child.env = { type: made.type, fields: made.fields, given: [], view: null, self, node };
+        this.closures.add(child.lowerClosure(runs, node, shape), this.title);
+        const fields: [string, Expr][] = [['id', { e: 'const', value: made.id, type: F64 }], ...child.env.given];
+        return { value: { e: 'cast', v: { e: 'object', type: made.type, fields }, type }, runs };
+    }
+
+    private lowerClosure(name: string, node: Written, shape: FnShape): EirFn {
+        const params = [this.env!.self];
+        shape.params.forEach((want, i) => {
+            const p = node.parameters[i];
+            const given: Local = { id: this.next++, name: p && ts.isIdentifier(p.name) ? `%${p.name.text}` : `%p${i}`, type: want };
+            this.locals.push(given);
+            params.push(given);
+            if (p) this.prelude.push(...this.parameter(p, { e: 'read', place: { p: 'local', id: given.id }, type: want }));
+        });
+        for (const p of node.parameters.slice(shape.params.length)) {
+            this.prelude.push(...this.parameter(p, { e: 'nil', which: 1, type: withNil(this.types!.of(this.types!.checker.getTypeAtLocation(p)) ?? F64, 1) }));
+        }
+        this.fnReturn = shape.ret;
+        const body = node.body!;
+        const stmts = ts.isBlock(body) ? this.scoped(() => this.block(body.statements)) : this.expressionBody(body);
+        stmts.unshift(...this.prelude);
+        if (shape.ret.nil && shape.ret.nil & 1 && !alwaysReturns(stmts)) stmts.push({ s: 'return', value: { e: 'nil', which: 1, type: shape.ret } });
+        if (shape.ret.k !== 'void' && !alwaysReturns(stmts)) throw new NotInSubset(body, `a function can reach its end without returning a ${typeName(shape.ret)}`);
+        const ids = new Set(params.map((l) => l.id));
+        return { name, params, locals: this.locals.filter((l) => !ids.has(l.id)), body: stmts, ret: shape.ret };
+    }
+
+    /** `x => e`: a return of it, or where nothing is answered what it does. */
+    private expressionBody(body: ts.Expression): Stmt[] {
+        const out: Stmt[] = [];
+        this.stated(body, out, () => out.push(...(this.drops ? this.effect(body) : [this.returnOf(body)])));
+        return out;
+    }
+
+    /** `node` for what it does, its value dropped. */
+    private effect(node: ts.Expression): Stmt[] {
+        while (ts.isParenthesizedExpression(node)) node = node.expression;
+        if (ts.isVoidExpression(node)) return this.effect(node.expression);
+        if (ts.isCallExpression(node)) return this.callStmt(node);
+        if (isAssigning(node)) return this.assignment(node);
+        if (ts.isIdentifier(node) && node.text === 'undefined') return [];
+        const value = this.expr(node);
+        const local: Local = { id: this.next++, name: `%dropped${this.next}`, type: value.type };
+        this.locals.push(local);
+        return [{ s: 'let', id: local.id, value }];
+    }
+
+    /** A parameter `p` of a function held as a value, `given` what its type says it is handed. */
+    private parameter(p: ts.ParameterDeclaration, given: Expr): Stmt[] {
+        if (p.dotDotDotToken) throw new NotInSubset(p, 'a rest parameter');
+        const whole = this.types!.checker.getTypeAtLocation(p);
+        const t = this.types!.of(whole);
+        if (!t) throw new NotInSubset(p, `a parameter is of a type this layer does not hold: ${this.types!.blame(whole)}`);
+        const want = p.initializer ? withNil(t, (t.nil ?? 0) & ~1) : t;
+        let value = given;
+        if (p.initializer && given.type.nil && given.type.nil & 1) {
+            const init = p.initializer;
+            value = this.reading(given, (v) => ({
+                e: 'select', cond: { e: 'isnil', which: 1, v, type: BOOL }, then: this.fit(init, this.expr(init), want), otherwise: { e: 'as', v, type: want }, type: want,
+            }));
+        }
+        if (!ts.isIdentifier(p.name)) return this.takeApart(p.name, value);
+        // Handed what may be nothing where it says it is not, it is what TypeScript let it be.
+        const plain = value.type.nil && !want.nil && sameType(withNil(value.type, 0), want);
+        return this.bind(p.name, plain ? { e: 'as', v: value, type: want } : this.fit(p, value, want), true, p);
+    }
+
+    /** A block's statements, each function declared in it given its value as early as what it uses allows. */
+    private block(list: readonly ts.Statement[]): Stmt[] {
+        if (!this.names || !list.some(ts.isFunctionDeclaration)) return list.flatMap((st) => this.stmt(st));
+        const { checker } = this.types!;
+        const at = new Map<ts.Node, number>();
+        list.forEach((st, i) => { if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations) at.set(d, i); });
+        const placed = list.map((st, i) => {
+            if (!ts.isFunctionDeclaration(st)) return { st, i };
+            let after = -1;
+            const look = (n: ts.Node): void => {
+                if (ts.isIdentifier(n)) {
+                    for (const d of checker.getSymbolAtLocation(n)?.declarations ?? []) {
+                        let v: ts.Node = d;
+                        while (ts.isBindingElement(v) || ts.isObjectBindingPattern(v) || ts.isArrayBindingPattern(v)) v = v.parent;
+                        after = Math.max(after, at.get(v) ?? -1);
+                    }
+                }
+                ts.forEachChild(n, look);
+            };
+            look(st);
+            return { st, i: after + 0.5 };
+        });
+        return placed.sort((a, b) => a.i - b.i).flatMap(({ st }) => this.stmt(st));
+    }
+
+    /** `function f() {}` inside another, or `const f = () => ...`: a local that holds it, called by its name where that is known. */
+    private namedClosure(name: ts.Identifier, node: Written, constant: boolean, holds: EirType | null): Stmt[] {
+        const only = constant && this.names!.onlyCalled(name.parent);
+        const { value, runs } = this.closure(node, holds, { name: name.text, direct: only });
+        const out = this.bind(name, value, constant);
+        const local = this.scopes[this.scopes.length - 1]!.get(name.text)!;
+        if (constant && !this.cells.has(local.id)) this.known.set(local.id, runs);
+        return out;
+    }
+
+    /** A call of a function held as a value, or null where the callee is none. */
+    private valueCall(node: ts.CallExpression): Expr | null {
+        if (!this.names || !this.fnOf(this.types!.of(this.kindAt(node.expression)))) return null;
+        if (ts.isIdentifier(node.expression) && !this.tryLookup(node.expression.text) && this.names.entry(node.expression)) return null;
+        // The standard library's own (`Math.abs`) are lowered as what they do.
+        const said = ts.isPropertyAccessExpression(node.expression) ? node.expression.name : node.expression;
+        if (this.names.symbolOf(said)?.declarations?.some((d) => d.getSourceFile().isDeclarationFile)) return null;
+        let f = this.expr(node.expression);
+        if (!this.fnOf(f.type)) throw new NotInSubset(node.expression, `a call of a ${typeName(f.type)}`);
+        if (f.type.nil) f = { e: 'as', v: f, type: withNil(f.type, 0) };
+        const def = this.fnOf(f.type)!;
+        const n = node.arguments.length;
+        if (n > def.params.length) throw new NotInSubset(node, `a function of ${def.params.length} arguments given ${n}`);
+        const args = def.params.map((want, i): Expr => {
+            const a = node.arguments[i];
+            if (a) return this.fit(a, this.nilExprFor(a, want), want, 'an argument');
+            if (!((want.nil ?? 0) & 1)) throw new NotInSubset(node, `a function of ${def.params.length} arguments given ${n}`);
+            return { e: 'nil', which: 1, type: want };
+        });
+        const known = f.e === 'read' && f.place.p === 'local' ? this.known.get(f.place.id) : undefined;
+        return { e: 'call', target: { k: 'fn', name: known ?? CALL + (f.type as { name: string }).name }, args: [f, ...args], type: def.ret };
+    }
+
+    /** `f`, a function value, as one of another type that TypeScript lets it be: one that calls it with what it takes. */
+    private adapted(node: ts.Node, f: Expr, want: EirType & { k: 'obj' }): Expr {
+        const from = this.fnOf(f.type)!, to = this.fnOf(want)!;
+        const runs = this.closures!.name(`${this.title}.as`);
+        const made = this.types!.env(want.name, runs, false);
+        made.fields.push(['f', f.type]);
+        const locals: Local[] = [{ id: 0, name: '%self', type: want }, ...to.params.map((type, i) => ({ id: i + 1, name: `p${i}`, type }))];
+        const self: Expr = { e: 'read', place: { p: 'local', id: 0 }, type: want };
+        const inner: Expr = { e: 'oop', op: 'get', args: [{ e: 'cast', v: self, type: made.type }], field: 'f', type: f.type };
+        this.closures!.add(this.passing(node, runs, locals, CALL + (f.type as { name: string }).name, [inner], from.params, from.ret, to.ret), this.title);
+        return { e: 'cast', v: { e: 'object', type: made.type, fields: [['id', { e: 'const', value: made.id, type: F64 }], ['f', f]] }, type: want };
+    }
+
+    /** A function of `params`, a function value first, that calls `target` with `lead` and as many of the rest as it takes. */
+    passing(node: ts.Node, name: string, params: readonly Local[], target: string, lead: readonly Expr[], takes: readonly EirType[], gives: EirType, ret: EirType): EirFn {
+        const args = takes.map((want, i): Expr => {
+            const p = params[i + 1];
+            if (!p) {
+                if (!((want.nil ?? 0) & 1)) throw new NotInSubset(node, 'a function that takes more than it would be given');
+                return { e: 'nil', which: 1, type: want };
+            }
+            const v: Expr = { e: 'read', place: { p: 'local', id: p.id }, type: p.type };
+            if (want.k === 'array' && p.type.k === 'buf' && !p.type.nil && p.type.elem === want.elem) return { e: 'view', v, type: want };
+            if (!sameType(v.type, want) && this.fnOf(v.type)) throw new NotInSubset(node, 'a function taking a function of another type than it would be given');
+            return this.fit(node, v, want, 'an argument');
+        });
+        const call: Expr = { e: 'call', target: { k: 'fn', name: target }, args: [...lead, ...args], type: gives };
+        const body: Stmt[] = ret.k === 'void' ? [{ s: 'do', value: call }, { s: 'return', value: null }] : [{ s: 'return', value: this.fit(node, call, ret, 'what a function answers') }];
+        return { name, params, locals: [], body, ret };
+    }
+
+    /** `xs.map(f)`, `xs.sort()`: an array method that calls a function. */
+    private listEach(node: ts.CallExpression, xs: Expr, method: ListMethod): Expr {
+        const list = xs.type as EirType & { k: 'list' };
+        const given = node.arguments;
+        if (!this.closures) throw new NotInSubset(node, `array method '${method}' is not in this layer`);
+        const answer = (): EirType => {
+            const t = this.types!.checker.getTypeAtLocation(node);
+            const of = this.types!.of(t);
+            if (!of) throw new NotInSubset(node, `${method} answers a value this layer does not hold: ${this.types!.blame(t)}`);
+            return of;
+        };
+        const out: EirType = method === 'forEach' ? VOID : method === 'some' || method === 'every' ? BOOL : method === 'findIndex' ? F64
+            : method === 'find' ? withNil(list.elem, (list.elem.nil ?? 0) | 1) : method === 'filter' || method === 'sort' ? list : answer();
+        if (method === 'map' && out.k !== 'list') throw new NotInSubset(node, 'map answers no array this layer holds');
+        const most = method === 'reduce' ? 2 : 1;
+        if (given.length > most || (method !== 'sort' && given.length < 1)) throw new NotInSubset(node, `${method} with ${given.length} arguments`);
+        if (method === 'reduce' && given.length < 2) throw new NotInSubset(node, 'reduce with no initial value');
+        if (method === 'sort' && !given[0] && list.elem.k === 'obj') throw new NotInSubset(node, 'a sort of objects by their text');
+        const sent: readonly EirType[] = method === 'sort' ? [list.elem, list.elem] : [...(method === 'reduce' ? [out] : []), list.elem, F64, list];
+        const ret: EirType = method === 'forEach' ? VOID : method === 'map' ? (out as { elem: EirType }).elem : method === 'reduce' ? out : method === 'sort' ? F64 : BOOL;
+        let f: Expr | null = null;
+        let called: Called | null = null;
+        let fn = given[0];
+        while (fn && ts.isParenthesizedExpression(fn)) fn = fn.expression;
+        if (fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
+            const params = sent.slice(0, fn.parameters.length);
+            if (fn.parameters.length > sent.length) throw new NotInSubset(fn, `${method} calls a function of ${fn.parameters.length} arguments`);
+            const self = this.types!.fnType(params, ret);
+            const { value, runs } = this.closure(fn, self, { direct: true, asked: ret.k === 'bool' });
+            f = value;
+            called = { name: runs, self, params, ret };
+        } else if (fn) {
+            f = this.expr(fn);
+            const shape = this.fnOf(f.type);
+            if (!shape || f.type.nil) throw new NotInSubset(fn, `${method} of a ${typeName(f.type)}`);
+            if (!sameType(shape.ret, ret) || shape.params.some((p, i) => !sent[i] || !sameType(p, sent[i]!))) {
+                f = this.adapted(fn, f, this.types!.fnType(sent.slice(0, shape.params.length), ret));
+            }
+            called = { name: CALL + (f.type as { name: string }).name, self: f.type, params: this.fnOf(f.type)!.params, ret };
+        }
+        const name = `%${method} ${typeName(list)} ${typeName(out)} ${called?.name ?? ''}`;
+        if (!this.closures.has(name)) this.closures.add(listFn(name, method, list, called, out), this.title);
+        const rest = method === 'reduce' ? [this.valueFor(given[1]!, out, `reduce's initial value`)] : [];
+        return { e: 'call', target: { k: 'fn', name }, args: [xs, ...(f ? [f] : []), ...rest], type: out };
+    }
+
     /** `this`: a method's receiver, or the object a constructor has made. */
     private self: Local | null = null;
     /** In a constructor before its object is made: each field's value so far, or null. */
     private building: Map<string, Local | null> | null = null;
 
     /** The module variable `node` names, as the field it is, or null when it names none. */
-    private moduleVar(node: ts.Node): { readonly name: string; readonly type: EirType } | null {
+    private moduleVar(node: ts.Node): { readonly name: string; readonly type: EirType; readonly of: Expr } | null {
         if (!this.names || !this.variables || !ts.isIdentifier(node)) return null;
+        const local = this.tryLookup(node.text);
+        const cell = local && this.cells.get(local.id);
+        if (cell) return { name: 'v', type: cell, of: { e: 'read', place: { p: 'local', id: local!.id }, type: local!.type } };
+        if (local) return null;
         const v = this.names.variable(node);
         // A constant that folds is read as its value.
         if (!v || ((v.decl.parent.flags & ts.NodeFlags.Const) && this.foldConst(node))) return null;
         const at = this.variables(v);
         if (typeof at === 'string') throw new NotInSubset(node, `'${v.name}' is ${at}`);
-        return at;
+        return { ...at, of: MODULE };
     }
 
     /** Object locals that hold an object this function made: what it may return. */
@@ -633,8 +970,9 @@ class SystemLowerer {
         }
         const bound = this.bindParams(params);
         this.fnReturn = ret;
+        this.title = name;
         const stmts = ts.isBlock(body)
-            ? this.scoped(() => body.statements.flatMap((st) => this.stmt(st)))
+            ? this.scoped(() => this.block(body.statements))
             : [this.returnOf(body)];
         stmts.unshift(...this.prelude);
         // C has no `undefined` to fall off the end with, and JS would return one.
@@ -673,6 +1011,7 @@ class SystemLowerer {
      * fields values (`this.x = ...`, as a statement of its own) and read those given.
      */
     private lowerMaker(entry: Entry, type: EirType & { k: 'obj' }): EirFn {
+        this.title = entry.name;
         const cls = entry.cls!;
         const def = this.types!.structs.get(type.name)!;
         const bound = this.bindParams(entry.params);
@@ -768,6 +1107,7 @@ class SystemLowerer {
 
     private returnOf(node: ts.Expression): Stmt {
         const want = this.fnReturn!;
+        if (this.asksTruth) return { s: 'return', value: this.cond(node) };
         const value = want.k === 'struct' ? this.freshExpr(node) : this.nilExprFor(node, want);
         if (want.k === 'struct') {
             if (value.type.k !== 'struct' || value.type.name !== want.name) {
@@ -792,11 +1132,11 @@ class SystemLowerer {
             if (this.types && !ts.isIdentifier(p.name)) return this.taken(p, p.name);
             if (!ts.isIdentifier(p.name)) throw new NotInSubset(p, 'a parameter must be a plain name');
             if (this.types && p.initializer) return this.defaulted(p, p.name.text, p.initializer);
-            if (!p.type) {
+            if (!p.type && !this.names) {
                 throw new NotInSubset(p, `parameter '${p.name.text}' needs a type annotation`);
             }
-            const t = (p.questionToken ? null : annotatedType(p.type))
-                ?? (this.types && !p.questionToken && p.type.kind === ts.SyntaxKind.StringKeyword ? STRING : null)
+            const t = (p.questionToken || !p.type ? null : annotatedType(p.type))
+                ?? (this.types && !p.questionToken && p.type?.kind === ts.SyntaxKind.StringKeyword ? STRING : null)
                 ?? (this.types ? structOrList(this.types.of(this.types.checker.getTypeAtLocation(p))) : null);
             // Kept or returned, a typed array is held by reference; only read and written, it is its elements.
             if (this.names && (t?.k === 'buf' || (t?.k === 'array' && this.names.keeps(p)))) {
@@ -805,9 +1145,15 @@ class SystemLowerer {
                 return held;
             }
             if (!t) {
-throw new NotInSubset(p.type, this.types
+throw new NotInSubset(p.type ?? p, this.types
                     ? `parameter '${p.name.text}' is of a type this layer does not hold: ${this.types.blame(this.types.checker.getTypeAtLocation(p))}`
                     : 'a parameter must be annotated number, boolean or a typed array');
+            }
+            if (this.names?.shares(p)) {
+                const given: Local = { id: this.next++, name: `%${p.name.text}`, type: t };
+                this.locals.push(given);
+                this.prelude.push(...this.bind(p.name, { e: 'read', place: { p: 'local', id: given.id }, type: t }, false, p));
+                return given;
             }
             return this.define(p.name.text, t);
         });
@@ -852,7 +1198,7 @@ throw new NotInSubset(p.type, this.types
             const nil = (part.type.nil ?? 0) & nilOf(this.types!.checker.getTypeAtLocation(el.name));
             if (nil !== (part.type.nil ?? 0)) part = { e: 'as', v: part, type: withNil(part.type, nil) };
             if (part.type.k === 'struct' || part.type.k === 'array') throw new NotInSubset(el, `a pattern's name cannot hold ${part.type.k === 'struct' ? 'an object held by value' : 'a typed array'}`);
-            out.push({ s: 'let', id: this.define(el.name.text, part.type).id, value: part });
+            out.push(...this.bind(el.name, part, false));
         });
         return out;
     }
@@ -903,7 +1249,8 @@ throw new NotInSubset(p.type, this.types
             e: 'select', cond: { e: 'isnil', which: 1, v: read, type: BOOL },
             then: this.fit(init, this.expr(init), t), otherwise: { e: 'as', v: read, type: t }, type: t,
         };
-        this.prelude.push({ s: 'let', id: this.define(name, t).id, value });
+        if (this.names) this.prelude.push(...this.bind(p.name as ts.Identifier, value, true, p));
+        else this.prelude.push({ s: 'let', id: this.define(name, t).id, value });
         return given;
     }
 
@@ -913,6 +1260,9 @@ throw new NotInSubset(p.type, this.types
      */
     private fit(node: ts.Node, e: Expr, want: EirType, what = 'a value'): Expr {
         if (sameType(e.type, want)) return e;
+        if (e.e !== 'nil' && !e.type.nil && this.fnOf(want) && this.fnOf(e.type) && !sameType(e.type, withNil(want, 0))) {
+            return this.fit(node, this.adapted(node, e, withNil(want, 0) as EirType & { k: 'obj' }), want, what);
+        }
         if (e.e === 'nil' && ((want.nil ?? 0) & e.which)) return { ...e, type: want };
         if (e.e === 'select' && !sameType(withNil(e.type, 0), withNil(want, 0))) return { ...e, then: this.fit(node, e.then, want, what), otherwise: this.fit(node, e.otherwise, want, what), type: want };
         if (!sameType(withNil(e.type, 0), withNil(want, 0))) throw new NotInSubset(node, `${what} is a ${typeName(want)}, not a ${typeName(e.type)}`);
@@ -1110,7 +1460,7 @@ throw new NotInSubset(p.type, this.types
             const l = this.scopes[i]!.get(name);
             if (l) return l;
         }
-        return null;
+        return this.fromAround(name);
     }
 
     private lookup(node: ts.Node, name: string): Local {
@@ -1121,6 +1471,8 @@ throw new NotInSubset(p.type, this.types
             }
             if (l) return l;
         }
+        const around = this.fromAround(name);
+        if (around) return around;
         // Some of these are heap values (an array, a class) and some are not —
         // a numeric enum member is a compile-time constant nobody folds yet. The
         // default stands: claiming it cannot be done needs a reason.
@@ -1354,7 +1706,8 @@ throw new NotInSubset(p.type, this.types
             if (ts.isCallExpression(node.expression)) return this.callStmt(node.expression);
             return this.assignment(node.expression);
         }
-        if (ts.isBlock(node)) return this.scoped(() => node.statements.flatMap((s) => this.stmt(s)));
+        if (ts.isBlock(node)) return this.scoped(() => this.block(node.statements));
+        if (this.names && ts.isFunctionDeclaration(node) && node.name && node.body) return this.namedClosure(node.name, node, true, null);
         if (ts.isVariableStatement(node)) return this.declarations(node.declarationList);
         if (ts.isEmptyStatement(node)) return [];
         if (ts.isIfStatement(node)) return [this.ifStmt(node)];
@@ -1362,6 +1715,7 @@ throw new NotInSubset(p.type, this.types
         // module function, which `fn()` lowers on its own.
         if (ts.isReturnStatement(node)) {
             if (this.fnReturn?.k === 'void') {
+                if (node.expression && this.drops) return [...this.effect(node.expression), { s: 'return', value: null }];
                 if (node.expression) throw new NotInSubset(node, 'a function that returns nothing returns no value');
                 return [{ s: 'return', value: null }];
             }
@@ -1397,12 +1751,16 @@ throw new NotInSubset(p.type, this.types
                 const local = this.define(`%made${this.next}`, whole.type);
                 return [{ s: 'let', id: local.id, value: whole } as Stmt, ...this.takeApart(d.name, { e: 'read', place: { p: 'local', id: local.id }, type: whole.type })];
             }
+            if (this.names && d.initializer && (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer))) {
+                const said = d.type ? this.types!.of(this.types!.checker.getTypeAtLocation(d.name)) : null;
+                if (!said?.nil) return this.namedClosure(d.name, d.initializer, (list.flags & ts.NodeFlags.Const) !== 0, said);
+            }
             // What it is declared to hold, which its first value may be less than: `let best: Hit | null = null`.
             const said = this.types ? this.types.checker.getTypeAtLocation(d.name) : null;
             const holds = said && (nilOf(said) !== 0) ? this.types!.of(said) : null;
             if (!d.initializer) {
                 if (!holds || !((holds.nil ?? 0) & 1)) throw new NotInSubset(d, 'a local must be initialized where it is declared');
-                return { s: 'let', id: this.define(d.name.text, holds).id, value: { e: 'nil', which: 1, type: holds } } as Stmt;
+                return this.bind(d.name, { e: 'nil', which: 1, type: holds }, false);
             }
             const viewed = this.resourceGet(d.initializer);
             if (viewed) {
@@ -1431,10 +1789,8 @@ throw new NotInSubset(p.type, this.types
                 // reference values — only memory it was handed, and numbers.
                 throw new NotInSubset(d, `a local cannot hold a ${value.type.k}`, 'permanent');
             }
-            const local = this.define(d.name.text, value.type);
-            const made = { s: 'let', id: local.id, value } as Stmt;
-            // A `let` may be pointed at another.
-            return value.type.k === 'buf' && !value.type.nil && list.flags & ts.NodeFlags.Const ? [made, this.view(local)] : made;
+            // A `let` may be pointed at another typed array: only a const is read through a view of one.
+            return this.bind(d.name, value, (list.flags & ts.NodeFlags.Const) !== 0);
         });
     }
 
@@ -1477,7 +1833,16 @@ throw new NotInSubset(p.type, this.types
                 : ts.isVariableDeclarationList(node.initializer) ? this.declarations(node.initializer)
                     : this.exprStmt(node.initializer);
             const cond = node.condition ? this.loopCond(node.condition) : TRUE;
-            const step = node.incrementor ? this.exprStmt(node.incrementor) : [];
+            // Each pass has its own of what the loop declares: one a function took is left to it, a copy stepped.
+            const declared = this.names && node.initializer && ts.isVariableDeclarationList(node.initializer) ? node.initializer.declarations : [];
+            const each = declared.flatMap((d): Stmt[] => {
+                const l = ts.isIdentifier(d.name) ? this.scopes[this.scopes.length - 1]!.get(d.name.text) : undefined;
+                const cell = l && this.cells.get(l.id);
+                if (!l || !cell) return [];
+                const was: Expr = { e: 'oop', op: 'get', args: [{ e: 'read', place: { p: 'local', id: l.id }, type: l.type }], field: 'v', type: cell };
+                return [{ s: 'assign', target: { p: 'local', id: l.id }, value: { e: 'object', type: l.type, fields: [['v', was]] } }];
+            });
+            const step = [...each, ...(node.incrementor ? this.exprStmt(node.incrementor) : [])];
             const body = this.inLoop(step, () => this.scoped(() => this.stmt(node.statement)));
             return [...init, { s: 'while', cond, body: [...body, ...step] } as Stmt];
         });
@@ -1521,8 +1886,8 @@ throw new NotInSubset(p.type, this.types
             const one = (value: number): Expr => ({ e: 'const', value, type: F64 });
             const step: Stmt = { s: 'assign', target: { p: 'local', id: i.id }, value: { e: 'bin', op: '+', l: at, r: one(1), type: F64 } };
             const body = this.inLoop([step], () => this.scoped(() => {
-                const x: Stmt = { s: 'let', id: this.define(name.text, F64).id, value: { e: 'index', arr: arr!, index: at, type: F64 } };
-                return [x, ...this.stmt(node.statement)];
+                const x = this.bind(name, { e: 'index', arr: arr!, index: at, type: F64 }, false);
+                return [...x, ...this.stmt(node.statement)];
             }));
             return [...pre, { s: 'let', id: i.id, value: one(0) }, { s: 'while', cond: { e: 'bin', op: '<', l: at, r: { e: 'len', arr: arr!, type: F64 }, type: BOOL }, body: [...body, step] }];
         });
@@ -1557,7 +1922,7 @@ throw new NotInSubset(p.type, this.types
                 const binds: Stmt[] = [];
                 const bind = (name: ts.BindingName, value: Expr): void => {
                     if (!ts.isIdentifier(name)) { binds.push(...this.takeApart(name, value)); return; }
-                    binds.push({ s: 'let', id: this.define(name.text, value.type).id, value });
+                    binds.push(...this.bind(name, value, false));
                 };
                 if (t.k === 'list') bind(decl.name, this.element({ e: 'lop', op: 'get', args: [read(of), read(i)], type: t.elem }));
                 else if (t.k === 'set') bind(decl.name, at('keyAt', t.key));
@@ -1655,6 +2020,18 @@ throw new NotInSubset(p.type, this.types
     private callStmt(node: ts.CallExpression): Stmt[] {
         const callee = node.expression;
         // A module function called for what it does: its result, if any, dropped.
+        // `cb?.(x)`, `o?.m()`: nothing done where what it stands on is nothing.
+        const q = this.names ? this.question(node) : null;
+        if (q) {
+            const pre: Stmt[] = [];
+            const base = this.once(this.nilExpr(q.expression), pre);
+            this.standing.set(q.expression, base.type.nil ? { e: 'as', v: base, type: withNil(base.type, 0) } : base);
+            this.tested.add(q);
+            const then = this.callStmt(node);
+            this.standing.delete(q.expression);
+            this.tested.delete(q);
+            return base.type.nil ? [...pre, { s: 'if', cond: { e: 'not', v: { e: 'isnil', which: 3, v: base, type: BOOL }, type: BOOL }, then, otherwise: [] }] : [...pre, ...then];
+        }
         const member = this.memberCall(callee);
         if (member || (this.types && ts.isIdentifier(callee) && this.fns.has(this.fnName(callee)))) {
             const value = member ? this.callFn(node, member.name, node.arguments, member.receiver, true) : this.mathCall(node, true);
@@ -1670,6 +2047,8 @@ throw new NotInSubset(p.type, this.types
         if (buf) return [{ s: 'do', value: buf }];
         const coll = this.types ? this.collCall(node) : null;
         if (coll) return [{ s: 'do', value: coll }];
+        const value = this.valueCall(node);
+        if (value) return [{ s: 'do', value }];
         if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
             && callee.name.text === 'modify') {
             const target = this.tryLookup(callee.expression.text);
@@ -2020,7 +2399,7 @@ throw new NotInSubset(p.type, this.types
         const plain = (want: EirType): Expr => this.fit(to, v.type.nil && !want.nil && v.type.k === want.k ? { e: 'as', v, type: withNil(v.type, 0) } : v, want);
         const set = (o: Expr, field: string, type: EirType): Stmt[] => [{ s: 'do', value: { e: 'oop', op: 'set', args: [o, plain(type)], field, type: VOID } }];
         const variable = this.moduleVar(to);
-        if (variable) return set(MODULE, variable.name, variable.type);
+        if (variable) return set(variable.of, variable.name, variable.type);
         if (ts.isIdentifier(to)) {
             const target = this.place(to);
             const type = this.placeType(to);
@@ -2084,6 +2463,7 @@ throw new NotInSubset(p.type, this.types
     /** `{ x: a, y: b }` as a new object of its shape; each field holding an object is given a new one. */
     private objectLiteral(node: ts.ObjectLiteralExpression): Expr {
         const type = this.literalType(node);
+        if (type && this.fnOf(type)) throw new NotInSubset(node, 'an object literal where a function is wanted');
         if (type && this.types!.structs.get(type.name)?.cls) throw new NotInSubset(node, 'an object literal where an instance of a class is wanted');
         if (!type) {
             throw new NotInSubset(node, 'an object literal must be of numbers, booleans and such objects', 'permanent');
@@ -2417,6 +2797,8 @@ throw new NotInSubset(p.type, this.types
             args: [receiver, ...node.arguments.map((a, i) => (i < valued ? this.listValue(a, elem, `${name}'s argument`) : this.listNumber(a, `${name}'s argument`)))],
         });
         switch (name) {
+            case 'forEach': case 'map': case 'filter': case 'some': case 'every': case 'find': case 'findIndex': case 'reduce': case 'sort':
+                return this.listEach(node, receiver, name);
             case 'push': return op('push', F64, n);
             case 'pop': arity(0, 0); return this.element(op('pop', elem, 0));
             case 'slice': arity(0, 2); return op('slice', receiver.type, 0);
@@ -2564,7 +2946,7 @@ throw new NotInSubset(p.type, this.types
             if (o) return this.fieldWrite(node, target, o, unary, target.name.text);
         }
         const variable = target && this.moduleVar(target);
-        if (variable) return this.fieldWrite(node, target!, MODULE, unary, variable.name);
+        if (variable) return this.fieldWrite(node, target!, variable.of, unary, variable.name);
         if (target && ts.isPropertyAccessExpression(target) && target.name.text === 'length') return this.lengthWrite(node, target, unary);
         if (!target || !ts.isElementAccessExpression(target)) return null;
         const pre: Stmt[] = [];
@@ -2769,7 +3151,7 @@ throw new NotInSubset(p.type, this.types
     /** A place is a local, or a dotted path from one. Nothing else is addressable. */
     private place(node: ts.Expression): Place {
         if (ts.isIdentifier(node)) {
-            if (this.consts.has(node.text) && !this.scopes.some((sc) => sc.has(node.text))) {
+            if (this.consts.has(node.text) && !this.inScope(node.text)) {
                 throw new NotInSubset(node, `'${node.text}' is a constant and cannot be assigned`);
             }
             const shared = this.moduleField(node);
@@ -2801,7 +3183,7 @@ throw new NotInSubset(p.type, this.types
                 return shared;
             }
         }
-        if (this.consts.has(cur.text) && !this.scopes.some((sc) => sc.has(cur.text))) {
+        if (this.consts.has(cur.text) && !this.inScope(cur.text)) {
             throw new NotInSubset(node, `'${cur.text}' is a constant and cannot be assigned`);
         }
         return { p: 'field', base: { p: 'local', id: this.lookup(cur, cur.text).id }, path };
@@ -2945,7 +3327,9 @@ throw new NotInSubset(p.type, this.types
      */
     /** The module's name for the function `id` names. */
     private fnName(id: ts.Identifier): string {
-        return this.names?.entry(id)?.name ?? id.text;
+        if (!this.names) return id.text;
+        const entry = this.names.entry(id);
+        return entry?.kind === 'fn' ? entry.name : `(${id.text})`;
     }
 
     /** `o.m` as a class's method and what it is called on, or a static one; null when `callee` is neither. */
@@ -3027,6 +3411,11 @@ throw new NotInSubset(p.type, this.types
         }
         const member = this.memberCall(callee);
         if (member) return this.callFn(node, member.name, node.arguments, member.receiver, fresh);
+        const value = this.valueCall(node);
+        if (value) {
+            if (value.type.k === 'void' && !fresh) throw new NotInSubset(node, 'a call that answers nothing is a statement of its own');
+            return value;
+        }
         // A module-level pure function, called by name.
         if (ts.isIdentifier(callee)) return this.callFn(node, this.fnName(callee), node.arguments, [], fresh);
         const receiver = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
@@ -3102,7 +3491,7 @@ throw new NotInSubset(p.type, this.types
         }
         if (!ts.isIdentifier(cur)) return null;
         // A local of the same name shadows the module constant, as it does in TS.
-        if (this.scopes.some((sc) => sc.has(cur.text))) return null;
+        if (this.inScope(cur.text)) return null;
         // `Math.PI` is a value the spec pins exactly, so it folds like any other
         // literal — the same double on both sides, unlike `Math.sin`.
         if (cur.text === 'Math' && path.length === 1 && MATH_CONSTS.includes(path[0]!)) {
@@ -3345,8 +3734,21 @@ throw new NotInSubset(p.type, this.types
             return { e: 'const', value: node.text === 'NaN' ? NaN : Infinity, type: F64 };
         }
         if (node.kind === ts.SyntaxKind.ThisKeyword && this.names) {
+            if (!this.self && this.parent && this.env) {
+                const { self } = this.parent.around(node);
+                if (self) this.self = this.fromEnv('this', { e: 'read', place: { p: 'local', id: self.id }, type: self.type });
+            }
             if (!this.self) throw new NotInSubset(node, this.building ? 'uses this before every field has its value' : 'this outside a class');
             return { e: 'read', place: { p: 'local', id: this.self.id }, type: this.self.type };
+        }
+        if (this.names && (ts.isArrowFunction(node) || ts.isFunctionExpression(node))) return this.closure(node).value;
+        if (this.names && ts.isIdentifier(node) && !this.tryLookup(node.text)) {
+            const entry = this.names.entry(node);
+            if (entry?.kind === 'fn') {
+                const at = this.closures?.named(entry) ?? 'a function as a value';
+                if (typeof at === 'string') throw new NotInSubset(node, `'${node.text}' is ${at}`);
+                return { e: 'oop', op: 'get', args: [MODULE], field: at.name, type: at.type };
+            }
         }
         if (this.names && ts.isNewExpression(node) && ts.isIdentifier(node.expression) && Object.hasOwn(ARRAY_CTORS, node.expression.text) && !this.tryLookup(node.expression.text)) return this.newBuf(node);
         if (this.names && ts.isNewExpression(node)) {
@@ -3366,7 +3768,7 @@ throw new NotInSubset(p.type, this.types
             if (o) return { e: 'oop', op: 'get', args: [o], field: node.name.text, type: this.objField(node.name, o, node.name.text) };
         }
         const variable = this.moduleVar(node);
-        if (variable) return { e: 'oop', op: 'get', args: [MODULE], field: variable.name, type: variable.type };
+        if (variable) return { e: 'oop', op: 'get', args: [variable.of], field: variable.name, type: variable.type };
         if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
             const folded = this.foldConst(node);
             if (folded) return folded;
@@ -4104,6 +4506,9 @@ function refuseUndefinedComparisons(
     /** The function lowered so that an element that is not there is undefined itself (`precise`), or null when it cannot be. */
     precisely: (name: string) => EirFn | null = () => null,
     needs: (f: EirFn) => readonly string[] = () => [],
+    remake: () => void = () => {},
+    /** The function whose lowering made `name`: one refused is lowered again with it. */
+    whole: (name: string) => string = (name) => name,
 ): void {
     const tried = new Set<string>();
     for (;;) {
@@ -4129,23 +4534,36 @@ function refuseUndefinedComparisons(
         };
         const refused = [...ssa].flatMap(([n, f]) => { const w = why(n, f); return w ? [[n, w] as const] : []; });
         if (refused.length === 0) return;
+        const redone = new Set<string>();
         for (const [n, w] of refused) {
             // Once more, telling the two apart: slower where it reads arrays, so only where it matters.
-            const again = tried.has(n) ? null : precisely(n);
-            tried.add(n);
-            if (again) { fns.set(n, again); continue; }
+            const of = whole(n);
+            if (redone.has(of)) { if (of !== n) fns.delete(n); continue; }
+            const again = tried.has(of) ? null : precisely(of);
+            tried.add(of);
+            if (again) {
+                redone.add(of);
+                fns.set(of, again);
+                if (of !== n) fns.delete(n);
+                continue;
+            }
             failures.set(n, w);
             fns.delete(n);
         }
-        refuseCallersOfMissing(fns, failures, needs);
+        refuseCallersOfMissing(fns, failures, needs, remake);
     }
 }
 
 /** Leave out each function calling one that is not in `fns`, and their callers in turn: none can be compiled. */
-function refuseCallersOfMissing(fns: Map<string, EirFn>, failures: Map<string, string>, needs: (f: EirFn) => readonly string[] = () => []): void {
+function refuseCallersOfMissing(fns: Map<string, EirFn>, failures: Map<string, string>, needs: (f: EirFn) => readonly string[] = () => [],
+    /** Makes again what depends on which functions are left. */
+    again: () => void = () => {}): void {
     for (let gone = true; gone;) {
         gone = false;
+        again();
         for (const [n, f] of fns) {
+            // A call of whichever function a value holds is made again without the ones that are gone.
+            if (n.startsWith(CALL)) continue;
             const missing = [...calleesOf(f), ...needs(f)].find((c) => !fns.has(c));
             if (missing) {
                 const why = failures.get(missing);
@@ -4222,6 +4640,18 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         const d = p.declarations?.[0] as (ts.Declaration & { readonly name?: ts.Node }) | undefined;
         return d?.name && ts.isPrivateIdentifier(d.name) ? d.name.text : p.name;
     };
+    /** What a function type takes and answers, when it is one signature this layer may call; null for any other type. */
+    const signatureOf = (t: ts.Type): { readonly params: readonly { readonly t: ts.Type; readonly optional: boolean }[]; readonly ret: ts.Type } | null => {
+        if (!names || !(t.flags & ts.TypeFlags.Object)) return null;
+        const [sig, more] = checker.getSignaturesOfType(t, ts.SignatureKind.Call);
+        if (!sig || more || sig.typeParameters || checker.getPropertiesOfType(t).length > 0 || checker.getSignaturesOfType(t, ts.SignatureKind.Construct).length > 0) return null;
+        const params = sig.parameters.map((p) => {
+            const d = p.valueDeclaration;
+            const said = d && ts.isParameter(d) ? d : null;
+            return said?.dotDotDotToken ? null : { t: checker.getTypeOfSymbol(p), optional: (p.flags & ts.SymbolFlags.Optional) !== 0 || (said ? checker.isOptionalParameter(said) : false) };
+        });
+        return params.some((p) => !p) ? null : { params: params as { t: ts.Type; optional: boolean }[], ret: checker.getReturnTypeOfSignature(sig) };
+    };
     const fieldsOf = (t: ts.Type): readonly ts.Symbol[] | null => {
         const cls = instanceOf(t);
         if (cls) return cls.why ? null : cls.fields;
@@ -4268,6 +4698,9 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
      * for what no shape holds (a string, a function), and for a shape that holds itself, which has no
      * key written out.
      */
+    /** The types that hold themselves, through whatever they hold: each its own shape, by name rather than by its fields. */
+    const recursive = new Map<ts.Type, string>();
+    const keys = new Map<ts.Type, string | null>();
     const keyOf = (whole: ts.Type, stack: ts.Type[] = []): string | null => {
         const { t, nil } = split(whole);
         if (nil) { const k = keyOf(t, stack); return k ? `?${nil}${k}` : null; }
@@ -4281,8 +4714,28 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
             const e = keyOf(elem, stack);
             return e && e !== 'bool' ? `${e}[]` : null;
         }
-        if (stack.includes(t) || stack.length > 8) return null;
+        if (stack.length > (names ? 60 : 8)) return null;
+        const at = stack.indexOf(t);
+        if (at >= 0) {
+            // A system's heap is the engine's, which nothing looks through for a cycle.
+            if (!names) return null;
+            for (const x of stack.slice(at)) if (!recursive.has(x)) recursive.set(x, `{own ${recursive.size}}`);
+            return instanceOf(t)?.key ?? recursive.get(t)!;
+        }
+        const known = keys.get(t);
+        if (known !== undefined) return known;
+        const key = shapeKey(t, stack);
+        keys.set(t, key);
+        return key;
+    };
+    const shapeKey = (t: ts.Type, stack: ts.Type[]): string | null => {
         if (branded(t)) return 'f64';
+        const sig = signatureOf(t);
+        if (sig) {
+            const inside = [...stack, t];
+            const parts = [...sig.params.map((p) => keyOf(p.t, inside)), sig.ret.flags & ts.TypeFlags.Void ? 'void' : keyOf(sig.ret, inside)];
+            return parts.every((p) => p) ? `{fn ${parts.join(',')}}` : null;
+        }
         const coll = collOf(t);
         if (coll) {
             const parts = coll.args.map((a) => keyOf(a, [...stack, t]));
@@ -4298,6 +4751,8 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         }
         const cls = instanceOf(t);
         if (cls) return cls.key;
+        const itself = recursive.get(t);
+        if (itself) return itself;
         return `{${checker.isTupleType(t) ? 'tuple ' : ''}${parts.sort().join(';')}}`;
     };
     /** Each shape seen, by key: what its fields are (a number, an array, a shape) and the shapes they hold. */
@@ -4306,6 +4761,12 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
     const note = (whole: ts.Type): string | null => {
         const { t, nil } = split(whole);
         const key = keyOf(t);
+        // What a function held as a value takes and answers goes through a call that knows only its type.
+        const sig = signatureOf(t);
+        if (sig && key && !seen.has(key)) {
+            seen.set(key, { arrays: true, inside: [] });
+            for (const p of [...sig.params.map((x) => x.t), sig.ret]) { const k = note(p); if (k?.startsWith('{')) inArrays.add(k); }
+        }
         // One that may be nothing is an address or none: held by reference.
         if (nil && key?.startsWith('{')) inArrays.add(key);
         if (!key || !key.startsWith('{') || seen.has(key)) return key;
@@ -4313,13 +4774,13 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         const props = fieldsOf(t);
         if (!props) return key;
         // An instance is one object however it is held, and a tuple one array.
-        const info = { arrays: instanceOf(t) !== null || checker.isTupleType(t), inside: [] as string[] };
+        const info = { arrays: instanceOf(t) !== null || checker.isTupleType(t) || recursive.has(t), inside: [] as string[] };
         seen.set(key, info);
         for (const p of props) {
             let ft = split(checker.getTypeOfSymbol(p)).t;
             // A string is counted, as an array is: a shape holding one is held by reference. So is a Set or a Map,
             // and the shapes a Map holds are held by reference too.
-            if (stringLike(ft) || typedArrayOf(ft)) info.arrays = true;
+            if (stringLike(ft) || typedArrayOf(ft) || signatureOf(ft)) info.arrays = true;
             const coll = collOf(ft);
             if (coll) {
                 info.arrays = true;
@@ -4351,6 +4812,9 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
             }
         }
     };
+    /** The shapes made so far, in turn, and the keys of those refused. */
+    const made: { readonly key: string; readonly name: string }[] = [];
+    const refusedKeys = new Set<string>();
     const of = (whole: ts.Type, depth = 0): EirType | null => {
         if (noted) { noted = false; settle(); }
         const { t, nil } = split(whole);
@@ -4380,34 +4844,90 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
             if (e?.nil && e.k === 'f64') return null;
             return e && (e.k === 'obj' || e.k === 'string') ? { k: 'list', elem: e } : null;
         }
-        if (depth > 8) return null;
+        if (depth > (names ? 60 : 8)) return null;
+        const sig = signatureOf(t);
+        if (sig) {
+            if (!keyOf(t)) return null;
+            const params = sig.params.map((p) => { const x = of(p.t, depth + 1); return x && p.optional ? withNil(x, (x.nil ?? 0) | 1) : x; });
+            const ret = sig.ret.flags & ts.TypeFlags.Void ? VOID : of(sig.ret, depth + 1);
+            return !ret || params.some((p) => !p || p.k === 'struct') || ret.k === 'struct' ? null : fnType(params as EirType[], ret);
+        }
         const props = fieldsOf(t);
         const key = props ? keyOf(t) : null;
         if (!props || !key) return null;
         const held = boxed.has(key);
+        const was = byKey.get(key);
+        if (was) return held ? { k: 'obj', name: was } : { k: 'struct', name: was };
+        if (refusedKeys.has(key)) return null;
         const fields: (readonly [string, EirType])[] = [];
+        const said = (t.aliasSymbol ?? t.getSymbol())?.name;
+        const base = said && /^[A-Za-z_][A-Za-z0-9_]*$/.test(said) ? said : checker.isTupleType(t) ? 'Tuple' : 'Object';
+        let name = base === STATE ? `${STATE}_` : base;
+        for (let n = 2; structs.has(name); n++) name = `${base}_${n}`;
+        // Named before its fields are known, as one may be of this very type; and with it go those made of it, if it is refused.
+        const from = made.length;
+        made.push({ key, name });
+        byKey.set(key, name);
+        const optional = props.filter((p) => p.flags & ts.SymbolFlags.Optional).map(nameOf);
+        structs.set(name, { name, fields, boxed: held, ...(instanceOf(t) ? { cls: true } : {}), ...(checker.isTupleType(t) ? { tuple: true } : {}), ...(optional.length > 0 ? { optional } : {}) });
+        const refuse = (): null => {
+            for (const m of made.splice(from)) { byKey.delete(m.key); structs.delete(m.name); }
+            refusedKeys.add(key);
+            return null;
+        };
         for (const p of props) {
             const ft = of(checker.getTypeOfSymbol(p), depth + 1);
-            if (!ft) return null;
+            if (!ft) return refuse();
             // A shape held by value holds numbers, booleans and shapes held by value; one held by reference, any of these.
-            if (held ? ft.k === 'struct' : ft.k === 'obj' || ft.k === 'list' || ft.k === 'string' || ft.k === 'set' || ft.k === 'map' || ft.k === 'buf') return null;
+            if (held ? ft.k === 'struct' : ft.k === 'obj' || ft.k === 'list' || ft.k === 'string' || ft.k === 'set' || ft.k === 'map' || ft.k === 'buf') return refuse();
             fields.push([nameOf(p), ft]);
-        }
-        let name = byKey.get(key);
-        if (!name) {
-            const said = (t.aliasSymbol ?? t.getSymbol())?.name;
-            const base = said && /^[A-Za-z_][A-Za-z0-9_]*$/.test(said) ? said : checker.isTupleType(t) ? 'Tuple' : 'Object';
-            name = base === STATE ? `${STATE}_` : base;
-            for (let n = 2; structs.has(name); n++) name = `${base}_${n}`;
-            byKey.set(key, name);
-            const optional = props.filter((p) => p.flags & ts.SymbolFlags.Optional).map(nameOf);
-            structs.set(name, { name, fields, boxed: held, ...(instanceOf(t) ? { cls: true } : {}), ...(checker.isTupleType(t) ? { tuple: true } : {}), ...(optional.length > 0 ? { optional } : {}) });
         }
         return held ? { k: 'obj', name } : { k: 'struct', name };
     };
+    /** A shape of the module's own making, under a name after `base`. */
+    const shape = (base: string, def: Omit<StructDef, 'name'>): string => {
+        let name = base;
+        for (let n = 2; structs.has(name); n++) name = `${base}_${n}`;
+        structs.set(name, { name, ...def });
+        return name;
+    };
+    const own = new Map<string, string>();
+    const fnType = (params: readonly EirType[], ret: EirType): EirType & { k: 'obj' } => {
+        const key = `fn (${params.map(typeName).join(', ')}) => ${typeName(ret)}`;
+        let name = own.get(key);
+        if (!name) own.set(key, name = shape('Fn', { fields: [['id', F64]], boxed: true, fn: { params, ret, envs: [] } }));
+        return { k: 'obj', name };
+    };
+    const cellType = (t: EirType): EirType & { k: 'obj' } => {
+        const key = `cell ${typeName(t)}`;
+        let name = own.get(key);
+        if (!name) own.set(key, name = shape('Cell', { fields: [['v', t]], boxed: true, own: true }));
+        return { k: 'obj', name };
+    };
+    let ids = 0;
+    let envs = 0;
+    const env = (of: string, runs: string, direct: boolean): { readonly type: EirType & { k: 'obj' }; readonly id: number; readonly fields: [string, EirType][] } => {
+        const fields: [string, EirType][] = [['id', F64]];
+        const id = ids++;
+        while (structs.has(`Env_${envs}`)) envs++;
+        const name = shape(`Env_${envs}`, { fields, boxed: true, own: true });
+        (structs.get(of)!.fn!.envs as FnEnv[]).push({ shape: name, id, runs, direct });
+        return { type: { k: 'obj', name }, id, fields };
+    };
+    /** Whether `node` only names or calls a function, or is one declared by name: no value of its type is there. */
+    const noValue = (node: ts.Node): boolean => {
+        const p = node.parent;
+        if (!p) return true;
+        if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression === node) return true;
+        if ((ts.isPropertyAccessExpression(p) || ts.isFunctionLike(p) || ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p)) && p.name === node) return true;
+        return ts.isFunctionDeclaration(node) || (ts.isVariableDeclaration(p) && ts.isSourceFile(p.parent.parent.parent))
+            || (ts.isVariableDeclaration(node) && ts.isSourceFile(node.parent.parent.parent));
+    };
+    const callable = (node: ts.Node): boolean => checker.getSignaturesOfType(checker.getTypeAtLocation(node), ts.SignatureKind.Call).length > 0;
     const walked = new Set<ts.Type>();
     const walk = (node: ts.Node): void => {
-        const t = ts.isTypeNode(node) ? checker.getTypeFromTypeNode(node)
+        if (names?.taken.has(node) && !callable(node)) hold(checker.getTypeAtLocation(node));
+        const t = names && noValue(node) && callable(node) ? null : ts.isTypeNode(node) ? checker.getTypeFromTypeNode(node)
             : ts.isExpression(node) || ts.isParameter(node) || ts.isVariableDeclaration(node) ? checker.getTypeAtLocation(node) : null;
         // One type, said in many places, holds what it holds once.
         if (t && !walked.has(t)) {
@@ -4434,7 +4954,7 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         noted = true;
     };
     /** The first part of `whole` nothing holds, `at` where it was found. */
-    const blame = (whole: ts.Type, at = 'it', stack: readonly ts.Type[] = []): string => {
+    const blame = (whole: ts.Type, at = 'it', stack: Set<ts.Type> = new Set()): string => {
         const { t, nil } = split(whole);
         const F = ts.TypeFlags;
         if (t.flags & F.Any) return `${at} is any`;
@@ -4443,12 +4963,20 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         if (t.flags & (F.BigIntLike | F.ESSymbolLike)) return `${at} is a bigint or a symbol`;
         if (t.flags & F.TypeParameter || t.flags & (F.Conditional | F.IndexedAccess | F.Index)) return `${at} is of a generic type`;
         if (t.isUnion()) return `${at} is a union (${checker.typeToString(t).slice(0, 60)})`;
-        if (stack.includes(t)) return `${at} holds its own type`;
+        // Each type is looked into once, by whichever way it is first reached: a graph of them has too many ways.
+        if (stack.has(t)) return `${at} holds its own type`;
         const cls = instanceOf(t);
         if (cls?.why) return `${at} is an instance of ${cls.why.startsWith('class') ? cls.why : 'a class'}`;
-        if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return `${at} is a function`;
+        const sig = signatureOf(t);
+        if (sig) {
+            const inside = stack.add(t);
+            for (const p of sig.params) if (!of(p.t)) return blame(p.t, `a parameter of ${at}`, inside);
+            if (!(sig.ret.flags & ts.TypeFlags.Void) && !of(sig.ret)) return blame(sig.ret, `what ${at} answers`, inside);
+            return `${at} is a function over an object held by value`;
+        }
+        if (checker.getSignaturesOfType(t, ts.SignatureKind.Call).length > 0) return `${at} is a function of several or generic signatures`;
         if (checker.isTupleType(t) && !fieldsOf(t)) return `${at} is a tuple with an optional or a rest element`;
-        const inside = [...stack, t];
+        const inside = stack.add(t);
         const elem = elemOf(t);
         if (elem) {
             const e = of(elem);
@@ -4473,12 +5001,17 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
             const ft = checker.getTypeOfSymbol(p);
             const said = `${name && !name.startsWith('__') ? name : 'its'}.${nameOf(p)}`;
             const e = of(ft);
-            if (!e) return blame(ft, said, inside);
+            if (!e) {
+                const why = blame(ft, said, inside);
+                // Its own type is refused for another of its fields.
+                if (why.endsWith('holds its own type') && names) continue;
+                return why;
+            }
             if (e.k === 'array') return `${said} is a typed array`;
         }
         return nil ? `${at} may be undefined or null` : `${at} is an object this layer does not hold`;
     };
-    return { checker, structs, of: (t) => of(t), scan, hold, blame: (t) => blame(t) };
+    return { checker, structs, of: (t) => of(t), scan, hold, fnType, cellType, env, blame: (t) => blame(t) };
 }
 
 /**
@@ -4529,6 +5062,10 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
 
         // Each variable a function reads or writes becomes a field of one object, the first time one does.
         const fields: [string, EirType][] = [];
+        const holdState = (name: string, type: EirType): void => {
+            fields.push([name, type]);
+            if (!types.structs.has(STATE)) (types.structs as Map<string, StructDef>).set(STATE, { name: STATE, fields, boxed: true });
+        };
         const held = new Map<ModuleVar, { readonly name: string; readonly type: EirType } | string>();
         const variable = (v: ModuleVar): { readonly name: string; readonly type: EirType } | string => {
             const known = held.get(v);
@@ -4540,8 +5077,7 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
                         : { name: v.name, type: t };
             held.set(v, at);
             if (typeof at !== 'string') {
-                fields.push([at.name, at.type]);
-                if (!types.structs.has(STATE)) (types.structs as Map<string, StructDef>).set(STATE, { name: STATE, fields, boxed: true });
+                holdState(at.name, at.type);
                 // Another's first value that reaches this one runs too, whoever reads that other.
                 for (const y of names.vars) if (names.reach(v).has(`var ${y.name}`)) variable(y);
             }
@@ -4551,11 +5087,44 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
         // Every signature first, then every body against all of them: a function may call one declared after it,
         // itself, or one that calls it back. A call needs only its callee's signature.
         const signatures = new Map<string, EirFn>();
+        // The functions held as values, each made while some function was lowered: with it they are refused, or lowered again.
+        const values = new Map<string, EirFn>();
+        const ownerOf = new Map<string, string>();
+        const named = new Map<Entry, { readonly name: string; readonly type: EirType; readonly runs: string; readonly start: EirFn } | string>();
+        const closures: Closures = {
+            add: (f, owner) => { values.set(f.name, f); fns.set(f.name, f); ownerOf.set(f.name, ownerOf.get(owner) ?? owner); },
+            has: (name) => values.has(name) && fns.has(name),
+            name: (said) => names.own(said),
+            lowerer: (precise) => lowering(precise),
+            named: (entry) => {
+                const known = named.get(entry);
+                if (known) return known;
+                const at = ((): { readonly name: string; readonly type: EirType; readonly runs: string; readonly start: EirFn } | string => {
+                    const f = signatures.get(entry.name);
+                    if (!f) return `a function that cannot be lowered: ${failures.get(entry.name) ?? 'not lowered'}`;
+                    const params = f.params.map((p): EirType => (p.type.k === 'array' ? { k: 'buf', elem: p.type.elem } : p.type));
+                    if (params.some((t) => t.k === 'struct') || f.ret.k === 'struct') return 'a function over an object held by value';
+                    const type = types.fnType(params, f.ret);
+                    const runs = names.own(`${entry.name}.value`);
+                    const made = types.env(type.name, runs, false);
+                    const locals: Local[] = [{ id: 0, name: '%self', type }, ...params.map((t, i) => ({ id: i + 1, name: `p${i}`, type: t }))];
+                    closures.add(lowering(false).passing(entry.decl, runs, locals, entry.name, [], f.params.map((p) => p.type), f.ret, f.ret), entry.name);
+                    const name = names.own(`fn ${entry.name}`);
+                    const value: Expr = { e: 'cast', type, v: { e: 'object', type: made.type, fields: [['id', { e: 'const', value: made.id, type: F64 }]] } };
+                    holdState(name, type);
+                    const body: Stmt[] = [{ s: 'do', value: { e: 'oop', op: 'set', args: [MODULE, value], field: name, type: VOID } }];
+                    return { name, type, runs, start: { name: START + name, params: [], locals: [], body, ret: VOID } };
+                })();
+                named.set(entry, at);
+                return at;
+            },
+        };
         const lowering = (precise: boolean): SystemLowerer => {
             const lowerer = new SystemLowerer(new Map(), new Map(), consts, signatures, failures);
             lowerer.types = types;
             lowerer.names = names;
             lowerer.variables = variable;
+            lowerer.closures = closures;
             lowerer.helper = true;
             lowerer.precise = precise;
             return lowerer;
@@ -4599,26 +5168,55 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
                 starts.set(v, attempt(START + v.name, () => lowering(false).lowerStart(START + v.name, at, v.decl.initializer)));
             }
         }
-        for (const [, f] of [...starts].sort(([a], [b]) => a.order - b.order)) if (f) fns.set(f.name, f);
+        // A function's value first: it is made of nothing, and a variable's first value may be made of it.
+        const place = (): void => {
+            for (const at of named.values()) if (typeof at !== 'string') fns.set(at.start.name, at.start);
+            for (const [, f] of [...starts].sort(([a], [b]) => a.order - b.order)) if (f) { fns.delete(f.name); fns.set(f.name, f); }
+        };
+        place();
         /** What a function needs besides those it calls: the first value of each variable it names, and of what reaches that. */
         const startsOf = new Map<string, readonly string[]>();
         for (const v of held.keys()) startsOf.set(v.name, [v.name, ...names.vars.filter((y) => names.reach(v).has(`var ${y.name}`)).map((y) => y.name)].map((n) => START + n));
         for (const [v, at] of held) if (typeof at === 'string') failures.set(START + v.name, `'${v.name}' is ${at}`);
-        const needs = (f: EirFn): string[] => (usesState(f.body) ? stateFields(f).flatMap((n) => startsOf.get(n) ?? []) : []);
+        const runsOf = new Map<string, string>();
+        const envsSeen = (): void => { for (const d of types.structs.values()) for (const e of d.fn?.envs ?? []) runsOf.set(e.shape, e.runs); };
+        const makes = new WeakMap<EirFn, readonly string[]>();
+        /** The environments `f` makes. */
+        const made = (f: EirFn): readonly string[] => {
+            let out = makes.get(f);
+            if (!out) makes.set(f, out = [...JSON.stringify(f.body).matchAll(/"e":"object","type":\{"k":"obj","name":"(Env_\w+)"/g)].map((m) => m[1]!));
+            return out;
+        };
+        for (const at of named.values()) if (typeof at !== 'string') startsOf.set(at.name, [START + at.name]);
+        const needs = (f: EirFn): string[] => {
+            for (const at of named.values()) if (typeof at !== 'string') startsOf.set(at.name, [START + at.name]);
+            return [...(usesState(f.body) ? stateFields(f).flatMap((n) => startsOf.get(n) ?? []) : []), ...made(f).map((shape) => runsOf.get(shape)!)];
+        };
+        // A call of a function value runs whichever of its type some function still here makes.
+        const calls = (): void => {
+            envsSeen();
+            for (const at of named.values()) if (typeof at !== 'string' && fns.has(at.runs) && !fns.has(at.start.name)) fns.set(at.start.name, at.start);
+            const live = new Set([...fns.values()].flatMap(made));
+            for (const d of types.structs.values()) if (d.fn) fns.set(CALL + d.name, callOf(d, live, fns));
+        };
         // A body that did not lower leaves its callers calling nothing.
-        refuseCallersOfMissing(fns, failures, needs);
+        refuseCallersOfMissing(fns, failures, needs, calls);
         refuseUndefinedComparisons(fns, failures, (name) => {
             const c = candidates.find((x) => x.name === name);
             return c ? body(c, signatures.get(name)!.ret, true) : null;
-        }, needs);
+        }, needs, calls, (name) => ownerOf.get(name) ?? name);
         const open = new Map(candidates.map((c) => [c.name, c.open]));
         const refused = candidates.filter((c) => c.exported && !fns.has(c.name));
         const diagnostics: Diagnostic[] = refused.map((c) => ({
             file: c.sf.fileName, line: lineOf(c.sf, c.decl), kind: 'pending' as const, severity: 'note' as const,
             message: `${c.name}: ${failures.get(c.name) ?? 'not lowered'}`,
         }));
+        // A type of function nothing calls through needs no call of its own.
+        const called = new Set([...fns.values()].flatMap((f) => [...calleesOf(f)]));
+        for (const name of [...fns.keys()]) if (name.startsWith(CALL) && !called.has(name)) fns.delete(name);
+        const lowered = hoistViews(fns);
         return {
-            fns, structs: types.structs, diagnostics,
+            fns: lowered, structs: usedShapes(lowered, types.structs), diagnostics,
             exports: candidates.filter((c) => c.exported && fns.has(c.name)).map((c) => c.name),
             refused: refused.map((c) => ({ name: c.name, why: failures.get(c.name) ?? 'not lowered' })),
             variables: [...held].flatMap(([v, at]) => (typeof at === 'string' || !fns.has(START + v.name) ? [] : [{
@@ -4633,6 +5231,53 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
         if (!(v.decl.parent.flags & ts.NodeFlags.Const)) return true;
         return isRef(t) && t.k !== 'string';
     }
+}
+
+/** `structs` without the shapes made for function values that no function here has: a type looked at makes one too. */
+function usedShapes(fns: ReadonlyMap<string, EirFn>, structs: ReadonlyMap<string, StructDef>): Map<string, StructDef> {
+    const used = new Set([...JSON.stringify([...fns.values()]).matchAll(/"k":"obj","name":"(\w+)"/g)].map((m) => m[1]!));
+    const work = [...used];
+    for (const d of structs.values()) if (!d.fn && !d.own) work.push(d.name);
+    const keep = new Set<string>();
+    while (work.length > 0) {
+        const name = work.pop()!;
+        if (keep.has(name)) continue;
+        keep.add(name);
+        const look = (t: EirType): void => { if (t.k === 'obj') work.push(t.name); else for (const h of heldBy(t, structs)) look(h); };
+        const def = structs.get(name);
+        def?.fields.forEach(([, t]) => look(t));
+        if (def?.fn) { def.fn.params.forEach(look); look(def.fn.ret); }
+    }
+    return new Map([...structs].flatMap(([name, d]) => (!keep.has(name) ? [] : [[name, d.fn ? { ...d, fn: { ...d.fn, envs: d.fn.envs.filter((e) => used.has(e.shape)) } } : d] as const])));
+}
+
+/** What a call of a function value of `def`'s type is: the one its id says, of those in `live`, found by halves. */
+function callOf(def: StructDef, live: ReadonlySet<string>, fns: ReadonlyMap<string, EirFn>): EirFn {
+    const type: EirType = { k: 'obj', name: def.name };
+    const { params, ret, envs } = def.fn!;
+    const locals: Local[] = [{ id: 0, name: 'f', type }, ...params.map((t, i) => ({ id: i + 1, name: `p${i}`, type: t }))];
+    const read = (l: Local): Expr => ({ e: 'read', place: { p: 'local', id: l.id }, type: l.type });
+    const id: Local = { id: locals.length, name: 'id', type: F64 };
+    const run = (name: string): Stmt[] => {
+        const call: Expr = { e: 'call', target: { k: 'fn', name }, args: locals.map(read), type: ret };
+        return ret.k === 'void' ? [{ s: 'do', value: call }, { s: 'return', value: null }] : [{ s: 'return', value: call }];
+    };
+    const from = envs.filter((e) => !e.direct && live.has(e.shape) && fns.has(e.runs));
+    const pick = (list: typeof from): Stmt[] => {
+        if (list.length === 1) return run(list[0]!.runs);
+        const half = list.length >> 1;
+        return [{ s: 'if', cond: { e: 'bin', op: '<', l: read(id), r: { e: 'const', value: list[half]!.id, type: F64 }, type: BOOL }, then: pick(list.slice(0, half)), otherwise: pick(list.slice(half)) }];
+    };
+    // Read first, it throws where there is no function to call, its arguments already taken as JS takes them.
+    const body: Stmt[] = [{ s: 'let', id: id.id, value: { e: 'oop', op: 'get', args: [read(locals[0]!)], field: 'id', type: F64 } }];
+    if (from.length > 0) body.push(...pick(from));
+    else if (ret.k === 'void') body.push({ s: 'return', value: null });
+    else {
+        // None is made anywhere, so none is ever called.
+        const none: Expr = { e: 'nil', which: 1, type: withNil(ret, (ret.nil ?? 0) | 1) };
+        body.push({ s: 'return', value: ret.nil && ret.nil & 1 ? none : isRef(ret) ? { e: 'needs', v: none, name: 'call', type: ret } : { e: 'as', v: none, type: ret } });
+    }
+    return { name: CALL + def.name, params: locals, locals: [id], body, ret };
 }
 
 /** The module's variables `f` names. */

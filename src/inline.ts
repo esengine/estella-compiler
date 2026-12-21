@@ -29,7 +29,7 @@ function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'bop': partsOf(e).forEach(expr); break;
+            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'cast': case 'bop': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': for (const a of e.args) expr(a); break;
             case 'index': expr(e.index); break;
             case 'object': for (const [, v] of e.fields) expr(v); break;
@@ -119,7 +119,7 @@ class Inliner {
     private expr(e: Expr): Expr {
         switch (e.e) {
             case 'const': case 'str': case 'read': case 'svc': case 'len': case 'nil': case 'state': return e;
-            case 'as': case 'isnil': case 'needs': case 'view': return { ...e, v: this.expr(e.v) };
+            case 'as': case 'isnil': case 'needs': case 'view': case 'cast': return { ...e, v: this.expr(e.v) };
             case 'seq': return { ...e, first: this.expr(e.first), body: this.expr(e.body) };
             case 'nileq': return { ...e, l: this.expr(e.l), r: this.expr(e.r) };
             case 'bind': return { ...e, v: this.expr(e.v), body: this.expr(e.body) };
@@ -172,7 +172,7 @@ class Inliner {
 function substitute(e: Expr, subst: ReadonlyMap<number, Expr>): Expr {
     switch (e.e) {
         case 'const': case 'str': case 'nil': case 'state': return e;
-        case 'as': case 'isnil': case 'needs': case 'view': return { ...e, v: substitute(e.v, subst) };
+        case 'as': case 'isnil': case 'needs': case 'view': case 'cast': return { ...e, v: substitute(e.v, subst) };
         case 'seq': return { ...e, first: substitute(e.first, subst), body: substitute(e.body, subst) };
         case 'nileq': return { ...e, l: substitute(e.l, subst), r: substitute(e.r, subst) };
         case 'bind': {

@@ -82,7 +82,7 @@ function crossable(f: EirFn, structs: ReadonlyMap<string, StructDef>): boolean {
             case 'list': return value(t.elem, seen);
             case 'obj': {
                 const def = structs.get(t.name)!;
-                return !def.cls && (seen.includes(t.name) || def.fields.every(([, ft]) => value(ft, [...seen, t.name])));
+                return !def.cls && !def.fn && (seen.includes(t.name) || def.fields.every(([, ft]) => value(ft, [...seen, t.name])));
             }
             default: return false;
         }
@@ -177,7 +177,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
     // Each shape held by reference: its place among them (es_obj_new's kind), and each field's kind.
     const fieldKind = (t: EirType): unknown => (t.k === 'buf' ? { b: CTOR_OF[t.elem] } : t.k === 'bool' ? 'b' : t.k === 'f64' ? 'n' : t.k === 'string' ? 's'
         : t.k === 'obj' ? { o: t.name } : t.k === 'list' && t.elem.k === 'obj' ? { L: t.elem.name } : t.k === 'list' && t.elem.k === 'string' ? 'S' : 'l');
-    const shapes = Object.fromEntries(boxed.flatMap((d, kind) => (d.cls || d.name === STATE || d.fields.some(([, t]) => t.k === 'set' || t.k === 'map') ? [] : [[d.name, { kind, ...(d.tuple ? { tuple: true } : {}), fields: d.fields.map(([n, t]) => [n, fieldKind(t), t.nil ?? 0, d.optional?.includes(n) ? 1 : 0]) }]])));
+    const shapes = Object.fromEntries(boxed.flatMap((d, kind) => (d.cls || d.fn || d.own || d.name === STATE || d.fields.some(([, t]) => t.k === 'set' || t.k === 'map') ? [] : [[d.name, { kind, ...(d.tuple ? { tuple: true } : {}), fields: d.fields.map(([n, t]) => [n, fieldKind(t), t.nil ?? 0, d.optional?.includes(n) ? 1 : 0]) }]])));
     const hasBufs = JSON.stringify([fns.map((f) => [f.params, f.ret]), shapes]).match(/"k":"buf"|\{"b":/) !== null;
     const functions = fns.map((f) => {
         const params = f.params.map((_, i) => `p${i}`);

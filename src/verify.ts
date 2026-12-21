@@ -151,7 +151,7 @@ class Verifier {
                 // Each op: the array first (but for make), then elements and numbers; and what it gives.
                 const SIG: Record<string, [number, number]> = {
                     make: [0, Infinity], get: [2, 2], length: [1, 1], set: [3, 3], setLength: [2, 2], push: [1, Infinity],
-                    pop: [1, 1], slice: [1, 3], indexOf: [2, 3], includes: [2, 3], fill: [2, 4], same: [2, 2],
+                    pop: [1, 1], slice: [1, 3], indexOf: [2, 3], includes: [2, 3], fill: [2, 4], same: [2, 2], holds: [2, 2], at: [2, 2],
                 };
                 const [lo, hi] = SIG[e.op]!;
                 if (e.args.length < lo || e.args.length > hi) this.fail(`list.${e.op} with ${e.args.length} arguments`);
@@ -171,13 +171,18 @@ class Verifier {
                     if (k === 0 && e.op !== 'make') return;
                     if (t && !sameType(t, want(k))) this.fail(`list.${e.op} given a ${typeName(t)} where it takes a ${typeName(want(k))}`);
                 });
-                const gives: EirType = e.op === 'get' || e.op === 'pop' ? elem
+                const gives: EirType = e.op === 'get' || e.op === 'pop' || e.op === 'at' ? elem
                     : e.op === 'make' || e.op === 'slice' || e.op === 'fill' ? list
                         : e.op === 'set' || e.op === 'setLength' ? { k: 'void' }
-                            : e.op === 'includes' || e.op === 'same' ? { k: 'bool' } : F64;
+                            : e.op === 'includes' || e.op === 'same' || e.op === 'holds' ? { k: 'bool' } : F64;
                 // An element read as one that may not be there says so, or is taken as a plain one (undefined a NaN).
                 const absent = (e.op === 'get' || e.op === 'pop') && sameType(e.type, withNil(elem, (elem.nil ?? 0) | 1));
                 if (!sameType(e.type, gives) && !absent) this.fail(`list.${e.op} declared ${typeName(e.type)}`);
+                return e.type;
+            }
+            case 'cast': {
+                const t = this.exprType(e.v);
+                if (t && (t.k !== 'obj' || e.type.k !== 'obj' || t.nil || e.type.nil)) this.fail(`a ${typeName(t)} cast to ${typeName(e.type)}`);
                 return e.type;
             }
             case 'view': {

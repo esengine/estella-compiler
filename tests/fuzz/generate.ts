@@ -51,7 +51,7 @@ type Ret = 'number' | 'string' | 'number[]' | 'Pt' | 'Pt[]';
 export const SHAPE = 'interface Pt { x: number; y: number; on: boolean }\nfunction ptKeep(ps: Pt[]): Pt[] { return ps; }\n'
     + 'interface Bag { n: number; xs: number[]; pts: Pt[]; head: Pt; tag: string }\n'
     + `class Acc {
-    n: number; log: number[] = []; last: Pt | null = null; private tag = 'a';
+    n: number; log: number[] = []; last: Pt | null = null; cb: ((x: number) => number) | null = null; private tag = 'a';
     constructor(n: number, public k = 2) { this.n = n; }
     add(v: number): this { this.n = this.n * this.k + v; if (this.log.length < 8) this.log.push(v); else this.log = [v]; return this; }
     at(i: number): number { return this.log[i]!; }
@@ -387,6 +387,7 @@ class Generator {
         if (roll < 0.68) return `Math.${this.pick(MATH2)}(${this.expr(sc, depth + 1)}, ${this.expr(sc, depth + 1)})`;
         if (roll < 0.72) return `(${this.cond(sc, depth + 1)} ? ${this.expr(sc, depth + 1)} : ${this.expr(sc, depth + 1)})`;
         if (roll < 0.75) return `(${this.pick(['-', '~'])}(${this.expr(sc, depth + 1)}))`;
+        if (this.module && depth < 3 && this.chance(0.1)) return this.viaFunction(sc, depth);
         if (this.module && this.chance(0.15)) return this.stateNumber(sc, depth);
         if (this.nothing && this.chance(0.2)) return this.nilNumber(sc, depth);
         if (this.collections && (sc.sets.length > 0 || sc.maps.length > 0) && this.chance(0.15)) return this.collNumber(sc, depth);
@@ -459,6 +460,7 @@ class Generator {
     }
 
     private stmt(sc: Scope): string[] {
+        if (this.module && this.chance(0.2)) return this.functionStmt(sc);
         if (this.module && this.chance(0.3)) return this.stateStmt(sc);
         if (this.nothing && this.chance(0.3)) return this.nilStmt(sc);
         if (this.collections && this.chance(0.3)) return this.collStmt(sc);
@@ -563,7 +565,7 @@ class Generator {
 
     /** The declarations of the program's module variables, and their names by what they hold. */
     readonly declared: string[] = [];
-    private readonly held = { bufs: [] as string[], trios: [] as string[], nums: [] as string[], nils: [] as string[], lists: [] as string[], pts: [] as string[], accs: [] as string[] };
+    private readonly held = { fns: [] as string[], bufs: [] as string[], trios: [] as string[], nums: [] as string[], nils: [] as string[], lists: [] as string[], pts: [] as string[], accs: [] as string[] };
 
     /** The module's variables, some of each kind; written first, so every function may use them. */
     private declare(): void {
@@ -572,6 +574,7 @@ class Generator {
         add(this.held.nums, (n) => `let ${n} = ${this.pick(LITERALS)};`);
         add(this.held.nums, (n) => `let ${n} = ${this.held.nums[0]} * 2;`);
         add(this.held.accs, (n) => `let ${n} = new Acc(${this.pick(LITERALS)});`);
+        add(this.held.fns, (n) => `let ${n}: ((x: number) => number) | null = null;`);
         const type = this.pick(ARRAYS);
         add(this.held.bufs, (n) => `let ${n} = new ${type}(${Math.floor(this.r() * 7)});`);
         this.arrayTypes.set(this.held.bufs[0]!, type);
@@ -584,6 +587,58 @@ class Generator {
     /** A number that is no element an array may lack: what a field holds must be one (the layer refuses the rest). */
     private known(sc: Scope, depth: number): string {
         return `(1 * ${this.expr(sc, depth + 1)})`;
+    }
+
+    /** The functions of numbers in scope, by name, and whether one is being written: it calls none that could call it. */
+    private fnsIn: string[] = [];
+    private inside = 0;
+
+    /** `(x) => ...`, or with a body that writes what it is written among. */
+    private arrow(sc: Scope, depth: number): string {
+        const x = this.fresh('z');
+        this.inside++;
+        const inner: Scope = { ...sc, reads: [...sc.reads, x], arrays: [...sc.arrays] };
+        const body = sc.writes.length > 0 && this.chance(0.4)
+            ? `{ ${this.pick(sc.writes)} ${this.pick(['=', '+=', '-='])} ${this.known(inner, depth + 1)}; return ${this.known(inner, depth + 1)}; }` : this.known(inner, depth + 1);
+        this.inside--;
+        return `(${x}: number) => ${body}`;
+    }
+
+    /** A number out of a function held as a value, or an array method that calls one. */
+    private viaFunction(sc: Scope, depth: number): string {
+        const f = this.held.fns[0]!, acc = this.pick(this.held.accs);
+        const xs = sc.lists.length > 0 ? this.pick(sc.lists) : `[${this.known(sc, depth + 1)}, 2, ${this.known(sc, depth + 1)}]`;
+        const kinds = ['reduce', 'some', 'find', 'map', 'filter', 'sorted'];
+        switch (this.pick(this.inside > 0 ? kinds : [...kinds, 'held', 'cb', ...(this.fnsIn.length > 0 ? ['named', 'named'] : [])])) {
+            case 'reduce': return `${xs}.reduce((s, ${this.fresh('z')}, i) => s + i, ${this.known(sc, depth + 1)})`;
+            case 'some': { const z = this.fresh('z'); return `(${xs}.${this.pick(['some', 'every'])}((${z}) => ${z} > ${this.known(sc, depth + 1)}) ? 1 : 0)`; }
+            case 'find': { const z = this.fresh('z'); return this.pick([`(${xs}.find((${z}) => ${z} < ${this.known(sc, depth + 1)}) ?? 7)`, `${xs}.findIndex((${z}, i) => ${z} * i > 3)`]); }
+            case 'map': return `${xs}.map(${this.arrow(sc, depth + 1)}).length`;
+            case 'filter': { const z = this.fresh('z'); return `${xs}.filter((${z}) => ${z} > ${this.known(sc, depth + 1)}).length`; }
+            case 'sorted': return `(${xs}.filter((v) => v > -1e300 && v < 1e300).sort((a, b) => ${this.pick(['a - b', 'b - a'])})[${this.pick([0, 1])}]! * 1)`;
+            case 'cb': return `(${acc}.cb?.(${this.known(sc, depth + 1)}) ?? 3)`;
+            case 'named': return `${this.pick(this.fnsIn)}(${this.known(sc, depth + 1)})`;
+            default: return `(${f}?.(${this.known(sc, depth + 1)}) ?? 2)`;
+        }
+    }
+
+    private functionStmt(sc: Scope): string[] {
+        const f = this.held.fns[0]!, acc = this.pick(this.held.accs);
+        const taken = sc.reads.length > 0 ? this.pick(sc.reads) : '1';
+        switch (this.pick(['local', 'local', 'hold', 'cycle', 'each', 'pair', 'let'])) {
+            case 'local': {
+                const name = this.fresh('F');
+                const line = `const ${name} = ${this.arrow(sc, 1)};`;
+                // In scope for this block and what is in it: the names of an inner block are not taken past it.
+                if (sc.depth === 0) this.fnsIn.push(name); else return [line, `${acc}.n += ${name}(${this.known(sc, 1)});`];
+                return [line];
+            }
+            case 'hold': return [`${f} = ${this.chance(0.2) ? 'null' : `(x) => x * 2 + ${taken}`};`];
+            case 'cycle': return [`${acc}.cb = (x) => x + ${acc}.k;`, ...(this.chance(0.5) ? [`${acc} = new Acc(1);`] : [])];
+            case 'pair': { const a = this.fresh('c'); return [`const ${a} = new Acc(${this.known(sc, 1)});`, `${a}.cb = (x) => { ${a}.n += x; return ${a}.n; };`, `${acc}.n = ${a}.cb!(2) + ${a}.cb!(1);`]; }
+            case 'let': { const v = this.fresh('v'); const line = `let ${v} = ${this.known(sc, 1)};`; sc.reads.push(v); sc.writes.push(v); return [line]; }
+            default: return sc.lists.length > 0 && sc.writes.length > 0 ? [`${this.pick(sc.lists)}.forEach((x, i) => { ${this.pick(sc.writes)} += x * i; });`] : [`${acc}.k = 2;`];
+        }
     }
 
     /** A number out of an assignment, an increment, or an object of a class. */
@@ -828,6 +883,7 @@ class Generator {
             sets: [], maps: [], walking: [], nils: [], nilPts: [], loop: null, depth: 0 };
         for (const b of bags) this.holdBag(sc, b);
         this.declare();
+        this.fnsIn = [];
         sc.reads.push(...this.held.nums);
         sc.writes.push(...this.held.nums);
         sc.nils.push(...this.held.nils);

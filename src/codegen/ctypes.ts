@@ -5,7 +5,7 @@
  * @brief   EIR names and types as C: identifiers, declarations, the runtime helpers each operation is.
  */
 
-import { isRef, type ArrayElem, type BitOp, type EirFn, type EirType, type LeafEnc, type ListOp, type Local, type MathFn, type StructDef } from '../eir';
+import { cyclicShapes, isRef, type ArrayElem, type BitOp, type EirFn, type EirType, type LeafEnc, type ListOp, type Local, type MathFn, type StructDef } from '../eir';
 
 export { isRef };
 
@@ -130,6 +130,7 @@ export function cField(name: string): string {
 /** `typedef struct es_s_Vec { double x; ... } es_s_Vec;` for each shape, one a field holds before it. */
 export function structTypedefs(defs: readonly StructDef[]): string[] {
     const byName = new Map(defs.map((d) => [d.name, d]));
+    const cyclic = cyclicShapes(byName);
     const done = new Set<string>();
     const out: string[] = [];
     const emit = (d: StructDef): void => {
@@ -145,13 +146,20 @@ export function structTypedefs(defs: readonly StructDef[]): string[] {
             const params = d.fields.map(([n, t], k) => `${t.k === 'bool' ? 'int' : field(t)} es_f${k}_${cField(n)}`);
             const refs = d.fields.filter(([, t]) => isRef(t));
             const drop = refs.length > 0 ? `es_drop_${d.name}` : 'NULL';
+            // What may be in a cycle is traced (runtime/cycle.h), and let go of with it.
+            const node = (t: EirType): boolean => cyclic.size > 0 && (t.k === 'obj' || (t.k === 'list' && t.elem.k === 'obj') || (t.k === 'map' && t.value.k === 'obj'));
             out.push(`struct ${T} {`, '    es_obj es_hdr;', ...fields, '};');
             if (refs.length > 0) {
-                out.push(`static void es_drop_${d.name}(void *es_p) {`, `    ${T} *es_o = (${T} *)es_p;`,
-                    ...refs.map(([n, t]) => `    ${refFns(t).release}(es_o->${cField(n)});`), '}');
+                out.push(`static void es_drop_${d.name}(void *es_p, int es_m) {`, `    ${T} *es_o = (${T} *)es_p;`, ...(cyclic.size > 0 ? [] : ['    (void)es_m;']),
+                    ...refs.map(([n, t]) => {
+                        const release = `${refFns(t).release}(es_o->${cField(n)});`;
+                        if (cyclic.size === 0) return `    ${release}`;
+                        return node(t) ? `    if (es_m == 0) ${release} else if (es_m == 1) es_seen(es_o->${cField(n)});` : `    if (es_m != 1) ${release}`;
+                    }), '}');
             }
             out.push(`ES_ALLOC_FN ${T} *es_new_${d.name}(${params.join(', ') || 'void'}) {`,
                 `    ${T} *es_o = (${T} *)es_obj_alloc(sizeof(${T}), ${drop});`,
+                ...(cyclic.has(d.name) ? ['    es_o->es_hdr.size |= ES_CYCLIC;'] : []),
                 ...d.fields.map(([n, t], k) => `    es_o->${cField(n)} = ${isRef(t) ? `${refFns(t).retain}(es_f${k}_${cField(n)})` : `es_f${k}_${cField(n)}`};`),
                 '    return es_o;', '}', '');
             return;
@@ -171,7 +179,8 @@ export function structTypedefs(defs: readonly StructDef[]): string[] {
  */
 export function test(text: string): string {
     let inner = text;
-    while (wrapped(inner)) inner = inner.slice(1, -1);
+    // `({ ... })` is a value only in its parentheses.
+    while (wrapped(inner) && !inner.startsWith('({')) inner = inner.slice(1, -1);
     return inner;
 }
 

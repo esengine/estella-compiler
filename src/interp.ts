@@ -221,7 +221,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
         case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
         case 'bop': return bufOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type) as number;
-        case 'view': return evalExpr(e.v, frame, fns, host, owners);
+        case 'cast': case 'view': return evalExpr(e.v, frame, fns, host, owners);
         case 'nil': return (e.which === 1 ? undefined : null) as unknown as number;
         case 'seq': evalExpr(e.first, frame, fns, host, owners); return evalExpr(e.body, frame, fns, host, owners);
         case 'state': return stateOf(fns) as unknown as number;
@@ -626,6 +626,8 @@ export function listOpRaw(op: ListOp, a: readonly unknown[]): unknown {
         case 'indexOf': return has(2) ? xs.indexOf(n(1), n(2)) : xs.indexOf(n(1));
         case 'includes': return has(2) ? xs.includes(n(1), n(2)) : xs.includes(n(1));
         case 'fill': return has(3) ? xs.fill(n(1), n(2), n(3)) : has(2) ? xs.fill(n(1), n(2)) : xs.fill(n(1));
+        case 'holds': return n(1) in xs;
+        case 'at': return xs[n(1)];
         case 'same': return xs === a[1];
     }
 }

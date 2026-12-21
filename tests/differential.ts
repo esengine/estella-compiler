@@ -52,7 +52,7 @@ export interface DifferentialResult {
 }
 
 /** What the harness's C needs of the runtime. */
-export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean; state: boolean; bufs: boolean }
+export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean; state: boolean; bufs: boolean; cycles: boolean }
 
 /** How a module's calls are drawn and shown: inputs from a seed, answers as text. */
 export interface Codec {
@@ -760,6 +760,7 @@ ${refs.objectLists ? `    static void showl_${def.name}(es_olist *l) {
             }
         }
         ${refs.state ? 'es_module_end();' : ''}
+        ${refs.cycles ? 'es_module_collect();' : ''}
         ${strings || refs.lists || refs.bufs || objects ? 'printf("live %ld\\n", es_ref_live);' : ''}
         return 0;
     }
@@ -791,7 +792,7 @@ export function differential(
     writeFileSync(join(dir, 'module.c'), c.source);
     const refs: Refs = {
         strings: c.decls.includes('es_str_make'), lists: c.decls.includes('es_list_alloc'),
-        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'), state: c.decls.includes('es_module_end'), bufs: c.decls.includes('es_buf_make'),
+        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'), state: c.decls.includes('es_module_end'), bufs: c.decls.includes('es_buf_make'), cycles: c.decls.includes('es_module_collect'),
     };
     const counted = refs.bufs || refs.strings || refs.lists || refs.objects;
     writeFileSync(join(dir, 'main.c'), harness(fns, refs));
@@ -831,7 +832,7 @@ export function differential(
     // Three threads show a parallel loop's as well as every core does, and leave the machine the others.
     const run = spawnSync(exe, [], {
         env: { ...process.env, OMP_NUM_THREADS: '3', OMP_WAIT_POLICY: 'passive' },
-        input: `${lines.join('\n')}\n`, encoding: 'utf8', maxBuffer: 1 << 26, timeout: 60_000 });
+        input: `${lines.join('\n')}\n`, encoding: 'utf8', maxBuffer: 1 << 26, timeout: Number(process.env.ESTELLA_RUN_MS ?? 60_000) });
     if (run.status !== 0) {
         // The calls kept beside the program, to run it again by hand.
         writeFileSync(join(dir, 'input.txt'), `${lines.join('\n')}\n`);

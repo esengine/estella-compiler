@@ -70,7 +70,7 @@ export class ModuleNames {
     private readonly ctors = new Map<ts.Node, Entry>();
     private readonly varOf = new Map<ts.Node, ModuleVar>();
     private readonly extended = new Set<ts.Symbol>();
-    private readonly taken = new Set<string>();
+    private readonly used = new Set<string>();
 
     constructor(private readonly checker: ts.TypeChecker, private readonly sources: readonly ts.SourceFile[]) {
         // Exported names first: each is its C name.
@@ -101,12 +101,13 @@ export class ModuleNames {
         sources.forEach(heritage);
     }
 
-    private own(name: string): string {
+    /** `name`, or it with a number after it: the module's own from here. */
+    own(name: string): string {
         let out = name;
         const c = (s: string): string => s.replace(/[^A-Za-z0-9_]/g, '_');
-        for (let n = 2; this.taken.has(c(out)); n++) out = `${name}__${n}`;
+        for (let n = 2; this.used.has(c(out)); n++) out = `${name}__${n}`;
         // Its C name, and that of the function giving a variable of the name its first value.
-        this.taken.add(c(out)).add(c(START + out));
+        this.used.add(c(out)).add(c(START + out));
         return out;
     }
 
@@ -225,8 +226,45 @@ export class ModuleNames {
         return this.keeping.has(p);
     }
 
+    private captures: { readonly taken: ReadonlySet<ts.Node>; readonly written: ReadonlySet<ts.Node>; readonly valued: ReadonlySet<ts.Node> } | null = null;
+
+    /** The locals of each function the ones inside it use, those written past where they are declared, and those used as more than a callee. */
+    private captured(): NonNullable<ModuleNames['captures']> {
+        if (this.captures) return this.captures;
+        const taken = new Set<ts.Node>(), written = new Set<ts.Node>(), valued = new Set<ts.Node>();
+        const visit = (n: ts.Node): void => {
+            if (ts.isTypeNode(n)) return;
+            if (ts.isIdentifier(n) && !isDeclaredName(n)) {
+                for (const d of this.symbolOf(n)?.declarations ?? []) {
+                    if (!(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d) || ts.isFunctionDeclaration(d))) continue;
+                    if (ts.isSourceFile(owner(d))) continue;
+                    if (owner(n) !== owner(d)) taken.add(d);
+                    if (writes(n) && !stepOf(n, d)) written.add(d);
+                    if (!(ts.isCallExpression(n.parent) && n.parent.expression === n)) valued.add(d);
+                }
+            }
+            ts.forEachChild(n, visit);
+        };
+        this.sources.forEach(visit);
+        return this.captures = { taken, written, valued };
+    }
+
+    /** Whether local `d` is one variable of its function and of one inside it, and written: neither may hold a copy. */
+    shares(d: ts.Node): boolean {
+        const { taken, written } = this.captured();
+        return taken.has(d) && written.has(d);
+    }
+
+    /** Every local a function inside its own uses. */
+    get taken(): ReadonlySet<ts.Node> { return this.captured().taken; }
+
+    /** Whether `d`, a function's name, is only ever called. */
+    onlyCalled(d: ts.Node): boolean { return !this.captured().valued.has(d); }
+
     private use(n: ts.Identifier, q: ts.ParameterDeclaration, kept: Set<ts.ParameterDeclaration>,
         handed: { readonly from: ts.ParameterDeclaration; readonly to: ts.ParameterDeclaration }[]): void {
+        // One inside takes it with it.
+        if (owner(n) !== owner(q)) { kept.add(q); return; }
         let at: ts.Node = n;
         while (ts.isParenthesizedExpression(at.parent) || ts.isNonNullExpression(at.parent)) at = at.parent;
         const p = at.parent;
@@ -319,6 +357,34 @@ function isFunction(e: ts.Expression): e is ts.ArrowFunction | ts.FunctionExpres
 
 export function memberText(name: ts.PropertyName | ts.MemberName): string {
     return ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) ? name.text : '?';
+}
+
+/** The function `n` is in, its parameters as well as its body, or the file. */
+function owner(n: ts.Node): ts.Node {
+    let at = n.parent;
+    while (!ts.isFunctionLike(at) && !ts.isSourceFile(at)) at = at.parent;
+    return at;
+}
+
+/** Whether `n` stands where a value is given it: assigned, stepped, or in a pattern assigned to. */
+function writes(n: ts.Identifier): boolean {
+    let at: ts.Node = n;
+    for (;;) {
+        const p = at.parent;
+        if (ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p) || ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p)
+            || ts.isShorthandPropertyAssignment(p) || (ts.isPropertyAssignment(p) && p.initializer === at) || ts.isSpreadElement(p)) { at = p; continue; }
+        if (ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) return p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken;
+        if (ts.isBinaryExpression(p)) return p.left === at && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+        return ts.isForOfStatement(p) && p.initializer === at;
+    }
+}
+
+/** Whether `n` is `d` stepped by the `for` that declares it: each pass has its own, so the last pass's is not seen changing. */
+function stepOf(n: ts.Identifier, d: ts.Node): boolean {
+    const loop = ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && ts.isForStatement(d.parent.parent) ? d.parent.parent : null;
+    if (!loop?.incrementor || !(d.parent.flags & ts.NodeFlags.Let)) return false;
+    for (let at: ts.Node = n; at !== loop; at = at.parent) if (at === loop.incrementor) return true;
+    return false;
 }
 
 /** `Float32Array`, as a type written. */

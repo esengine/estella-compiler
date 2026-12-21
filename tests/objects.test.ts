@@ -40,7 +40,7 @@ describe('arrays of objects', () => {
         expect(emitModuleC(lowered.fns, ['sumX', 'moveAll'], lowered.structs).source).not.toContain('omp parallel');
     });
 
-    it('refuses a field given undefined, and a shape that holds itself', () => {
+    it('refuses a field given undefined, and takes a shape that holds itself', () => {
         const file = join(mkdtempSync(join(tmpdir(), 'estella-objects-')), 'm.ts');
         writeFileSync(file, `interface P { x: number }
 interface Tree { v: number; kids: Tree[] }
@@ -51,7 +51,7 @@ export function keep(ps: P[]): P[] { return ps; }
 `);
         const l = lowerModule([file]);
         const why = Object.fromEntries(l.diagnostics.map((d) => [d.message.split(':')[0], d.message]));
-        expect(Object.keys(why).sort()).toEqual(['size', 'undefField', 'undefMade']);
+        expect(Object.keys(why).sort()).toEqual(['undefField', 'undefMade']);
         expect(why.undefField).toMatch(/may be undefined in a field/);
         expect(l.exports).toContain('keep');
     });

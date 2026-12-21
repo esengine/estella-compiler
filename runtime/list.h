@@ -102,6 +102,9 @@ static inline es_prop *es_list_prop(es_list *l, double k) {
 }
 
 /* a[k]: undefined (NaN here) for a hole or a key the array lacks. */
+/* Whether index k, below the length, holds an element; and the one it does. */
+static inline int es_list_holds(const es_list *l, double k) { uint32_t i = (uint32_t)k; return i < l->len && !es_is_hole(l->data[i]); }
+static inline double es_list_at(const es_list *l, double k) { uint32_t i = (uint32_t)k; return i < l->len ? l->data[i] : (double)NAN; }
 static inline double es_list_get(es_list *l, double k) {
     uint32_t i;
     es_prop *p;

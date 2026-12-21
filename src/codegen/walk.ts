@@ -23,7 +23,7 @@ export function readsOf(stmts: readonly Stmt[], out: Set<number>): void {
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
             // The receiver IS read: the bit is at an offset from its base.
             case 'svc': place(e.base); break;
-            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'bop': partsOf(e).forEach(expr); break;
+            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'cast': case 'bop': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': for (const a of e.args) expr(a); break;
             case 'index': place(e.arr); expr(e.index); break;
             case 'len': place(e.arr); break;
@@ -84,7 +84,7 @@ export function stringsOf(module: EirModule, systems: readonly EirSystem[]): str
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
-            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'bop': partsOf(e).forEach(expr); break;
+            case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'cast': case 'bop': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': for (const a of e.args) expr(a); break;
             case 'index': expr(e.index); break;
             case 'object': for (const [, v] of e.fields) expr(v); break;

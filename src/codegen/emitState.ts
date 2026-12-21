@@ -272,7 +272,7 @@ export abstract class EmitterState {
             case 'const': case 'text': case 'str': case 'len': return true;
             case 'read': return e.place.p === 'local' && e.type.k !== 'struct';
             case 'nil': case 'state': return true;
-            case 'neg': case 'not': case 'as': case 'isnil': return this.stable(e.v);
+            case 'neg': case 'not': case 'as': case 'isnil': case 'cast': return this.stable(e.v);
             // Thrown before what follows is evaluated, where it may be.
             case 'needs': return !this.mayBeUndefined(e.v) && this.stable(e.v);
             case 'nileq': return this.stable(e.l) && this.stable(e.r);
