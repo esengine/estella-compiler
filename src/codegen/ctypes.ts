@@ -5,7 +5,7 @@
  * @brief   EIR names and types as C: identifiers, declarations, the runtime helpers each operation is.
  */
 
-import { cyclicShapes, isRef, collKind, type ArrayElem, type BitOp, type EirFn, type EirType, type LeafEnc, type ListOp, type Local, type MathFn, type StructDef } from '../eir';
+import { cyclicShapes, isRef, collKind, nativeElem, type ArrayElem, type BitOp, type EirFn, type EirType, type LeafEnc, type ListOp, type Local, type MathFn, type StructDef } from '../eir';
 
 export { isRef };
 
@@ -62,7 +62,7 @@ export function cType(t: EirType): string {
         case 'struct': case 'obj': return `${structC(t.name)} *`;
         case 'void': return 'void';
         case 'string': return 'es_str *';
-        case 'list': return t.elem.k === 'obj' ? 'es_olist *' : t.elem.k === 'string' ? 'es_slist *' : 'es_list *';
+        case 'list': return `${listC(t)} *`;
         case 'set': case 'map': return `${collC(t)} *`;
         case 'buf': return 'es_buf *';
         case 'mix': return 'es_any ';
@@ -82,6 +82,11 @@ function repr(t: EirType): Repr {
 /** The array operations that change the array they are given. */
 export const MUTATES: ReadonlySet<ListOp> = new Set<ListOp>(['set', 'setLength', 'push', 'pop', 'fill']);
 
+/** An array's C type: of numbers, of objects, of strings, or of anything else, boxed. */
+export function listC(t: EirType & { k: 'list' }): string {
+    return !nativeElem(t.elem) ? 'es_alist' : t.elem.k === 'obj' ? 'es_olist' : t.elem.k === 'string' ? 'es_slist' : 'es_list';
+}
+
 /** A Set's or a Map's C type: by its key (`n` a number, `s` a string) and a Map's value (`o` an object). */
 export function collC(t: EirType): string {
     if (t.k === 'set' || t.k === 'map') return `es_${t.k}_${collKind(t)}`;
@@ -93,16 +98,14 @@ export function refFns(t: EirType): { retain: string; release: string; made: str
     if (t.k === 'set' || t.k === 'map') { const c = collC(t); return { retain: `${c}_retain`, release: `${c}_release`, made: `${c}_release_made` }; }
     if (t.k === 'mix') return { retain: 'es_any_retain', release: 'es_any_release', made: 'es_any_release_made' };
     if (t.k === 'buf') return { retain: 'es_buf_retain', release: 'es_buf_release', made: 'es_buf_release_made' };
-    if (t.k === 'list' && t.elem.k === 'obj') return { retain: 'es_olist_retain', release: 'es_olist_release', made: 'es_olist_release_made' };
-    if (t.k === 'list' && t.elem.k === 'string') return { retain: 'es_slist_retain', release: 'es_slist_release', made: 'es_slist_release_made' };
     return t.k === 'list'
-        ? { retain: 'es_list_retain', release: 'es_list_release', made: 'es_list_release_made' }
+        ? { retain: `${listC(t)}_retain`, release: `${listC(t)}_release`, made: `${listC(t)}_release_made` }
         : { retain: 'es_retain', release: 'es_release', made: 'es_release_made' };
 }
 
 /** The array operations an array of objects has under its own name. */
 export function listFn(list: EirType, op: string): string {
-    return `${list.k === 'list' && list.elem.k === 'obj' ? 'es_olist' : list.k === 'list' && list.elem.k === 'string' ? 'es_slist' : 'es_list'}_${op}`;
+    return `${list.k === 'list' ? listC(list) : 'es_list'}_${op}`;
 }
 
 /** The C type of an object shape; a local or parameter holds a pointer to one. */
@@ -147,7 +150,7 @@ export function structTypedefs(defs: readonly StructDef[]): string[] {
             const refs = d.fields.filter(([, t]) => isRef(t));
             const drop = refs.length > 0 ? `es_drop_${d.name}` : 'NULL';
             // What may be in a cycle is traced (runtime/cycle.h), and let go of with it.
-            const node = (t: EirType): boolean => cyclic.size > 0 && (t.k === 'obj' || (t.k === 'list' && t.elem.k === 'obj') || (t.k === 'map' && (t.value.k === 'obj' || t.value.k === 'mix' || (t.value.k === 'list' && t.value.elem.k === 'obj'))));
+            const node = (t: EirType): boolean => cyclic.size > 0 && (t.k === 'obj' || t.k === 'set' || t.k === 'map' || (t.k === 'list' && listC(t) !== 'es_list' && listC(t) !== 'es_slist'));
             out.push(`struct ${T} {`, '    es_obj es_hdr;', ...fields, '};');
             if (refs.length > 0) {
                 out.push(`static void es_drop_${d.name}(void *es_p, int es_m) {`, `    ${T} *es_o = (${T} *)es_p;`, ...(cyclic.size > 0 ? [] : ['    (void)es_m;']),

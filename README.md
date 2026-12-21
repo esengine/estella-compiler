@@ -97,9 +97,11 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   a key that is not an index (`a[-1]`, `a[1.5]`) is kept beside the elements
   as JS keeps it, and a compound write (`a[f()] += 1`) takes its array and
   key once. Undefined (a hole, a missing key, `pop` of an empty array) reads
-  as NaN; storing a value that may be one, writing at a key that may be NaN,
-  `includes` of a value that may be one, an end that may be one, and a length
-  JS would throw at are refused. One difference: a write far past the end
+  as NaN; writing at a key that may be NaN, an end that may be one, and a length
+  JS would throw at are refused. An element that may not be there is stored, or
+  looked for, where TypeScript says it is: where it is not that throws a TypeError
+  (`ModuleLowering.guarded`), as JS would put undefined among the numbers. Another
+  difference: a write far past the end
   allocates every element in between, where JS keeps the array sparse. A
   caller outside C makes one with `es_list_alloc`/`es_list_data` and lets go
   of one with `es_list_drop`; a parallel loop takes no array;
@@ -138,7 +140,8 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   here, read and written by functions; each is given its first
   value before the first call that needs one. `es_module_end()` puts them back
   and lets go of what they held. One that code run as the module loads may touch
-  is refused. In a wasm build they are apart from the JS module's, so the
+  too is refused, unless nothing anywhere writes it or anything it holds
+  (`moduleNames.ts` unchanging): a table of constants. In a wasm build they are apart from the JS module's, so the
   functions reaching a variable are compiled all together or not at all;
 - **Classes** without `extends` or type parameters: fields, initializers, a
   constructor (its parameters that are fields too), methods, static methods,
@@ -153,9 +156,14 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   the same object however narrowly it is typed. A value of several kinds is eight
   bytes, a number held as itself (`runtime/any.h`). TypeScript is trusted about
   which one a value is: where a call has since put another there, reading it as an
-  array, a string or an object throws a TypeError, and as a number is NaN. Not yet:
-  arrays of values of several kinds (`(number | string)[]`), two kinds of array in
-  one value that only their elements tell apart, `x as Box` with no test before it;
+  array, a string or an object throws a TypeError, and as a number is NaN.
+  A field two of the types have under one name is one place, whatever objects each
+  keeps there. Not yet: a value of two shapes nothing but their methods tells apart,
+  `x as Box` with no test before it;
+- **Collections of anything**: `number[][]`, `boolean[]`, `(number | null)[]`,
+  `Map<string, Set<P>>`, a Map keyed by objects or by several kinds. An array holds
+  numbers, strings and objects as they are and anything else boxed, in eight bytes
+  (`runtime/any.h`), and a Map its keys and values alike;
 - **`switch`**, falling through included, of numbers, strings and `typeof`;
 - **Spreads**: `{ ...o, x: 1 }`, `...(c ? { a } : {})`, `[...xs, 1]`, `xs.push(...ys)`;
 - **Objects used as tables**: `Record<string, number>`, `{ [id: number]: P }`:
@@ -163,8 +171,7 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   `entries` and `hasOwn`, listed as JS lists an object's keys: the array indices
   by size, then the rest as they were added. A Map (`runtime/collection.h`) that
   crosses to JS as a plain object. It has its own keys alone: `t['toString']`,
-  where none was put, is undefined, not `Object.prototype`'s. Not yet: a table or
-  a Map of tables, Maps or Sets;
+  where none was put, is undefined, not `Object.prototype`'s.
 - **Sets and Maps** made of another, an array or `[k, v]` pairs; `keys()`,
   `values()` and `entries()` in a `for...of`, a spread or `Array.from`;
 - **More of arrays**: `join`, `concat`, `reverse`, `splice`, `shift`, `unshift`,
@@ -206,7 +213,6 @@ open, so where an operand calls a function that may write an array, an object
 or the module's state, the operands before it are held in temps first; a
 string is made only where JS makes it, never in a branch not taken.
 
-Not yet: arrays of arrays.
 
 What the range analysis proves (`src/facts.ts`) the C uses first, and how each
 number is computed is one decision (`src/reprs.ts`): a bitwise result is an
@@ -323,6 +329,7 @@ pnpm typecheck
 - `closures.test.ts`, `cycles.test.ts` — functions as values, and values that hold each other with nothing left alive, the three ways;
 - `tuples.test.ts`, `bufs.test.ts` — tuples and patterns, and typed arrays held by reference, the three ways;
 - `classes.test.ts` — module variables and classes through a sequence of calls, the three ways;
+- `nested.test.ts` — collections of anything, the three ways; `constants.test.ts` — which module constants code run as the module loads may read too;
 - `tables.test.ts`, `lib.test.ts` — objects used as tables, spreads, and the methods written in the language, the three ways and beside JS's own;
 - `unions.test.ts` — unions, `switch` and spreads, the three ways;
 - `nil.test.ts` — undefined and null in every kind of value, the three ways;

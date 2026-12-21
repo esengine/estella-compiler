@@ -176,7 +176,7 @@ export function isKind(v: unknown, kinds: readonly MixKind[]): boolean {
         case 'object':
             if (v === null) return false;
             if (ArrayBuffer.isView(v)) return kinds.includes('buf');
-            return Array.isArray(v) && kinds.some((k) => k === 'list' || k === 'olist' || k === 'slist') || (!Array.isArray(v) && kinds.includes('obj'));
+            return Array.isArray(v) && kinds.some((k) => k === 'list' || k === 'olist' || k === 'slist' || k === 'alist') || (!Array.isArray(v) && kinds.includes('obj'));
         default: return false;
     }
 }

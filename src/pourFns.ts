@@ -8,7 +8,7 @@
  *          read in the order an object lists its keys, and a list by index: its holes are undefined, which an array of
  *          numbers cannot hold and throws for.
  */
-import { BOOL, F64, VOID, withNil, type EirFn, type EirType, type Expr, type Local, type Stmt } from './eir';
+import { BOOL, F64, heldElem, VOID, type EirFn, type EirType, type Expr, type Local, type Stmt } from './eir';
 
 /** Which part of each entry is taken: a list's and a Set's elements are their `keys`. */
 export type Taken = 'keys' | 'values' | 'entries';
@@ -38,8 +38,7 @@ export function pourFn(name: string, from: EirType, taken: Taken, into: EirType)
     const value = (): Expr => at('valueAt', (from as { value: EirType }).value);
     const one = (): Expr => {
         if (from.k !== 'list') return taken === 'values' ? value() : key();
-        if (from.elem.k !== 'f64') return { e: 'lop', op: 'get', args: [src, i], type: from.elem };
-        return { e: 'needs', v: { e: 'lop', op: 'get', args: [src, i], type: withNil(F64, 1) }, name: 'element', type: F64 };
+        return heldElem(src, i);
     };
     const put = ((): Expr => {
         if (into.k === 'map') return { e: 'cop', op: 'set', args: [to, key(), value()], type: VOID };

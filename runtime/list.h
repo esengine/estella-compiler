@@ -115,6 +115,11 @@ static inline double es_list_get(es_list *l, double k) {
     p = es_list_prop(l, k);
     return p ? p->value : (double)NAN;
 }
+/* The same of a whole number k, an index wherever it is one of the elements'. */
+static inline double es_list_geti(es_list *l, int64_t k) {
+    if ((uint64_t)k < l->len) { double v = l->data[k]; return es_is_hole(v) ? (double)NAN : v; }
+    return es_list_get(l, (double)k);
+}
 static inline double es_list_length(es_list *l) { return (double)l->len; }
 
 /* a[k] and pop where undefined is told from NaN: a hole or a missing key as undefined itself (nil.h). */
@@ -127,6 +132,10 @@ static inline double es_list_get_nil(es_list *l, double k) {
     }
     p = es_list_prop(l, k);
     return p ? p->value : ES_NUM_UNDEF;
+}
+static inline double es_list_geti_nil(es_list *l, int64_t k) {
+    if ((uint64_t)k < l->len) { double v = l->data[k]; return es_is_hole(v) ? ES_NUM_UNDEF : v; }
+    return es_list_get_nil(l, (double)k);
 }
 
 /* a[k] = v: past the end leaves holes; a key not an index is kept beside. The caller's k is never NaN. */

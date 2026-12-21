@@ -13,9 +13,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     CFLAGS, compilerFlags, callFn, emitModuleC, findHostCC, openmpFlags,
-    KIND, collKind, typeName, withNil, type ArrayElem, type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
+    KIND, collKind, nativeElem, typeName, withNil, type ArrayElem, type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
 } from '../src/index';
-import { refPartsOf } from '../src/codegen/refParts';
+import { EirColl } from '../src/interp';
+import { crossing } from '../src/codegen/refParts';
+import { cType, collC } from '../src/codegen/ctypes';
+
+const nameOf = (kind: string): string => `es_${kind.length === 1 ? 'set' : 'map'}_${kind}`;
+
+/** What the interpreter holds a Set or a Map as, for the ones JS does, at any depth: each once. */
+function forEir<T>(v: T, seen = new Map<unknown, unknown>()): T {
+    if (typeof v !== 'object' || v === null || ArrayBuffer.isView(v)) return v;
+    const known = seen.get(v);
+    if (known) return known as T;
+    if (v instanceof Set || v instanceof Map) {
+        const c = new EirColl();
+        seen.set(v, c);
+        v.forEach((x: unknown, k: unknown) => { c.put(forEir(k, seen), v instanceof Map ? forEir(x, seen) : undefined); });
+        return c as T;
+    }
+    seen.set(v, v);
+    for (const [k, x] of Object.entries(v)) (v as Record<string, unknown>)[k] = forEir(x, seen);
+    return v;
+}
 
 /** The element types by their number in the runtime (runtime/buf.h). */
 const KINDS: readonly ArrayElem[] = ['f64', 'f32', 'i32', 'u32', 'i16', 'u16', 'i8', 'u8', 'u8c'];
@@ -55,7 +75,7 @@ export interface DifferentialResult {
 }
 
 /** What the harness's C needs of the runtime. */
-export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean; state: boolean; bufs: boolean; cycles: boolean; mixes: boolean }
+export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean; state: boolean; bufs: boolean; cycles: boolean; mixes: boolean; anyLists: boolean }
 
 /** How a module's calls are drawn and shown: inputs from a seed, answers as text. */
 export interface Codec {
@@ -122,15 +142,21 @@ export function codec(
                 return Object.fromEntries(m.fields.flatMap((n) => {
                     if (n in m.tags) return [[n, m.tags[n]!]];
                     if (m.optional.includes(n) && next() < 0.4) return [];
-                    return [[n, value(def.fields.find(([x]) => x === n)![1])]];
+                    return [[n, value(m.types?.[n] ?? def.fields.find(([x]) => x === n)![1])]];
                 })) as FnObject;
             };
             const value = (ft: EirType): unknown => { const z = nothing(ft); return z !== NOTHING ? z : ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5
-                : ft.k === 'map' ? tableOf(ft) : ft.k === 'mix' ? value(ft.of[Math.floor(next() * ft.of.length)]!) : ft.k === 'buf' ? buf(ft.elem) : ft.k === 'obj' ? held(ft) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number(); };
+                : ft.k === 'set' || (ft.k === 'map' && !ft.table) ? collOf(ft) : ft.k === 'map' ? tableOf(ft) : ft.k === 'mix' ? value(ft.of[Math.floor(next() * ft.of.length)]!) : ft.k === 'buf' ? buf(ft.elem) : ft.k === 'obj' ? held(ft) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number(); };
             const object = (t: EirType): FnObject => (lowered.structs.get((t as { name: string }).name)!.family ? ofFamily(lowered.structs.get((t as { name: string }).name)!) : plainObject(t));
             const plainObject = (t: EirType): FnObject => real(t, Object.fromEntries(lowered.structs.get((t as { name: string }).name)!
                 .fields.map(([n, ft]) => { const z = nothing(ft); return [n, z !== NOTHING ? z : ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5
-                    : ft.k === 'mix' || ft.k === 'map' ? value(ft) : ft.k === 'buf' ? buf(ft.elem) : ft.k === 'obj' ? (next() < 0.1 ? undefined : held(ft)) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number()]; })));
+                    : ft.k === 'mix' || ft.k === 'map' || ft.k === 'set' ? value(ft) : ft.k === 'buf' ? buf(ft.elem) : ft.k === 'obj' ? (next() < 0.1 ? undefined : held(ft)) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number()]; })));
+            /** A Set or a Map of up to 5 entries. */
+            const collOf = (t: EirType & { k: 'set' | 'map' }): unknown => {
+                const n = Math.floor(next() * 6);
+                if (t.k === 'set') return new Set(Array.from({ length: n }, () => value(t.key)));
+                return new Map(Array.from({ length: n }, () => [value(t.key), value(t.value)] as const));
+            };
             /** A plain object of up to 5 entries, among them array indices, which JS lists first. */
             const tableOf = (t: EirType & { k: 'map' }): FnObject => {
                 const KEYS = t.key.k === 'f64' ? ['0', '7', '3', '-1', '1.5', '4294967295', '12'] : ['a', 'b', '10', '9', '01', '', 'é', 'abc', '4294967294', '-1', 'x y'];
@@ -143,10 +169,12 @@ export function codec(
                 const n = Math.floor(next() * 9);
                 for (let i = 0; i < n; i++) {
                     const r = next();
-                    if (r < 0.12) xs.length = i + 1;
+                    // A hole in one that holds no undefined throws where it is read, which JS does later.
+                    if (r < 0.12 && nativeElem(t.elem)) xs.length = i + 1;
                     else if (t.elem.k === 'obj') xs[i] = r < 0.17 ? undefined : held(t.elem);
                     else if (t.elem.k === 'string') xs[i] = r < 0.17 ? undefined : text();
-                    else xs[i] = number();
+                    else if (t.elem.k === 'f64' && !t.elem.nil) xs[i] = number();
+                    else xs[i] = value(t.elem) as number;
                 }
                 return xs;
             };
@@ -169,7 +197,7 @@ export function codec(
                 if (t.k === 'bool') return next() < 0.5;
                 if (t.k === 'string') return text();
                 if (t.k === 'obj') return (next() < 0.1 ? undefined : held(t)) as unknown as FnArg;
-                if (t.k === 'list' && t.elem.k !== 'f64') return listOf(t) as FnObject[];
+                if (t.k === 'list' && (t.elem.k !== 'f64' || t.elem.nil)) return listOf(t) as FnObject[];
                 if (t.k === 'list') {
                     // Up to 8 numbers, now and then a hole among them.
                     const xs = Array.from({ length: Math.floor(next() * 9) }, number);
@@ -178,7 +206,7 @@ export function codec(
                 }
                 if (t.k === 'struct') return object(t);
                 if (t.k === 'buf') return buf(t.elem) as unknown as FnArg;
-                if (t.k === 'mix' || t.k === 'map') return value(t) as FnArg;
+                if (t.k === 'mix' || t.k === 'map' || t.k === 'set') return value(t) as FnArg;
                 if (t.k === 'array') return new CTORS[t.elem]!(Array.from({ length: Math.floor(next() * 9) }, number));
                 return number();
             });
@@ -208,11 +236,11 @@ export function codec(
     /** The one of a mix's types `v` is of. */
     function typeIn(v: unknown, t: EirType & { k: 'mix' }): EirType {
         return t.of.find((x) => (typeof v === 'number' ? x.k === 'f64' : typeof v === 'boolean' ? x.k === 'bool' : typeof v === 'string' ? x.k === 'string'
-            : ArrayBuffer.isView(v) ? x.k === 'buf' : Array.isArray(v) ? (x.k === 'list' && v.every((y: unknown) => y === undefined || typeIn(y, { k: 'mix', of: [x.elem] }) !== undefined)) || (x.k === 'obj' && lowered.structs.get(x.name)!.tuple) : x.k === 'obj'))!;
+            : ArrayBuffer.isView(v) ? x.k === 'buf' : Array.isArray(v) ? (x.k === 'list' && (!nativeElem(x.elem) || v.every((y: unknown) => y === undefined || typeIn(y, { k: 'mix', of: [x.elem] }) !== undefined))) || (x.k === 'obj' && lowered.structs.get(x.name)!.tuple) : x.k === 'obj'))!;
     }
 
     /** Whether `t` holds objects by reference: a call taking one carries its objects in a table. */
-    const holdsObjects = (t: EirType): boolean => t.k === 'obj' || t.k === 'mix' || t.k === 'map' || (t.k === 'list' && t.elem.k === 'obj');
+    const holdsObjects = (t: EirType): boolean => t.k === 'obj' || t.k === 'mix' || t.k === 'map' || t.k === 'set' || (t.k === 'list' && (t.elem.k === 'obj' || !nativeElem(t.elem)));
 
     /**
      * A call as the harness reads it: the values, an array as its length then its elements. Objects held
@@ -227,7 +255,7 @@ export function codec(
         const table = new Map<FnObject, number>();
         const shapes: string[] = [];
         const arrays = new Map<unknown[], number>();
-        const arrayTypes: (EirType & { k: 'list' | 'buf' | 'map' })[] = [];
+        const arrayTypes: (EirType & { k: 'list' | 'buf' | 'map' | 'set' })[] = [];
         const kinds = [...lowered.structs.values()].filter((d) => d.boxed).map((d) => d.name);
         const any = (v: unknown, t: EirType & { k: 'mix' }): string => {
             if (v === undefined) return 'mU';
@@ -245,7 +273,7 @@ export function codec(
         const entry = (v: unknown, t: EirType): string => {
             if (t.k === 'mix') return any(v, t);
             if (v === undefined || v === null) return v === undefined ? 'mU' : 'mL';
-            return t.k === 'obj' ? `mO${ref(v, t)}` : t.k === 'list' || t.k === 'buf' ? `mA${array(v as unknown[], t)}` : any(v, { k: 'mix', of: [t] });
+            return t.k === 'obj' ? `mO${ref(v, t)}` : t.k === 'list' || t.k === 'buf' || t.k === 'map' || t.k === 'set' ? `mA${array(v as unknown[], t)}` : any(v, { k: 'mix', of: [t] });
         };
         const ref = (o: unknown, t: EirType): string => {
             if (o === undefined) return 'u';
@@ -255,22 +283,26 @@ export function codec(
                 k = table.size;
                 table.set(o as FnObject, k);
                 shapes.push((t as { name: string }).name);
-                for (const [n, ft] of lowered.structs.get((t as { name: string }).name)!.fields) {
+                const def = lowered.structs.get((t as { name: string }).name)!;
+                for (const [n, ft] of def.fields) {
                     const v = (o as FnObject)[n] as unknown;
+                    const own = def.family?.[kindOf(o as FnObject, def)]?.types?.[n];
+                    if (own) { entry(v, own); continue; }
                     if (ft.k === 'obj') ref(v, ft);
                     if (ft.k === 'mix') any(v, ft);
-                    if ((ft.k === 'list' || ft.k === 'buf' || ft.k === 'map') && v !== undefined && v !== null) array(v as unknown[], ft);
+                    if ((ft.k === 'list' || ft.k === 'buf' || ft.k === 'map' || ft.k === 'set') && v !== undefined && v !== null) array(v as unknown[], ft);
                 }
             }
             return String(k);
         };
-        const array = (xs: unknown[], t: EirType & { k: 'list' | 'buf' | 'map' }): string => {
+        const array = (xs: unknown[], t: EirType & { k: 'list' | 'buf' | 'map' | 'set' }): string => {
             let k = arrays.get(xs);
             if (k === undefined) {
                 k = arrays.size;
                 arrays.set(xs, k);
                 arrayTypes.push(t);
-                if (t.k === 'map') for (const v of Object.values(xs)) entry(v, t.value);
+                if (t.k === 'map' || t.k === 'set') for (const [n, v] of entriesOf(xs, t)) { if (t.k === 'set' || !t.table) entry(n, t.key); if (t.k === 'map') entry(v, t.value); }
+                if (t.k === 'list' && !nativeElem(t.elem)) for (const v of xs) entry(v, t.elem);
                 if (t.k === 'list' && t.elem.k === 'obj') for (let j = 0; j < xs.length; j++) if (j in xs) ref(xs[j], t.elem);
             }
             return String(k);
@@ -278,9 +310,10 @@ export function codec(
         const toks = args.map((a, i) => {
             const t = f.params[i]!.type;
             if (t.k === 'mix') return any(a, t);
-            if (t.k === 'map') return a === undefined ? 'q,u' : a === null ? 'q,n' : `q,${array(a as unknown as unknown[], t)}`;
+            if (t.k === 'map' || t.k === 'set') return a === undefined ? 'q,u' : a === null ? 'q,n' : `q,${array(a as unknown as unknown[], t)}`;
             if (t.k !== 'obj' && (a === undefined || a === null)) return nilToken(a, t);
             if (t.k === 'obj') return `p,${ref(a, t)}`;
+            if (t.k === 'list' && !nativeElem(t.elem)) return `q,${array(a as unknown as unknown[], t)}`;
             if (t.k === 'list' && t.elem.k === 'obj') {
                 const xs = a as unknown as unknown[];
                 return ['L', xs.length, ...Array.from({ length: xs.length }, (_, j) => (j in xs ? ref(xs[j], t.elem) : 'h'))].join(',');
@@ -294,12 +327,14 @@ export function codec(
             return [kinds.indexOf(def.name), def.fields.length, ...def.fields.map(([n, ft]) => {
                 const v = o[n] as unknown;
                 if (n === KIND) return hexOf(kindOf(o, def));
+                const own = def.family?.[kindOf(o, def)]?.types?.[n];
+                if (own) return entry(v, own);
                 if (ft.k === 'mix') return any(v, ft);
                 if (ft.k === 'bool') return v === undefined ? 'U' : v === null ? 'L' : v ? 'Y' : 'N';
                 if (ft.k !== 'string' && ft.k !== 'f64' && v === null) return 'n';
-                if ((ft.k === 'list' || ft.k === 'buf' || ft.k === 'map') && v === undefined) return 'u';
+                if ((ft.k === 'list' || ft.k === 'buf' || ft.k === 'map' || ft.k === 'set') && v === undefined) return 'u';
                 if (ft.k === 'obj') return v === undefined ? 'u' : `o${ref(v, ft)}`;
-                if (ft.k === 'list' || ft.k === 'buf' || ft.k === 'map') return `l${array(v as unknown[], ft)}`;
+                if (ft.k === 'list' || ft.k === 'buf' || ft.k === 'map' || ft.k === 'set') return `l${array(v as unknown[], ft)}`;
                 // A string by its code units, each in hex: t41.42 is "AB", t alone is "".
                 if (ft.k === 'string') return unitsOf(v);
                 return hexOf(v as number);
@@ -308,17 +343,29 @@ export function codec(
         // An array: n of numbers or o of objects, its length, each element (h a hole, u undefined).
         const lists = [...arrays.keys()].flatMap((xs, k) => {
             const t = arrayTypes[k]!;
-            if (t.k === 'map') return [String.fromCharCode(65 + tableKinds().indexOf(collKind(t))), Object.keys(xs).length, ...Object.entries(xs).flatMap(([n, v]) => [t.key.k === 'f64' ? hexOf(Number(n)) : unitsOf(n), entry(v, t.value)])];
+            if (t.k === 'map' || t.k === 'set') {
+                const all = entriesOf(xs, t);
+                return [String.fromCharCode(65 + tableKinds().indexOf(collKind(t))), all.length, ...all.flatMap(([n, v]) => [entry(n, t.key), t.k === 'map' ? entry(v, t.value) : 'mU'])];
+            }
             if (t.k === 'buf') return [String(KINDS.indexOf(t.elem)), xs.length, ...Array.from(xs as ArrayLike<number>, hexOf)];
+            if (!nativeElem(t.elem)) return ['a', xs.length, ...Array.from({ length: xs.length }, (_, j) => (j in xs ? entry(xs[j], t.elem) : 'h'))];
             return [t.elem.k === 'obj' ? 'o' : t.elem.k === 'string' ? 's' : 'n', xs.length, ...Array.from({ length: xs.length }, (_, j) => (!(j in xs) ? 'h'
                 : t.elem.k === 'obj' ? ref(xs[j], t.elem) : t.elem.k === 'string' ? unitsOf(xs[j]) : hexOf(xs[j] as number)))];
         });
         return [...toks, ['T', table.size, ...objects].join(','), ['A', arrays.size, ...lists].join(',')].join(' ');
     }
 
-    /** The kinds of table the module holds, by which the harness names one: 'A' the first. */
+    /** The kinds of Set, Map and table that cross, by which the harness names one: 'A' the first. */
     function tableKinds(): string[] {
-        return refPartsOf([...lowered.fns.values()], [...lowered.structs.values()].filter((d) => d.boxed)).tables as string[];
+        return crossing(lowered.exports.map((n) => lowered.fns.get(n)!), lowered.structs);
+    }
+
+    /** The entries of a Set, a Map or a table, as JS holds one or as the interpreter does, a Set's its elements. */
+    function entriesOf(c: unknown, t: EirType & { k: 'set' | 'map' }): (readonly [unknown, unknown])[] {
+        if (c instanceof EirColl) return c.keys.flatMap((k, i) => (c.live[i] ? [[k, c.values[i]] as const] : []));
+        if (c instanceof Set) return [...c].map((k) => [k, undefined] as const);
+        if (c instanceof Map) return [...c];
+        return Object.entries(c as object).map(([k, v]) => [t.key.k === 'f64' ? Number(k) : k, v] as const);
     }
 
     /** A string as the harness reads it: t and its code units in hex, dot apart (t41.42 is "AB"), u undefined. */
@@ -384,7 +431,7 @@ export function codec(
             if (t.k === 'struct') return `{${flat(v as FnObject, t).map((x) => (x === undefined || x === null ? bits(x) : bits(Number(x)))).join(',')}}`;
             if (t.k === 'mix') return v === undefined ? 'U' : v === null ? 'L' : typed(v, typeIn(v, t));
             // A field its own type has none of.
-            if (v === undefined && (t.k === 'list' || t.k === 'buf' || t.k === 'map')) return 'u';
+            if (v === undefined && (t.k === 'list' || t.k === 'buf' || t.k === 'map' || t.k === 'set')) return 'u';
             if (v === undefined && (t.k === 'f64' || t.k === 'bool')) return 'U';
             if (v === null) return t.k === 'f64' || t.k === 'bool' ? 'L' : 'n';
             if (v === undefined && t.nil) return t.k === 'f64' || t.k === 'bool' ? 'U' : 'u';
@@ -395,7 +442,7 @@ export function codec(
                 if (k !== undefined) return `#${k}`;
                 seen.set(o, seen.size);
                 const at = seen.size - 1;
-                return `#${at}{${lowered.structs.get(t.name)!.fields.filter(([n]) => n !== KIND).map(([n, ft]) => (ft.k === 'mix' || ft.k === 'obj' || ft.k === 'list' || ft.k === 'buf' || ft.k === 'map' ? typed(o[n], ft)
+                return `#${at}{${lowered.structs.get(t.name)!.fields.filter(([n]) => n !== KIND).map(([n, ft]) => (ft.k === 'mix' || ft.k === 'obj' || ft.k === 'list' || ft.k === 'buf' || ft.k === 'map' || ft.k === 'set' ? typed(o[n], ft)
                     : ft.k === 'string' || o[n] === undefined || (o[n] as unknown) === null ? typed(o[n], ft) : bits(Number(o[n])))).join(',')}}`;
             }
             if (t.k === 'list') {
@@ -404,18 +451,18 @@ export function codec(
                 seenLists.set(v, seenLists.size);
                 const at = seenLists.size - 1;
                 const xs = v as unknown as Record<string, unknown> & unknown[];
-                const one = (x: unknown): string => (t.elem.k === 'obj' ? typed(x, t.elem) : t.elem.k === 'string' ? typed(x, t.elem) : bits(x as number));
+                const one = (x: unknown): string => (t.elem.k === 'f64' ? bits(x as number) : typed(x, t.elem));
                 const elems = Array.from({ length: xs.length }, (_, i) => (i in xs ? one(xs[i]) : 'h'));
                 const props = Object.keys(xs).filter((k) => !(String(Number(k) >>> 0) === k && Number(k) < 4294967295))
                     .map((k) => `${bits(Number(k))}:${one(xs[k])}`);
                 return `@${at}[${elems.join(',')}${props.length > 0 ? `|${props.join(',')}` : ''}]`;
             }
-            if (t.k === 'map') {
+            if (t.k === 'map' || t.k === 'set') {
                 const k = seenLists.get(v);
                 if (k !== undefined) return `@${k}`;
                 seenLists.set(v, seenLists.size);
                 const at = seenLists.size - 1;
-                return `@${at}{${Object.entries(v as object).map(([n, x]) => `${t.key.k === 'f64' ? bits(Number(n)) : shown(n)}=${typed(x, t.value)}`).join(',')}}`;
+                return `@${at}{${entriesOf(v, t).map(([n, x]) => `${t.key.k === 'f64' ? bits(n as number) : typed(n, t.key)}=${t.k === 'map' ? typed(x, t.value) : ''}`).join(',')}}`;
             }
             if (t.k === 'buf') {
                 const k = seenLists.get(v);
@@ -429,7 +476,7 @@ export function codec(
             return shown(v as never);
         };
         const head = result === 'throw' ? 'throw' : typed(result, f.ret);
-        const after = f.params.flatMap((p, i) => (['list', 'struct', 'array', 'buf', 'obj', 'mix', 'map'].includes(p.type.k) ? [typed(args[i], p.type)] : []));
+        const after = f.params.flatMap((p, i) => (['list', 'struct', 'array', 'buf', 'obj', 'mix', 'map', 'set'].includes(p.type.k) ? [typed(args[i], p.type)] : []));
         return [head, ...after].join(' ');
     }
 
@@ -450,15 +497,21 @@ export function codec(
         const crossing = new Set<string>();
         const mixes = new Map<string, EirType & { k: 'mix' }>();
         const mixName = (t: EirType): string => `showany_${[...mixes.keys()].indexOf(typeName(withNil(t, 0)))}`;
-        const tables = new Map<string, EirType & { k: 'map' }>();
+        const tables = new Map<string, EirType & { k: 'map' | 'set' }>();
+        const alists = new Map<string, EirType & { k: 'list' }>();
+        const alistName = (t: EirType): string => `showalist_${[...alists.keys()].indexOf(typeName(withNil(t, 0)))}`;
         const tableName = (t: EirType): string => `showtable_${[...tables.keys()].indexOf(typeName(withNil(t, 0)))}`;
         /** The statement that shows `v` of type `t`. */
-        const showOf = (t: EirType, v: string): string => (t.k === 'mix' ? `${mixName(t)}(${v});` : t.k === 'map' ? `${tableName(t)}(${v});` : t.k === 'obj' ? `show_${t.name}((es_s_${t.name} *)${v});`
+        const showOf = (t: EirType, v: string): string => (t.k === 'mix' ? `${mixName(t)}(${v});` : t.k === 'map' || t.k === 'set' ? `${tableName(t)}(${v});` : t.k === 'obj' ? `show_${t.name}((es_s_${t.name} *)${v});`
             : t.k === 'string' ? `showstr(${v});` : t.k === 'buf' ? `showbuf(${KINDS.indexOf(t.elem)}, ${v});` : t.k === 'bool' ? `if (${v} > 1) showflag(${v}); else printf("%d", ${v});`
-                : t.k === 'list' ? (t.elem.k === 'obj' ? `showl_${t.elem.name}(${v});` : t.elem.k === 'string' ? `showslist(${v});` : `showlist(${v});`) : `hex(${v});`);
+                : t.k === 'list' ? (!nativeElem(t.elem) ? `${alistName(t)}(${v});` : t.elem.k === 'obj' ? `showl_${t.elem.name}(${v});` : t.elem.k === 'string' ? `showslist(${v});` : `showlist(${v});`) : `hex(${v});`);
+        /** The same of `v`, an es_any that holds a `t`. */
+        const showBoxed = (t: EirType, v: string): string => `{ ${t.k === 'mix' ? `es_any x = ${v}; ${showOf(t, 'x')}` : t.k === 'f64' ? `hex(es_any_to_num(${v}));` : t.k === 'bool' ? `int x = es_any_to_bool(${v}); ${showOf(t, 'x')}`
+            : t.k === 'string' ? `showstr(es_any_to_str(${v}));` : showOf(t, `(${cType(t)})es_any_to_ref(${v})`)} }`;
         const cross = (t: EirType): void => {
             if (t.k === 'list') cross(t.elem);
-            if (t.k === 'map' && !tables.has(typeName(withNil(t, 0)))) { tables.set(typeName(withNil(t, 0)), t); cross(t.value); }
+            if (t.k === 'list' && !nativeElem(t.elem) && !alists.has(typeName(withNil(t, 0)))) alists.set(typeName(withNil(t, 0)), t);
+            if ((t.k === 'map' || t.k === 'set') && !tables.has(typeName(withNil(t, 0)))) { tables.set(typeName(withNil(t, 0)), t); cross(t.key); if (t.k === 'map') cross(t.value); }
             if (t.k === 'mix' && !mixes.has(typeName(withNil(t, 0)))) { mixes.set(typeName(withNil(t, 0)), t); t.of.forEach(cross); }
             if ((t.k !== 'obj' && t.k !== 'struct') || crossing.has(t.name)) return;
             crossing.add(t.name);
@@ -479,8 +532,13 @@ export function codec(
                     setup.push(`es_s_${p.type.name} *o${i} = (es_s_${p.type.name} *)objarg(${tok});`);
                     return `o${i}`;
                 }
-                if (p.type.k === 'map') {
-                    const T = `es_map_${collKind(p.type)}`;
+                if (p.type.k === 'list' && !nativeElem(p.type.elem)) {
+                    setup.push(`es_alist *l${i} = (es_alist *)(niltok(${tok}[2]) || niltok(${tok}[0]) ? niltok(${tok}[0]) ? niltok(${tok}[0]) : niltok(${tok}[2]) : arr[atoi(${tok} + 2)]);`);
+                    after.push(`printf(" "); ${alistName(p.type)}(l${i});`);
+                    return `l${i}`;
+                }
+                if (p.type.k === 'map' || p.type.k === 'set') {
+                    const T = collC(p.type);
                     setup.push(`${T} *l${i} = (${T} *)(niltok(${tok}[2]) ? niltok(${tok}[2]) : arr[atoi(${tok} + 2)]);`);
                     after.push(`printf(" "); ${tableName(p.type)}(l${i});`);
                     return `l${i}`;
@@ -535,12 +593,13 @@ export function codec(
             const ret = f.ret;
             const [held, show] = ((): [string, string] => {
                 switch (ret.k) {
-                    case 'map': return [`es_map_${collKind(ret)} *r = ${call};`, `${tableName(ret)}(r); es_map_${collKind(ret)}_drop(r);`];
+                    case 'map': case 'set': return [`${collC(ret)} *r = ${call};`, `${tableName(ret)}(r); ${collC(ret)}_drop(r);`];
                     case 'mix': return [`es_any r = ${call};`, `${mixName(ret)}(r); es_any_release(r);`];
                     case 'buf': return [`es_buf *r = ${call};`, `showbuf(${KINDS.indexOf(ret.elem)}, r); es_buf_drop(r);`];
                     case 'bool': return [`int r = ${call};`, ret.nil ? 'printf("%s", r == 2 ? "U" : r == 3 ? "L" : r ? "1" : "0");' : 'printf("%d", r ? 1 : 0);'];
                     case 'void': return [`${call};`, 'printf("void");'];
                     case 'list':
+                        if (!nativeElem(ret.elem)) return [`es_alist *r = ${call};`, `${alistName(ret)}(r); es_alist_drop(r);`];
                         return ret.elem.k === 'obj'
                             ? [`es_olist *r = ${call};`, `showl_${ret.elem.name}(r); es_olist_drop(r);`]
                             : ret.elem.k === 'string' ? [`es_slist *r = ${call};`, 'showslist(r); es_slist_drop(r);']
@@ -742,13 +801,14 @@ ${tableKinds().map((K, i) => `    /* "n,key,value,..." into the table arr[at]. *
             char *q;
             memset(&e, 0, sizeof e);
             p = strchr(p + 1, ',');
-            ${K[0] === 's' ? 'e.p[0] = (es_obj *)(void *)units_of(p + 1);' : 'e.n[0] = d(p + 1);'}
+            ${K[0] === 's' ? 'e.p[0] = (es_obj *)(void *)units_of(p + 3);' : K[0] === 'm' ? 'e.u[0] = mkany(p + 2);' : K[0] === 'o' ? "e.p[0] = (es_obj *)(p[2] == 'U' ? niltok('u') : p[2] == 'L' ? niltok('n') : ob[atoi(p + 3)]);" : 'e.n[0] = d(p + 3);'}
             q = p = strchr(p + 1, ',');
             q += 2;
             { void *v = *q == 'U' ? niltok('u') : *q == 'L' ? niltok('n') : *q == 'O' ? ob[atoi(q + 1)] : *q == 'A' ? arr[atoi(q + 1)] : NULL; (void)v;
             ${K[1] === 'n' ? "e.n[1] = *q == 'U' ? ES_NUM_UNDEF : *q == 'L' ? ES_NUM_NULL : d(q + 1);" : K[1] === 'b' ? "e.b[2] = *q == 'U' ? 2 : *q == 'L' ? 3 : q[1] == '1';"
             : K[1] === 's' ? "e.p[sizeof(void *) == 8 ? 1 : 2] = (es_obj *)(void *)(*q == 'U' ? es_str_undefined() : *q == 'L' ? es_str_null() : units_of(q + 1));" : K[1] === 'm' ? 'e.u[1] = mkany(q);' : 'memcpy(e.at + 8, &v, sizeof v);'} }
-            es_map_${K}_put((es_map_${K} *)arr[at], e.at);
+            ${nameOf(K)}_put((${nameOf(K)} *)arr[at], e.at);
+            ${K[0] === 'm' ? 'es_any_release(e.u[0]);' : ''}
             ${K[0] === 's' ? 'es_str_drop((es_str *)(void *)e.p[0]);' : ''}${K[1] === 's' ? 'es_str_drop((es_str *)(void *)e.p[sizeof(void *) == 8 ? 1 : 2]);' : K[1] === 'm' ? 'es_any_release(e.u[1]);' : ''}
         }
     }
@@ -761,7 +821,7 @@ ${tableKinds().map((K, i) => `    /* "n,key,value,..." into the table arr[at]. *
             char kind = p[1];
             uint32_t n, k;
             (void)n;
-${tableKinds().map((_, i) => `            if (kind == '${String.fromCharCode(65 + i)}') { p = strchr(p + 1, ','); arr[narr] = es_map_${_}_make(); pend_tab[narr] = p; for (k = 0, n = (uint32_t)strtoul(p + 1, NULL, 10); k < 2u * n; k++) p = strchr(p + 1, ','); arrkind[narr++] = kind; p = strchr(p + 1, ','); continue; }\n`).join('')}            p = strchr(p + 1, ',');
+${tableKinds().map((_, i) => `            if (kind == '${String.fromCharCode(65 + i)}') { p = strchr(p + 1, ','); arr[narr] = ${nameOf(_)}_make(); pend_tab[narr] = p; for (k = 0, n = (uint32_t)strtoul(p + 1, NULL, 10); k < 2u * n; k++) p = strchr(p + 1, ','); arrkind[narr++] = kind; p = strchr(p + 1, ','); continue; }\n`).join('')}            p = strchr(p + 1, ',');
             n = (uint32_t)strtoul(p + 1, NULL, 10);
             arrkind[narr] = kind;
 ${refs.lists ? `            if (kind == 'n') {
@@ -783,6 +843,11 @@ ${refs.lists ? `            if (kind == 'n') {
                 for (k = 0; k < n; k++) { p = strchr(p + 1, ','); es_buf_put(kind - '0', l->data, k, d(p + 1)); }
                 arr[narr++] = l;
             }
+` : ''}${refs.anyLists ? `            if (kind == 'a') {
+                es_alist *l = es_alist_alloc(n);
+                for (k = 0; k < n; k++) { p = strchr(p + 1, ','); if (p[1] != 'h') { pend_any[npendany] = &es_alist_data(l)[k]; pend_text[npendany++] = p + 2; } }
+                arr[narr++] = l;
+            }
 ` : ''}${refs.stringLists ? `            if (kind == 's') {
                 es_slist *l = es_slist_alloc(n);
                 for (k = 0; k < n; k++) {
@@ -800,9 +865,10 @@ ${refs.lists ? `            if (kind == 'n') {
 ${refs.bufs ? `            else if (arrkind[pend_to[i]] >= '0' && arrkind[pend_to[i]] <= '8') es_obj_put_buf(o, (uint32_t)pend_field[i], (es_buf *)arr[pend_to[i]]);
 ` : ''}${refs.lists ? `${''}            else if (arrkind[pend_to[i]] == 'n') es_obj_put_list(o, (uint32_t)pend_field[i], (es_list *)arr[pend_to[i]]);
 ` : ''}${refs.objectLists ? `            else if (arrkind[pend_to[i]] == 'o') es_obj_put_olist(o, (uint32_t)pend_field[i], (es_olist *)arr[pend_to[i]]);
+` : ''}${refs.anyLists ? `            else if (arrkind[pend_to[i]] == 'a') es_obj_put_alist(o, (uint32_t)pend_field[i], (es_alist *)arr[pend_to[i]]);
 ` : ''}${refs.stringLists ? `            else if (arrkind[pend_to[i]] == 's') es_obj_put_slist(o, (uint32_t)pend_field[i], (es_slist *)arr[pend_to[i]]);
 ` : ''}        }
-${tableKinds().map((K, i) => `        for (i = 0; i < npend; i++) if (pend_kind[i] == 'l' && arrkind[pend_to[i]] == '${String.fromCharCode(65 + i)}') es_map_${K}_give(ob[pend_ob[i]], (uint32_t)pend_field[i], (es_map_${K} *)arr[pend_to[i]]);
+${tableKinds().map((K, i) => `        for (i = 0; i < npend; i++) if (pend_kind[i] == 'l' && arrkind[pend_to[i]] == '${String.fromCharCode(65 + i)}') ${nameOf(K)}_give(ob[pend_ob[i]], (uint32_t)pend_field[i], (${nameOf(K)} *)arr[pend_to[i]]);
         for (i = 0; i < narr; i++) if (arrkind[i] == '${String.fromCharCode(65 + i)}') filltab_${i}(i);\n`).join('')}${refs.mixes ? '        for (i = 0; i < npendany; i++) *pend_any[i] = mkany(pend_text[i]);\n' : ''}    }
     ${refs.mixes ? `/* "N3ff0...", "B1", "U", "L", "Tt41.42", "O3" the table's object, "A2" the arrays table's: one more count of what it holds. */
     static es_any mkany(char *q) {
@@ -812,16 +878,17 @@ ${tableKinds().map((K, i) => `        for (i = 0; i < npend; i++) if (pend_kind[
             case 'L': return ES_ANY_NULL;
             case 'T': return es_any_str(units_of(q + 1));
             case 'O': return es_any_retain(es_any_ref(ES_ANY_T_OBJ, ob[atoi(q + 1)]));
-            case 'A': { char k = arrkind[atoi(q + 1)]; return es_any_retain(es_any_ref(k == 'n' ? ES_ANY_T_LIST : k == 'o' ? ES_ANY_T_OLIST : k == 's' ? ES_ANY_T_SLIST : ES_ANY_T_BUF, arr[atoi(q + 1)])); }
+            case 'A': { char k = arrkind[atoi(q + 1)]; return es_any_retain(es_any_ref(k == 'n' ? ES_ANY_T_LIST : k == 'o' ? ES_ANY_T_OLIST : k == 's' ? ES_ANY_T_SLIST : k == 'a' ? ES_ANY_T_ALIST : k >= 'A' && k <= 'Z' ? ES_ANY_T_COLL : ES_ANY_T_BUF, arr[atoi(q + 1)])); }
             default: return ES_ANY_UNDEF;
         }
     }` : ''}
     static __attribute__((unused)) void droptables(void) {
         int j;
         for (j = 0; j < narr; j++) {
-${tableKinds().map((K, i) => `            if (arrkind[j] == '${String.fromCharCode(65 + i)}') es_map_${K}_drop((es_map_${K} *)arr[j]);\n`).join('')}${refs.bufs ? `            if (arrkind[j] >= '0' && arrkind[j] <= '8') es_buf_drop((es_buf *)arr[j]);
+${tableKinds().map((K, i) => `            if (arrkind[j] == '${String.fromCharCode(65 + i)}') ${nameOf(K)}_drop((${nameOf(K)} *)arr[j]);\n`).join('')}${refs.bufs ? `            if (arrkind[j] >= '0' && arrkind[j] <= '8') es_buf_drop((es_buf *)arr[j]);
 ` : ''}${refs.lists ? `            if (arrkind[j] == 'n') es_list_drop((es_list *)arr[j]);
 ` : ''}${refs.objectLists ? `            if (arrkind[j] == 'o') es_olist_drop((es_olist *)arr[j]);
+` : ''}${refs.anyLists ? `            if (arrkind[j] == 'a') es_alist_drop((es_alist *)arr[j]);
 ` : ''}${refs.stringLists ? `            if (arrkind[j] == 's') es_slist_drop((es_slist *)arr[j]);
 ` : ''}        }
         for (j = 0; j < nob; j++) es_obj_drop(ob[j]);
@@ -844,11 +911,25 @@ ${refs.objectLists ? `    /* "L,n,e0,h,u,..." as an array of the table's objects
     }
 ` : ''}${shownShapes.map((def) => `    static __attribute__((unused)) void show_${def.name}(es_s_${def.name} *o);
 ${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(es_olist *l);
-` : ''}`).join('')}${[...tables.values()].map((t) => `    static __attribute__((unused)) void ${tableName(t)}(es_map_${collKind(t)} *l);
+` : ''}`).join('')}${[...tables.values()].map((t) => `    static __attribute__((unused)) void ${tableName(t)}(${collC(t)} *l);
+`).join('')}${[...alists.values()].map((t) => `    static __attribute__((unused)) void ${alistName(t)}(es_alist *l);
 `).join('')}${[...mixes.values()].map((t) => `    static __attribute__((unused)) void ${mixName(t)}(es_any v);
+`).join('')}${[...alists.values()].map((t) => `    static void ${alistName(t)}(es_alist *l) {
+        uint32_t j;
+        int k;
+        if (shownil(l)) return;
+        k = seen_in(lseen, &nlseen, l);
+        if (k >= 0) { printf("@%d", k); return; }
+        printf("@%d[", -1 - k);
+        for (j = 0; j < l->len; j++) { if (j) printf(","); if (l->data[j] == ES_ANY_HOLE) printf("h"); else ${showBoxed(t.elem, 'l->data[j]')} }
+        for (j = 0; j < l->nprops; j++) { printf(j ? "," : "|"); hex(l->props[j].key); printf(":"); ${showBoxed(t.elem, 'l->props[j].value')} }
+        printf("]");
+    }
 `).join('')}${[...tables.values()].map((t) => {
-        const T = `es_map_${collKind(t)}`;
-        const place = t.key.k === 'f64' ? 'es_key_num_place' : 'es_key_str_place';
+        const T = collC(t);
+        const place = t.k === 'set' || !t.table ? '-1.0 + 0.0 * !' : t.key.k === 'f64' ? 'es_key_num_place' : 'es_key_str_place';
+        const key = (v: string): string => (collKind(t)[0] === 'm' ? showBoxed(t.key, v) : showOf(t.key, v));
+        const val = (v: string): string => (t.k === 'set' ? '' : collKind(t)[1] === 'm' ? showBoxed(t.value, v) : showOf(t.value, v));
         return `    /* Its entries as an object lists its keys: the array indices by size, then the rest. */
     static void ${tableName(t)}(${T} *l) {
         uint32_t i;
@@ -864,12 +945,12 @@ ${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(
             if (at == l->n) break;
             last = ${place}(l->keys[at]);
             if (!first) printf(",");
-            first = 0; ${t.key.k === 'f64' ? 'hex' : 'showstr'}(l->keys[at]); printf("="); ${showOf(t.value, 'l->vals[at]')}
+            first = 0; ${key('l->keys[at]')} printf("="); ${val('l->vals[at]')}
         }
         for (i = 0; i < l->n; i++) {
             if (!l->alive[i] || ${place}(l->keys[i]) >= 0.0) continue;
             if (!first) printf(",");
-            first = 0; ${t.key.k === 'f64' ? 'hex' : 'showstr'}(l->keys[i]); printf("="); ${showOf(t.value, 'l->vals[i]')}
+            first = 0; ${key('l->keys[i]')} printf("="); ${val('l->vals[i]')}
         }
         printf("}");
     }
@@ -882,7 +963,7 @@ ${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(
 ${t.of.map((x) => (x.k === 'string' ? '            case ES_ANY_T_STR: showstr((es_str *)ES_ANY_PTR(v)); return;'
         : x.k === 'obj' ? `            case ES_ANY_T_OBJ: show_${x.name}((es_s_${x.name} *)ES_ANY_PTR(v)); return;`
             : x.k === 'buf' ? `            case ES_ANY_T_BUF: showbuf(${KINDS.indexOf(x.elem)}, (es_buf *)ES_ANY_PTR(v)); return;`
-                : x.k === 'list' ? (x.elem.k === 'obj' ? `            case ES_ANY_T_OLIST: showl_${x.elem.name}((es_olist *)ES_ANY_PTR(v)); return;`
+                : x.k === 'list' ? (!nativeElem(x.elem) ? `            case ES_ANY_T_ALIST: ${alistName(x)}((es_alist *)ES_ANY_PTR(v)); return;` : x.elem.k === 'obj' ? `            case ES_ANY_T_OLIST: showl_${x.elem.name}((es_olist *)ES_ANY_PTR(v)); return;`
                     : x.elem.k === 'string' ? '            case ES_ANY_T_SLIST: showslist((es_slist *)ES_ANY_PTR(v)); return;' : '            case ES_ANY_T_LIST: showlist((es_list *)ES_ANY_PTR(v)); return;') : '')).filter((x) => x).join('\n')}
             default: hex(es_any_as_num(v));
         }
@@ -894,10 +975,10 @@ ${t.of.map((x) => (x.k === 'string' ? '            case ES_ANY_T_STR: showstr((e
         k = seen_in(seen, &nseen, o);
         if (k >= 0) { printf("#%d", k); return; }
         printf("#%d{", -1 - k);
-        ${def.fields.filter(([n]) => n !== KIND).map(([n, ft], j) => `${j ? 'printf(","); ' : ''}${ft.k === 'map' ? `${tableName(ft)}(o->${cField(n)});` : ft.k === 'mix' ? `${mixName(ft)}(o->${cField(n)});` : ft.k === 'obj' ? `show_${ft.name}(o->${cField(n)});`
+        ${def.fields.filter(([n]) => n !== KIND).map(([n, ft], j) => `${j ? 'printf(","); ' : ''}${ft.k === 'map' || ft.k === 'set' ? `${tableName(ft)}(o->${cField(n)});` : ft.k === 'mix' ? `${mixName(ft)}(o->${cField(n)});` : ft.k === 'obj' ? `show_${ft.name}(o->${cField(n)});`
             : ft.k === 'string' ? `showstr(o->${cField(n)});`
             : ft.k === 'buf' ? `showbuf(${KINDS.indexOf(ft.elem)}, o->${cField(n)});`
-            : ft.k === 'list' ? (ft.elem.k === 'obj' ? `showl_${(ft.elem as { name: string }).name}(o->${cField(n)});` : ft.elem.k === 'string' ? `showslist(o->${cField(n)});` : `showlist(o->${cField(n)});`)
+            : ft.k === 'list' ? (!nativeElem(ft.elem) ? `${alistName(ft)}(o->${cField(n)});` : ft.elem.k === 'obj' ? `showl_${(ft.elem as { name: string }).name}(o->${cField(n)});` : ft.elem.k === 'string' ? `showslist(o->${cField(n)});` : `showlist(o->${cField(n)});`)
                 : ft.k === 'bool' && (ft.nil || def.family) ? `showflag(o->${cField(n)});` : `hex((double)o->${cField(n)});`}`).join(' ')}
         printf("}");
     }
@@ -969,7 +1050,7 @@ export function differential(
     writeFileSync(join(dir, 'module.c'), c.source);
     const refs: Refs = {
         strings: c.decls.includes('es_str_make'), lists: c.decls.includes('es_list_alloc'),
-        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'), state: c.decls.includes('es_module_end'), bufs: c.decls.includes('es_buf_make'), cycles: c.decls.includes('es_module_collect'), mixes: c.header.includes('typedef uint64_t es_any;'),
+        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'), state: c.decls.includes('es_module_end'), bufs: c.decls.includes('es_buf_make'), cycles: c.decls.includes('es_module_collect'), mixes: c.header.includes('typedef uint64_t es_any;'), anyLists: c.decls.includes('es_alist_alloc'),
     };
     const counted = refs.bufs || refs.strings || refs.lists || refs.objects;
     writeFileSync(join(dir, 'main.c'), harness(fns, refs));
@@ -998,7 +1079,7 @@ export function differential(
             // array returns NaN, where JS returns undefined.
             const answer = answerOf(() => native[f.name]!(...js));
             const want = decode(answer === undefined && f.ret.k === 'f64' && !f.ret.nil ? NaN : answer, js, f);
-            const ir = copyArgs(args);
+            const ir = forEir(copyArgs(args));
             const got = decode(answerOf(() => callFn(lowered.fns, f.name, ir)), ir, f);
             if (got !== want) interpreted.push(`${call} = ${want}, interpreter gave ${got}`);
             lines.push(`${k} ${encode(args, f)}`);

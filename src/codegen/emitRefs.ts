@@ -4,18 +4,28 @@
  * @file    codegen/emitRefs.ts
  * @brief   Strings, arrays and objects: each borrowed for the statement, or owned by what receives it.
  */
-import { mixKind, withNil, BOOL, F64, STR_RECEIVER_OPS, type MixKind, type ArrayElem, type Expr, type Local } from '../eir';
+import { collKind, nativeElem, type EirType, mixKind, withNil, BOOL, F64, STR_RECEIVER_OPS, type MixKind, type ArrayElem, type Expr, type Local } from '../eir';
 import { STATE_C, cField, cName, collC, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
 import { seq } from './emitState';
 import { PlaceEmitter } from './emitPlaces';
 
 /** What the runtime calls each kind of value among several (any.h). */
 const MIX_TAG: Readonly<Record<MixKind, string>> = {
-    num: 'ES_ANY_T_NUM', bool: 'ES_ANY_T_BOOL', str: 'ES_ANY_T_STR', list: 'ES_ANY_T_LIST', olist: 'ES_ANY_T_OLIST', slist: 'ES_ANY_T_SLIST', obj: 'ES_ANY_T_OBJ', buf: 'ES_ANY_T_BUF',
+    num: 'ES_ANY_T_NUM', bool: 'ES_ANY_T_BOOL', str: 'ES_ANY_T_STR', list: 'ES_ANY_T_LIST', olist: 'ES_ANY_T_OLIST', slist: 'ES_ANY_T_SLIST', alist: 'ES_ANY_T_ALIST', obj: 'ES_ANY_T_OBJ', buf: 'ES_ANY_T_BUF',
 };
 
 /** Each element type's number in the runtime (buf.h). */
 const BUF_KIND: Readonly<Record<ArrayElem, number>> = { f64: 0, f32: 1, i32: 2, u32: 3, i16: 4, u16: 5, i8: 6, u8: 7, u8c: 8 };
+
+/** Element `k` of array `xs` read: by the index itself where it is a whole number made a double to be one (`intToDouble`). */
+function elementRead(L: (op: string) => string, op: 'get' | 'at', xs: string, k: string, nil = ''): string {
+    if (op === 'at') return `${L('at')}(${xs}, ${k})`;
+    const whole = /^(?:es_i2d\(|\(\(double\))(.*)\)$/s.exec(k)?.[1];
+    let depth = 0;
+    // The one call around it all, and not the first of two.
+    const one = whole !== undefined && [...whole].every((c) => (c === '(' ? ++depth : c === ')' ? --depth : 0) >= 0);
+    return `${L(one ? `geti${nil}` : `get${nil}`)}(${xs}, ${one ? whole : k})`;
+}
 
 export abstract class RefEmitter extends PlaceEmitter {
     /** What a write gives local `l` (emitLoops.ts). */
@@ -110,14 +120,36 @@ export abstract class RefEmitter extends PlaceEmitter {
 
     /** `v`, the C of what `e` says to be one of several types, as that. */
     private mixed(e: Expr & { e: 'mix' }, v: string): string {
-        const t = e.v.type;
+        return this.boxedAs(e.v.type, v);
+    }
+
+    /** `v`, the C of a value of type `t`, as one that says which type it is of: no count is taken or given. */
+    private boxedAs(t: EirType, v: string): string {
         switch (t.k) {
             case 'mix': return v;
             case 'f64': return t.nil ? `es_any_nilnum(${v})` : `es_any_num(${v})`;
             case 'bool': return `es_any_bool(${v})`;
             case 'string': return `es_any_str(${v})`;
+            case 'set': case 'map': return `es_any_ref(ES_ANY_T_COLL, ${v})`;
             default: return `es_any_ref(${MIX_TAG[mixKind(withNil(t, 0))!]}, ${v})`;
         }
+    }
+
+    /** `v`, the C of what a boxed element, key or value is held as, as the `t` it is, nothing as that type holds it. */
+    private unboxedAs(t: EirType, v: string): string {
+        switch (t.k) {
+            case 'mix': return v;
+            case 'f64': return `es_any_to_num(${v})`;
+            case 'bool': return `es_any_to_bool(${v})`;
+            case 'string': return `es_any_to_str(${v})`;
+            default: return `((${cType(t)})es_any_to_ref(${v}))`;
+        }
+    }
+
+    /** An argument as it stands in C, `x` an element, a key or a value `boxed` where its kind of collection boxes it. */
+    private givenAs(c: string, x: Expr, boxed: boolean): string {
+        const held = isRef(x.type) ? (x.type.k === 'obj' ? `(es_obj *)${c}` : c) : coerce(c, x.type, x.type.k === 'bool' ? BOOL : F64);
+        return boxed ? this.boxedAs(x.type, held) : held;
     }
 
     /** `v`, the C of one of several types, as the one `e` says it is. */
@@ -199,7 +231,9 @@ export abstract class RefEmitter extends PlaceEmitter {
     /** An array operation's arguments in order: arrays and objects borrowed, numbers as doubles. */
     protected listArgs(e: Expr & { e: 'lop' }): { pre: string[]; vals: string[] } {
         // An array operation counts what it keeps before it lets go of what it replaces (runtime/reflist.h).
-        return this.ordered(e.args, (c, x) => (x.type.k === 'list' || x.type.k === 'string' ? c : x.type.k === 'obj' ? `(es_obj *)${c}` : coerce(c, x.type, F64)), true);
+        const list = (e.op === 'make' ? e.type : e.args[0]!.type) as EirType & { k: 'list' };
+        const elems: ReadonlySet<Expr> = new Set(nativeElem(list.elem) ? [] : e.args.filter((_, k) => e.op === 'make' || (k > 0 && (e.op === 'push' || (k === 1 && ['indexOf', 'includes', 'fill'].includes(e.op)) || (k === 2 && e.op === 'set')))));
+        return this.ordered(e.args, (c, x) => this.givenAs(c, x, elems.has(x)), true);
     }
 
     /** A new object held by reference: its fields in the order written, then made. */
@@ -236,7 +270,10 @@ export abstract class RefEmitter extends PlaceEmitter {
             const base = this.writes(o) ? this.expr(o) : this.borrowed(o);
             // Which function it is, read of whatever environment it has.
             if (o.type.k === 'obj' && this.unit.structDefs.get(o.type.name)?.fn) return `es_fn_id(${this.mayBeUndefined(o) ? this.defined(base, o.type, 1, e.field) : base})`;
-            return `(${this.mayBeUndefined(o) ? this.defined(base, o.type, 1, e.field) : base}->${cField(e.field)})`;
+            const read = `(${this.mayBeUndefined(o) ? this.defined(base, o.type, 1, e.field) : base}->${cField(e.field)})`;
+            // A boolean one of its types has not is no true, and a number is NaN, as arithmetic takes undefined.
+            if (!e.lacks || e.type.nil) return read;
+            return e.type.k === 'bool' ? `(${read} == 1)` : e.type.k === 'f64' ? `es_num_of(${read})` : read;
         }
         const v = e.args[1]!;
         if (isRef(v.type)) return this.refFieldSet(e);
@@ -260,17 +297,20 @@ export abstract class RefEmitter extends PlaceEmitter {
         const list = e.op === 'make' ? e.type : e.args[0]!.type;
         const L = (op: string): string => listFn(list, op);
         const elem = list.k === 'list' ? list.elem.k : 'f64';
+        const boxed = list.k === 'list' && !nativeElem(list.elem);
         const body = ((): string => {
             switch (e.op) {
                 case 'make': return a.length === 0 ? `${L('new')}(0u)`
-                    : `${L('make')}((${elem === 'obj' ? 'es_obj *const' : elem === 'string' ? 'es_str *const' : 'const double'}[]){ ${a.join(', ')} }, ${a.length}u)`;
+                    : `${L('make')}((${boxed ? 'const es_any' : elem === 'obj' ? 'es_obj *const' : elem === 'string' ? 'es_str *const' : 'const double'}[]){ ${a.join(', ')} }, ${a.length}u)`;
                 case 'slice': return `${L('slice')}(${a[0]}, ${opt(1)}, ${opt(2)})`;
                 // The same array back: one more count, for the receiver to own.
                 case 'fill': return `${L('retain')}(${L('fill')}(${a[0]}, ${a[1]}, ${opt(2)}, ${opt(3)}))`;
                 // An element of an array of objects, counted once more for the receiver; pop hands its count over.
-                case 'get': case 'at': return elem === 'string' ? `es_retain(es_slist_${e.op}(${a[0]}, ${a[1]}))`
-                    : `((${cType(e.type)})es_obj_retain(es_olist_${e.op}(${a[0]}, ${a[1]})))`;
-                case 'pop': return elem === 'string' ? `es_slist_pop(${a[0]})` : `((${cType(e.type)})es_olist_pop(${a[0]}))`;
+                case 'get': case 'at': {
+                    const at = elementRead(L, e.op, a[0]!, a[1]!);
+                    return boxed ? `${refFns(e.type).retain}(${this.unboxedAs(e.type, at)})` : elem === 'string' ? `es_retain(${at})` : `((${cType(e.type)})es_obj_retain(${at}))`;
+                }
+                case 'pop': return boxed ? this.unboxedAs(e.type, `es_alist_pop(${a[0]})`) : elem === 'string' ? `es_slist_pop(${a[0]})` : `((${cType(e.type)})es_olist_pop(${a[0]}))`;
                 default: throw new Error(`codegen: list.${e.op} makes no array`);
             }
         })();
@@ -282,11 +322,13 @@ export abstract class RefEmitter extends PlaceEmitter {
         const { pre, vals: a } = this.listArgs(e);
         const opt = (i: number): string => (a.length > i ? `1, ${a[i]}` : '0, 0.0');
         const L = (op: string): string => listFn(e.args[0]!.type, op);
+        const boxed = e.args[0]!.type.k === 'list' && !nativeElem(e.args[0]!.type.elem);
         const body = ((): string => {
             switch (e.op) {
                 // An element of an array of objects, borrowed: only an object's field read takes one so.
-                case 'get': return `${L(e.type.k === 'f64' && e.type.nil ? 'get_nil' : 'get')}(${a[0]}, ${a[1]})`;
-                case 'at': case 'holds': return `${L(e.op)}(${a[0]}, ${a[1]})`;
+                case 'get': case 'at': if (boxed) return this.unboxedAs(e.type, elementRead(L, e.op, a[0]!, a[1]!));
+                    return elementRead(L, e.op, a[0]!, a[1]!, e.type.k === 'f64' && e.type.nil ? '_nil' : '');
+                case 'holds': return `${L(e.op)}(${a[0]}, ${a[1]})`;
                 case 'length': return `${L('length')}(${a[0]})`;
                 case 'set': return `${L('set')}(${a[0]}, ${a[1]}, ${a[2]})`;
                 case 'setLength': return `${L('set_length')}(${a[0]}, ${a[1]})`;
@@ -296,10 +338,10 @@ export abstract class RefEmitter extends PlaceEmitter {
                     // Every value taken before any is pushed, as JS takes them, into the statement's own array.
                     const v = this.temp('v');
                     const k = e.args[1]!.type.k;
-                    this.decls.push(`${k === 'obj' ? 'es_obj *' : k === 'string' ? 'es_str *' : 'double '}${v}[${a.length - 1}] = { 0 };`);
+                    this.decls.push(`${boxed ? 'es_any ' : k === 'obj' ? 'es_obj *' : k === 'string' ? 'es_str *' : 'double '}${v}[${a.length - 1}] = { 0 };`);
                     return `(${a.slice(1).map((x, k) => `${v}[${k}] = ${x}`).join(', ')}, ${L('push_n')}(${a[0]}, ${v}, ${a.length - 1}u))`;
                 }
-                case 'pop': return `es_list_pop${e.type.nil ? '_nil' : ''}(${a[0]})`;
+                case 'pop': return boxed ? this.unboxedAs(e.type, `es_alist_pop(${a[0]})`) : `es_list_pop${e.type.nil ? '_nil' : ''}(${a[0]})`;
                 case 'indexOf': return `${L('index_of')}(${a[0]}, ${a[1]}, ${opt(2)})`;
                 case 'includes': return `${L('includes')}(${a[0]}, ${a[1]}, ${opt(2)})`;
                 // An array is itself: said so, as C warns of a comparison with itself.
@@ -367,7 +409,9 @@ export abstract class RefEmitter extends PlaceEmitter {
     /** A collection operation's arguments in order: collections, strings and objects borrowed, keys as doubles. */
     protected collArgs(e: Expr & { e: 'cop' }): { pre: string[]; vals: string[] } {
         // Each operation counts what it keeps before it lets go of what it replaces (runtime/collection.h).
-        return this.ordered(e.args, (c, x) => (isRef(x.type) ? (x.type.k === 'obj' ? `(es_obj *)${c}` : c) : coerce(c, x.type, x.type.k === 'bool' ? BOOL : F64)), true);
+        const kind = collKind(e.op === 'make' ? e.type : e.args[0]!.type);
+        const keyed = e.op === 'has' || e.op === 'add' || e.op === 'set' || e.op === 'get' || e.op === 'delete';
+        return this.ordered(e.args, (c, x) => this.givenAs(c, x, (keyed && x === e.args[1] && kind[0] === 'm') || (e.op === 'set' && x === e.args[2] && kind[1] === 'm')), true);
     }
 
     /** A collection operation that answers a collection, a string or an object, as its receiver owns it. */
@@ -381,14 +425,15 @@ export abstract class RefEmitter extends PlaceEmitter {
     /** A collection operation, its answer as the collection holds it (a string or object borrowed). */
     protected collValue(e: Expr & { e: 'cop' }): string {
         const { pre, vals: a } = this.collArgs(e);
-        const C = collC(e.args[0]!.type);
+        const C = collC(e.args[0]!.type), kind = collKind(e.args[0]!.type);
         const body = ((): string => {
             switch (e.op) {
-                case 'has': case 'add': case 'set': case 'get': case 'delete': case 'clear': case 'size': case 'slots':
+                case 'get': return kind[1] === 'm' ? this.unboxedAs(e.type, `${C}_get(${a.join(', ')})`) : `${C}_get(${a.join(', ')})`;
+                case 'has': case 'add': case 'set': case 'delete': case 'clear': case 'size': case 'slots':
                     return `${C}_${e.op}(${a.join(', ')})`;
                 case 'liveAt': return `${C}_live_at(${a[0]}, ${a[1]})`;
-                case 'keyAt': return `${C}_key_at(${a[0]}, ${a[1]})`;
-                case 'valueAt': return `${C}_val_at(${a[0]}, ${a[1]})`;
+                case 'keyAt': { const at = `${C}_key_at(${a[0]}, ${a[1]})`; return kind[0] === 'm' ? this.unboxedAs(e.type, at) : at; }
+                case 'valueAt': { const at = `${C}_val_at(${a[0]}, ${a[1]})`; return kind[1] === 'm' ? this.unboxedAs(e.type, at) : at; }
                 default: throw new Error(`codegen: coll.${e.op} answers a collection`);
             }
         })();

@@ -269,6 +269,31 @@ describe('build', () => {
         const own3 = { a: 1, b: 2, c: 3 };
         (tables as unknown as Record<string, (...a: unknown[]) => unknown>)['given']!(own3, 'z');
         expect(Object.entries(own3)).toEqual([['b', 2], ['c', 3], ['z', 1], ['n', 2]]);
+        // Collections of anything cross as what they are, one held twice still one.
+        const nestedFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/nested.ts');
+        const nestedOut = mkdtempSync(join(tmpdir(), 'estella-build-nested-'));
+        const nestedReport = build({ files: [nestedFile], out: nestedOut, target: 'wasm' });
+        const nestedLowered = lowerModule([nestedFile]);
+        const nested = (await import(pathToFileURL(join(nestedOut, 'nested.js')).href)) as Native;
+        const nestedNative = (await import(pathToFileURL(nestedFile).href)) as Native;
+        expect(nestedReport.kept.map((k) => k.name)).toEqual([]);
+        const nestc = codec(nestedLowered, { calls: 60, seed: 16 });
+        const nestedWrong: string[] = [];
+        for (const name of nestedLowered.exports) {
+            const f = nestedLowered.fns.get(name)!;
+            for (const args of nestc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args), b = copyArgs(args);
+                const want = nestc.decode(answerOf(() => nestedNative[name]!(...a)), a, f);
+                const got = nestc.decode(answerOf(() => nested[name]!(...b)), b, f);
+                if (got !== want) nestedWrong.push(`${name}(${nestc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(nestedWrong.slice(0, 5)).toEqual([]);
+        const row = [1], rows = [row, row];
+        (nested as unknown as Record<string, (...a: unknown[]) => unknown>)['given']!(rows, 1);
+        expect(rows).toEqual([[1, 1], [1, 1], [1]]);
+        expect(rows[0]).toBe(row);
+        expect(rows[1]).toBe(row);
         // A module's variables and classes, call after call, each seeing what the ones before it left.
         const classFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/classes.ts');
         const classOut = mkdtempSync(join(tmpdir(), 'estella-build-classes-'));

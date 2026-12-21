@@ -40,7 +40,7 @@ describe('arrays of numbers', () => {
         expect(emitModuleC(lowered.fns, ['sum', 'squares']).source).not.toContain('omp parallel');
     });
 
-    it('refuses where undefined and NaN part ways', () => {
+    it('refuses, or throws, where undefined and NaN part ways', () => {
         const file = join(mkdtempSync(join(tmpdir(), 'estella-lists-')), 'm.ts');
         writeFileSync(file, `export function storesHole(xs: number[]): number { xs.push(xs[9]!); return 0; }
 export function nanKey(xs: number[], k: number): number { xs[k] = 1; return 0; }
@@ -51,7 +51,9 @@ export function fine(xs: number[], k: number): number { xs[k | 0] = 1; xs.length
 `);
         const l = lowerModule([file]);
         const why = Object.fromEntries(l.diagnostics.map((d) => [d.message.split(':')[0], d.message]));
-        expect(Object.keys(why).sort()).toEqual(['badLength', 'looksForHole', 'nanKey', 'sliceToHole', 'storesHole']);
+        expect(Object.keys(why).sort()).toEqual(['badLength', 'nanKey', 'sliceToHole']);
+        // An element that is not there, stored or looked for among numbers, throws.
+        expect([...l.guarded].sort()).toEqual(['looksForHole', 'storesHole']);
         expect(why.nanKey).toMatch(/key that may be NaN/);
         expect(why.badLength).toMatch(/JS throws/);
         expect(l.exports).toContain('fine');

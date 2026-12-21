@@ -74,17 +74,27 @@ interface CountedKind {
     readonly release: string;
     readonly undef: string;
     readonly eq: string;
+    readonly same?: string;
+    readonly none: string;
+    readonly is: string;
+    readonly visit: string;
     /** Among what may be in a cycle (cycle.h): 0 is an object, -1 none of them. */
     readonly kind: number;
 }
 
 const OBJECTS: CountedKind = {
-    list: 'es_olist', elem: 'es_obj', retain: '((es_obj *)es_obj_retain(x))', release: 'es_obj_release(x)',
-    undef: 'ES_UNDEF', eq: '((a) == (b))', kind: 1,
+    list: 'es_olist', elem: 'es_obj *', retain: '((es_obj *)es_obj_retain(x))', release: 'es_obj_release(x)',
+    undef: 'ES_UNDEF', eq: '((a) == (b))', kind: 1, none: 'NULL', is: '((x) != NULL)',
+    visit: 'do { if ((m) == 1) es_seen(x); else if ((m) == 0) es_obj_release(x); } while (0)',
 };
 const STRINGS: CountedKind = {
-    list: 'es_slist', elem: 'es_str', retain: 'es_retain(x)', release: 'es_release(x)',
-    undef: 'ES_STR_UNDEF', eq: 'es_str_eq((a), (b))', kind: -1,
+    list: 'es_slist', elem: 'es_str *', retain: 'es_retain(x)', release: 'es_release(x)',
+    undef: 'ES_STR_UNDEF', eq: 'es_str_eq((a), (b))', kind: -1, none: 'NULL', is: '((x) != NULL)', visit: 'do { if ((m) != 1) es_release(x); } while (0)',
+};
+/** Of any type: what no other array holds, boxed (eir.ts nativeElem). */
+const ANY: CountedKind = {
+    list: 'es_alist', elem: 'es_any', retain: 'es_any_retain(x)', release: 'es_any_release(x)',
+    undef: 'ES_ANY_UNDEF', eq: 'es_any_eq((a), (b))', same: 'es_any_same((a), (b))', kind: 3, none: 'ES_ANY_HOLE', is: '((x) != ES_ANY_HOLE)', visit: 'es_any_contents((x), (m))',
 };
 
 /** `file`, a template of reflist's, written in for `k`: its macros defined before it, as it undefines them after. */
@@ -94,7 +104,9 @@ function writtenFor(k: CountedKind, file: 'reflist.h' | 'reflist_exports.h'): st
         `#define ES_RL_ELEM ${k.elem}`,
         `#define ES_RL_RETAIN(x) ${k.retain}`,
         `#define ES_RL_RELEASE(x) ${k.release}`,
-        ...(file === 'reflist.h' ? [`#define ES_RL_UNDEF ${k.undef}`, `#define ES_RL_EQ(a, b) ${k.eq}`, `#define ES_RL_KIND ${k.kind}`] : []),
+        `#define ES_RL_NONE ${k.none}`,
+        `#define ES_RL_IS(x) ${k.is}`,
+        ...(file === 'reflist.h' ? [`#define ES_RL_UNDEF ${k.undef}`, `#define ES_RL_EQ(a, b) ${k.eq}`, `#define ES_RL_SAME(a, b) ${k.same ?? k.eq}`, `#define ES_RL_VISIT(x, m) ${k.visit}`, `#define ES_RL_KIND ${k.kind}`] : []),
         RUNTIME[file],
     ].join('\n');
 }
@@ -102,17 +114,22 @@ function writtenFor(k: CountedKind, file: 'reflist.h' | 'reflist_exports.h'): st
 /** Arrays of objects held by reference, and of strings: reflist.h for each. */
 export const objectListRuntime = (): string => writtenFor(OBJECTS, 'reflist.h');
 export const stringListRuntime = (): string => writtenFor(STRINGS, 'reflist.h');
+export const anyListRuntime = (): string => writtenFor(ANY, 'reflist.h');
+/** What a Set or a Map starts with, before anything that may let go of one. */
+export const collRuntime = (): string => RUNTIME['coll.h'];
 
 /**
- * A Set's or a Map's key, `n` a number or `s` a string, and a Map's value: `o` an object held by reference, `b` a
+ * A Set's or a Map's key, `n` a number, `s` a string, `o` an object or `m` any other, and a Map's value: `o` an object held by reference, `b` a
  * boolean, `l`, `L` and `S` an array of numbers, objects and strings, `B` a typed array, `m` one of several types.
  */
-export type CollKey = 'n' | 's';
+export type CollKey = 'n' | 's' | 'o' | 'm';
 export type CollVal = 'n' | 's' | 'o' | 'b' | 'l' | 'L' | 'S' | 'B' | 'm';
 
 const KEYS: Readonly<Record<CollKey, readonly string[]>> = {
     n: ['double', 'es_key_num_hash(k)', 'es_key_num_eq((a), (b))', 'es_key_num(k)', '(k)', '((void)(k))'],
     s: ['es_str *', 'es_str_hash(k)', 'es_str_eq((a), (b))', '(k)', 'es_retain(k)', 'es_release(k)'],
+    o: ['es_obj *', 'es_key_ptr_hash(k)', '((a) == (b))', '(k)', '((es_obj *)es_obj_retain(k))', 'es_obj_release(k)'],
+    m: ['es_any', 'es_key_any_hash(k)', 'es_any_same((a), (b))', 'es_key_any(k)', 'es_any_retain(k)', 'es_any_release(k)'],
 };
 const VALUES: Readonly<Record<CollVal, readonly string[]>> = {
     n: ['double', '(v)', '((void)(v))', 'ES_NUM_UNDEF'],
@@ -127,20 +144,23 @@ const VALUES: Readonly<Record<CollVal, readonly string[]>> = {
 };
 
 /** The number keys' helpers, once before every collection. */
-export const collectionKeysRuntime = (): string => RUNTIME['collection_keys.h'];
+export const collectionKeysRuntime = (any: boolean): string => RUNTIME['collection_keys.h'] + (any ? RUNTIME['any_keys.h'] : '');
 
-/** The Maps whose values may be in a cycle, among what may be (cycle.h). */
-const MAP_KINDS: Readonly<Record<string, number>> = { no: 2, so: 3, nL: 4, sL: 5, nm: 6, sm: 7 };
 
 /** What finds the cycles of a module whose types allow one, before anything that may be in one. */
 export const cycleRuntime = (): string => `#define ES_CYCLES 1\n${RUNTIME['cycle.h']}`;
 
-/** What each kind of value in one holds, after them all: `lists` arrays of objects, `colls` the kinds of Set and Map. */
-export function cycleKinds(lists: boolean, colls: readonly string[]): string {
+/** What each kind of value in one holds, after them all: `lists` arrays of objects, `any` arrays of any type, `colls` Sets and Maps. */
+export function cycleKinds(lists: boolean, any: boolean, colls: boolean): string {
     const cases = [...(lists ? ['case 1: es_olist_contents((es_olist *)n, mode); break;'] : []),
-        ...colls.filter((c) => c in MAP_KINDS).map((c) => `case ${MAP_KINDS[c]}: es_map_${c}_contents((es_map_${c} *)n, mode); break;`)];
+        ...(colls ? ['case 2: ((es_coll *)n)->own(n, mode); break;'] : []),
+        ...(any ? ['case 3: es_alist_contents((es_alist *)n, mode); break;'] : [])];
     return `#define ES_NODE_KINDS ${cases.join(' ')}\n${RUNTIME['cycle_kinds.h']}`;
 }
+
+/** A key or a value of `kind` as es_node_contents asks of it (cycle.h); in a module with no cycles, let go of. */
+const visited = (kind: string, x: string, release: string): string => (kind === 'm' ? `es_any_contents((${x}), (mode))`
+    : kind === 'o' || kind === 'L' ? `do { if ((mode) == 1) es_seen(${x}); else if ((mode) == 0) { ${release}; } } while (0)` : `do { if ((mode) != 1) { ${release}; } } while (0)`);
 
 /** collection.h written in for a Set of `key` (value null) or a Map of `key` to `value`: es_set_n, es_map_so, ... */
 export function collectionRuntime(key: CollKey, value: CollVal | null): string {
@@ -154,22 +174,23 @@ export function collectionRuntime(key: CollKey, value: CollVal | null): string {
         `#define ES_CL_KEY_RETAIN(k) ${retain}`,
         `#define ES_CL_KEY_RELEASE(k) ${release}`,
         `#define ES_CL_HAS_VALUE ${value === null ? 0 : 1}`,
-        `#define ES_CL_KIND ${MAP_KINDS[`${key}${value ?? ''}`] ?? -1}`,
-        `#define ES_CL_KEY_PLACE(k) ${key === 'n' ? 'es_key_num_place(k)' : 'es_key_str_place(k)'}`,
+        `#define ES_CL_KEY_VISIT(k, mode) ${visited(key, 'k', release!)}`,
+        `#define ES_CL_KEY_PLACE(k) ${key === 'n' ? 'es_key_num_place(k)' : key === 's' ? 'es_key_str_place(k)' : key === 'm' ? 'es_key_any_place(k)' : '((void)(k), -1.0)'}`,
         ...(value === null ? [] : (() => {
             const [V, vretain, vrelease, undef] = VALUES[value];
             return [`#define ES_CL_VAL ${V}`, `#define ES_CL_VAL_RETAIN(v) ${vretain}`, `#define ES_CL_VAL_RELEASE(v) ${vrelease}`, `#define ES_CL_VAL_UNDEF ${undef}`,
-                `#define ES_CL_VAL_VISIT(v, mode) ${value === 'm' ? 'es_any_contents((v), (mode))' : value === 'o' || value === 'L' ? `do { if ((mode) == 1) es_seen(v); else if ((mode) == 0) { ${vrelease}; } } while (0)` : `do { if ((mode) != 1) { ${vrelease}; } } while (0)`}`];
+                `#define ES_CL_VAL_VISIT(v, mode) ${visited(value, 'v', vrelease!)}`];
         })()),
         RUNTIME['collection.h'],
     ].join('\n');
 }
 
-/** A kind of table (`sn`: eir.ts collKind) for a caller, and what it is declared as. */
-export const tableExports = (kind: string): string => [`#define ES_TB es_map_${kind}`, `#define ES_TB_KEY ${KEYS[kind[0] as CollKey][0]}`,
-    `#define ES_TB_VAL ${VALUES[kind[1] as CollVal][0]}`, RUNTIME['table_exports.h']].join('\n');
+/** A kind of Set, Map or table (`sn`: eir.ts collKind) for a caller, and what it is declared as. */
+const collName = (kind: string): string => `es_${kind.length === 1 ? 'set' : 'map'}_${kind}`;
+export const tableExports = (kind: string): string => [`#define ES_TB ${collName(kind)}`, `#define ES_TB_KEY ${KEYS[kind[0] as CollKey][0]}`, `#define ES_TB_HAS_VALUE ${kind.length === 1 ? 0 : 1}`,
+    `#define ES_TB_VAL ${kind.length === 1 ? 'int' : VALUES[kind[1] as CollVal][0]}`, RUNTIME['table_exports.h']].join('\n');
 export const tableDecls = (kind: string): string => {
-    const T = `es_map_${kind}`;
+    const T = collName(kind);
     return `ES_EXPORT ${T} *${T}_make(void);
 ES_EXPORT void ${T}_put(${T} *c, const void *at);
 ES_EXPORT int ${T}_read(${T} *c, uint32_t i, void *at);
@@ -247,5 +268,17 @@ ES_EXPORT ${E} *${L}_prop_value(${L} *l, uint32_t j);
 ES_EXPORT void ${L}_drop(${L} *l);`;
 }
 
-export const OBJECT_LIST_DECLS = countedDecls(OBJECTS.list, OBJECTS.elem);
-export const STRING_LIST_DECLS = countedDecls(STRINGS.list, STRINGS.elem);
+export const OBJECT_LIST_DECLS = countedDecls(OBJECTS.list, 'es_obj');
+/** Arrays of any type, for a caller who reads and writes their elements in memory (runtime/any.h). */
+export const ANY_LIST_EXPORTS = `${writtenFor(ANY, 'reflist_exports.h')}
+ES_EXPORT es_any *es_alist_prop_at(es_alist *l, uint32_t j) { return &l->props[j].value; }
+ES_EXPORT void es_obj_put_alist(void *o, uint32_t k, es_alist *v) { es_alist **at = (es_alist **)((unsigned char *)o + 16u + 8u * k); es_alist *old = *at; *at = es_alist_retain(v); es_alist_release(old); }`;
+export const ANY_LIST_DECLS = `ES_EXPORT es_alist *es_alist_alloc(uint32_t n);
+ES_EXPORT es_any *es_alist_data(es_alist *l);
+ES_EXPORT uint32_t es_alist_size(es_alist *l);
+ES_EXPORT uint32_t es_alist_props(es_alist *l);
+ES_EXPORT double es_alist_prop_key(es_alist *l, uint32_t j);
+ES_EXPORT es_any *es_alist_prop_at(es_alist *l, uint32_t j);
+ES_EXPORT void es_alist_drop(es_alist *l);
+ES_EXPORT void es_obj_put_alist(void *o, uint32_t k, es_alist *v);`;
+export const STRING_LIST_DECLS = countedDecls(STRINGS.list, 'es_str');

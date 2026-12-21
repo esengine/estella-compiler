@@ -22,11 +22,16 @@ typedef uint64_t es_any;
 #define ES_ANY_T_SLIST 0x7FFFu
 #define ES_ANY_T_OBJ 0xFFF9u
 #define ES_ANY_T_BUF 0xFFFAu
+/* An array of values of any type but these (reflist.h, of es_any), and a Set or a Map. */
+#define ES_ANY_T_ALIST 0xFFFBu
+#define ES_ANY_T_COLL 0xFFFCu
 #define ES_ANY_UNDEF ES_ANY_OF(ES_ANY_T_UNDEF, 0u)
 #define ES_ANY_NULL ES_ANY_OF(ES_ANY_T_NULL, 0u)
+/* A hole in an array of them: undefined, and no other undefined. */
+#define ES_ANY_HOLE ES_ANY_OF(ES_ANY_T_UNDEF, 1u)
 #define ES_ANY_IS_NUM(v) ((ES_ANY_TAG(v) & 0x7FFFu) - 0x7FF9u > 6u)
 /* An array, an object or a typed array; a string is let go of its own way. */
-#define ES_ANY_IS_REF(v) (ES_ANY_TAG(v) - 0x7FFDu <= 2u || ES_ANY_TAG(v) - 0xFFF9u <= 1u)
+#define ES_ANY_IS_REF(v) (ES_ANY_TAG(v) - 0x7FFDu <= 2u || ES_ANY_TAG(v) - 0xFFF9u <= 3u)
 #define ES_ANY_PTR(v) ((void *)(uintptr_t)((v) & 0x0000FFFFFFFFFFFFull))
 
 static inline es_any es_any_num(double v) {
@@ -52,6 +57,12 @@ static inline int es_any_as_bool(es_any v) { return ES_ANY_TAG(v) == ES_ANY_T_BO
 static inline es_str *es_any_as_str(es_any v) { return ES_ANY_TAG(v) == ES_ANY_T_STR ? (es_str *)ES_ANY_PTR(v) : ES_STR_UNDEF; }
 static inline void *es_any_as_ref(es_any v, uint32_t tag) { return ES_ANY_TAG(v) == tag ? ES_ANY_PTR(v) : (void *)(uintptr_t)ES_NIL_MAX; }
 
+/* As the one type an element, a key or a value of it is, nothing kept as that type holds nothing. */
+static inline double es_any_to_num(es_any v) { return ES_ANY_TAG(v) == ES_ANY_T_UNDEF ? ES_NUM_UNDEF : ES_ANY_TAG(v) == ES_ANY_T_NULL ? ES_NUM_NULL : es_any_as_num(v); }
+static inline int es_any_to_bool(es_any v) { return ES_ANY_TAG(v) == ES_ANY_T_UNDEF ? 2 : ES_ANY_TAG(v) == ES_ANY_T_NULL ? 3 : (int)(v & 1u); }
+static inline es_str *es_any_to_str(es_any v) { return ES_ANY_TAG(v) == ES_ANY_T_NULL ? ES_STR_NULL : es_any_as_str(v); }
+static inline void *es_any_to_ref(es_any v) { return ES_ANY_IS_REF(v) ? ES_ANY_PTR(v) : ES_ANY_TAG(v) == ES_ANY_T_UNDEF ? (void *)(uintptr_t)ES_NIL_MAX : ES_ANY_TAG(v) == ES_ANY_T_NULL ? (void *)(uintptr_t)ES_NIL_NULL : ES_ANY_PTR(v); }
+
 /* Which of undefined (1) and null (2) it is. */
 static inline int es_any_nil(es_any v, int which) {
     return ((which & 1) && ES_ANY_TAG(v) == ES_ANY_T_UNDEF) || ((which & 2) && ES_ANY_TAG(v) == ES_ANY_T_NULL);
@@ -62,6 +73,8 @@ static inline int es_any_eq(es_any a, es_any b) {
     if (ES_ANY_TAG(a) == ES_ANY_T_STR && ES_ANY_TAG(b) == ES_ANY_T_STR) return es_str_eq((es_str *)ES_ANY_PTR(a), (es_str *)ES_ANY_PTR(b));
     return a == b;
 }
+/* SameValueZero: as ===, but that NaN, of one encoding here, is itself. */
+static inline int es_any_same(es_any a, es_any b) { return a == b || es_any_eq(a, b); }
 static inline int es_any_truth(es_any v) {
     if (ES_ANY_IS_NUM(v)) { double d = es_any_as_num(v); return d < 0.0 || d > 0.0; }
     if (ES_ANY_TAG(v) == ES_ANY_T_STR) return es_str_len((es_str *)ES_ANY_PTR(v)) > 0u;
@@ -86,6 +99,10 @@ static inline es_any es_any_retain(es_any v) {
     else if (ES_ANY_IS_REF(v)) { ES_LIVE(*(uint32_t *)ES_ANY_PTR(v)); ++*(uint32_t *)ES_ANY_PTR(v); }
     return v;
 }
+#ifdef ES_ANY_HAS_ALIST
+struct es_alist;
+static inline void es_alist_release(struct es_alist *l);
+#endif
 static inline void es_any_release(es_any v) {
     switch (ES_ANY_TAG(v)) {
         case ES_ANY_T_STR: es_release((es_str *)ES_ANY_PTR(v)); break;
@@ -104,14 +121,22 @@ static inline void es_any_release(es_any v) {
 #ifdef ES_ANY_HAS_BUF
         case ES_ANY_T_BUF: es_buf_release((es_buf *)ES_ANY_PTR(v)); break;
 #endif
+#ifdef ES_ANY_HAS_ALIST
+        case ES_ANY_T_ALIST: es_alist_release((struct es_alist *)ES_ANY_PTR(v)); break;
+#endif
+#ifdef ES_ANY_HAS_COLL
+        case ES_ANY_T_COLL: es_coll_release((es_coll *)ES_ANY_PTR(v)); break;
+#endif
         default: break;
     }
 }
 static inline void es_any_release_made(es_any v) { es_any_release(v); }
-#ifdef ES_CYCLES
+#ifndef ES_CYCLES
+static inline void es_any_contents(es_any v, int mode) { (void)mode; es_any_release(v); }
+#else
 /* cycle.h, of one a value holds: 1 each that may be in a cycle seen; 2 the others let go of. */
 static inline void es_any_contents(es_any v, int mode) {
-    int node = ES_ANY_TAG(v) == ES_ANY_T_OBJ || ES_ANY_TAG(v) == ES_ANY_T_OLIST;
+    int node = ES_ANY_TAG(v) == ES_ANY_T_OBJ || ES_ANY_TAG(v) == ES_ANY_T_OLIST || ES_ANY_TAG(v) == ES_ANY_T_ALIST || ES_ANY_TAG(v) == ES_ANY_T_COLL;
     if (mode == 0 || (mode == 2 && !node)) es_any_release(v);
     else if (mode == 1 && node) es_seen(ES_ANY_PTR(v));
 }

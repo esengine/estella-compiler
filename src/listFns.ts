@@ -8,7 +8,7 @@
  *          called by its name. Each walks the length the array had at first and passes over holes, but for `find` and
  *          `findIndex`, which take one as undefined, as ECMAScript has them.
  */
-import { BOOL, F64, VOID, withNil, type EirFn, type EirType, type Expr, type ListOp, type Local, type Stmt } from './eir';
+import { BOOL, F64, heldElem, VOID, withNil, type EirFn, type EirType, type Expr, type ListOp, type Local, type Stmt } from './eir';
 
 export type ListMethod = 'forEach' | 'map' | 'filter' | 'some' | 'every' | 'find' | 'findIndex' | 'reduce' | 'sort';
 
@@ -75,9 +75,10 @@ export function listFn(name: string, method: ListMethod, list: EirType & { k: 'l
         })();
         if (method === 'find' || method === 'findIndex') {
             // Read each time it is asked for: what the function did to the array between is seen by none.
-            const plain = lop('get', [xs, i], list.elem);
+            const plain = ['f64', 'obj', 'string'].includes(list.elem.k) ? lop('get', [xs, i], list.elem) : heldElem(xs, i);
             const [x, s] = b.let('x', method === 'find' ? lop('get', [xs, i], withNil(list.elem, (list.elem.nil ?? 0) | 1)) : plain);
-            const given: Expr = method === 'find' && !(list.elem.nil && list.elem.nil & 1) ? { e: 'as', v: x, type: list.elem } : x;
+            const given: Expr = method !== 'find' || (list.elem.nil ?? 0) & 1 ? x
+                : ['list', 'buf', 'set', 'map'].includes(list.elem.k) && !list.elem.nil ? { e: 'needs', v: x, name: 'element', type: list.elem } : { e: 'as', v: x, type: list.elem };
             body.push({ s: 'while', cond: bin('<', i, n), body: [s, when(call(given, i, xs), [back(method === 'find' ? x : i)]), step] });
         } else {
             body.push({ s: 'while', cond: bin('<', i, n), body: [when(lop('holds', [xs, i], BOOL), each), step] });
@@ -120,7 +121,7 @@ export function splicedFn(name: string, list: EirType & { k: 'list' }): EirFn {
     body.push(run(lop('setLength', [xs, start], VOID)));
     for (const from of [items, tail]) {
         const i = held('i', num(0));
-        const x: Expr = list.elem.k === 'f64' ? { e: 'needs', v: lop('get', [from, i], withNil(F64, 1)), name: 'element', type: F64 } : lop('get', [from, i], list.elem);
+        const x = heldElem(from, i);
         body.push({ s: 'while', cond: bin('<', i, lop('length', [from], F64)), body: [run(lop('push', [xs, x], F64)), set(i, bin('+', i, num(1)))] });
     }
     return { name, params: b.params, locals: b.locals.slice(4), body: [...body, back(out)], ret: list };
@@ -130,7 +131,7 @@ export function splicedFn(name: string, list: EirType & { k: 'list' }): EirFn {
 export function reversedFn(name: string, list: EirType & { k: 'list' }): EirFn {
     const b = new Body();
     const xs = b.param('xs', list);
-    const at = (i: Expr): Expr => (list.elem.k === 'f64' ? { e: 'needs', v: lop('get', [xs, i], withNil(F64, 1)), name: 'element', type: F64 } : lop('get', [xs, i], list.elem));
+    const at = (i: Expr): Expr => heldElem(xs, i);
     const [i, start] = b.let('i', num(0));
     const [j, end] = b.let('j', bin('+', lop('length', [xs], F64), num(-1)));
     const [l, left] = b.let('l', at(i));
@@ -172,8 +173,9 @@ function sorted(b: Body, list: EirType & { k: 'list' }, xs: Expr, later: (l: Exp
     const step = (x: Expr): Stmt => set(x, bin('+', x, num(1)));
     const x = b.let('x', lop('at', [xs, i], list.elem));
     const keep = run(lop('push', [a, x[0]], F64));
-    // Only an array of numbers cannot hold undefined itself.
-    const take: Stmt[] = list.elem.k === 'f64' ? [keep] : [when({ e: 'isnil', which: 1, v: x[0], type: BOOL }, [step(missing)], [keep])];
+    // What an array of numbers, or of arrays, holds is never undefined.
+    const nothing = list.elem.k === 'obj' || list.elem.k === 'string' || list.elem.k === 'mix' || ((list.elem.nil ?? 0) & 1) !== 0;
+    const take: Stmt[] = !nothing ? [keep] : [when({ e: 'isnil', which: 1, v: x[0], type: BOOL }, [step(missing)], [keep])];
     out.push({ s: 'while', cond: bin('<', i, len), body: [when(lop('holds', [xs, i], BOOL), [x[1], ...take]), step(i)] });
     const n = held('n', lop('length', [a], F64));
     const c = held('c', lop('slice', [a], list));
@@ -197,7 +199,7 @@ function sorted(b: Body, list: EirType & { k: 'list' }, xs: Expr, later: (l: Exp
     out.push({ s: 'while', cond: bin('<', width, n), body: merge });
     const j = held('j', num(0));
     out.push({ s: 'while', cond: bin('<', j, n), body: [run(lop('set', [xs, j, at(j)], VOID)), step(j)] });
-    if (list.elem.k !== 'f64') {
+    if (nothing) {
         const none: Expr = { e: 'as', v: { e: 'nil', which: 1, type: withNil(list.elem, (list.elem.nil ?? 0) | 1) }, type: list.elem };
         out.push({ s: 'while', cond: both(bin('<', j, len), bin('>', missing, num(0))), body: [run(lop('set', [xs, j, none], VOID)), step(j), set(missing, bin('+', missing, num(-1)))] });
     }

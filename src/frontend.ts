@@ -61,7 +61,7 @@ import {
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type LeafEnc, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
-    type MathFn, type ArrayElem, typeName, mapHolds, KIND, mixKind, mixOf, type FamilyMember, type MixKind, CALL, START, STATE, usesState, ARRAY_CTORS, type FnEnv, type StructDef, isRef, heldBy, sameType, withNil, type Nil,
+    type MathFn, type ArrayElem, typeName, mayHold, heldElem, KIND, mixKind, mixOf, type FamilyMember, type MixKind, CALL, START, STATE, usesState, ARRAY_CTORS, type FnEnv, type StructDef, isRef, heldBy, sameType, withNil, type Nil,
 } from './eir';
 
 /** How a module function's types are read: through the checker, objects included. */
@@ -415,7 +415,7 @@ export interface Closures {
     has(name: string): boolean;
     /** A name of the module's own, after `said`. */
     name(said: string): string;
-    lowerer(precise: boolean): SystemLowerer;
+    lowerer(precise: boolean, guarded: boolean): SystemLowerer;
     /** The field of the module's that holds a function declared by name as a value: one object, wherever it is named. */
     named(entry: Entry): { readonly name: string; readonly type: EirType } | string;
 }
@@ -501,6 +501,11 @@ class SystemLowerer {
      * lowered so when, lowered plainly, it could tell the NaN it reads from the undefined JS does (lowerModule).
      */
     precise = false;
+    /**
+     * Whether a value TypeScript takes to be there, and which may not be, throws where it is given to a place that
+     * could not hold undefined, which JS puts there: for a function that could not be compiled otherwise.
+     */
+    guarded = false;
     /**
      * Statements an expression needs run before the statement it is in — a
      * random draw, taken where C cannot reorder it. Null in a pure helper,
@@ -617,7 +622,7 @@ class SystemLowerer {
         if (!shape) throw new NotInSubset(node, `a function of a type this layer does not hold: ${this.types!.blame(checker.getTypeAtLocation(node))}`);
         const runs = this.closures.name(`${this.title}.${own.name ?? 'fn'}`);
         const made = this.types!.env(type.name, runs, own.direct ?? false);
-        const child = this.closures.lowerer(this.precise);
+        const child = this.closures.lowerer(this.precise, this.guarded);
         child.parent = this;
         child.title = runs;
         child.ownName = own.name ?? (ts.isFunctionExpression(node) && node.name ? node.name.text : null);
@@ -807,7 +812,7 @@ class SystemLowerer {
         const most = method === 'reduce' ? 2 : 1;
         if (given.length > most || (method !== 'sort' && given.length < 1)) throw new NotInSubset(node, `${method} with ${given.length} arguments`);
         if (method === 'reduce' && given.length < 2) throw new NotInSubset(node, 'reduce with no initial value');
-        if (method === 'sort' && !given[0] && list.elem.k === 'obj') throw new NotInSubset(node, 'a sort of objects by their text');
+        if (method === 'sort' && !given[0] && (list.elem.nil || (list.elem.k !== 'f64' && list.elem.k !== 'string'))) throw new NotInSubset(node, `a sort of ${typeName(list.elem)}s by their text`);
         const sent: readonly EirType[] = method === 'sort' ? [list.elem, list.elem] : [...(method === 'reduce' ? [out] : []), list.elem, F64, list];
         const ret: EirType = method === 'forEach' ? VOID : method === 'map' ? (out as { elem: EirType }).elem : method === 'reduce' ? out : method === 'sort' ? F64 : BOOL;
         let f: Expr | null = null;
@@ -1236,7 +1241,10 @@ throw new NotInSubset(p.type ?? p, this.types
 
     /** Element `i` of `v`, a tuple or an array, as a pattern takes it. */
     private elementOf(node: ts.Node, v: Expr, i: number): Expr {
-        if (v.type.k === 'list') return { e: 'lop', op: 'get', args: [v, { e: 'const', value: i, type: F64 }], type: v.type.elem.k === 'f64' ? withNil(F64, 1) : v.type.elem };
+        if (v.type.k === 'list') {
+            const at: Expr = { e: 'const', value: i, type: F64 };
+            return v.type.elem.k === 'f64' && !v.type.elem.nil ? { e: 'lop', op: 'get', args: [v, at], type: withNil(F64, 1) } : heldElem(v, at);
+        }
         if (!this.tupleOf(v.type)) throw new NotInSubset(node, `an array pattern of a ${typeName(v.type)}`);
         return this.partOf(node, v, String(i));
     }
@@ -1290,6 +1298,10 @@ throw new NotInSubset(p.type ?? p, this.types
      * bare `null` of the type wanted. Refused where they differ in more than that.
      */
     private fit(node: ts.Node, e: Expr, want: EirType, what = 'a value'): Expr {
+        if (this.guarded && e.e !== 'nil' && !want.nil && want.k !== 'mix') {
+            const from = e.e === 'as' && e.v.e !== 'nil' ? e.v : e;
+            if (from.type.nil && sameType(withNil(from.type, 0), want)) return { e: 'needs', v: from, name: node.getText().slice(0, 40), type: want };
+        }
         if (sameType(e.type, want)) return e;
         if (e.e !== 'nil' && !e.type.nil && this.fnOf(want) && this.fnOf(e.type) && !sameType(e.type, withNil(want, 0))) {
             return this.fit(node, this.adapted(node, e, withNil(want, 0) as EirType & { k: 'obj' }), want, what);
@@ -1413,7 +1425,7 @@ throw new NotInSubset(p.type ?? p, this.types
         if (l.type.k !== r.type.k) throw new NotInSubset(node, `a ${typeName(l.type)} compared with a ${typeName(r.type)}`);
         switch (l.type.k) {
             case 'string': return { e: 'strop', op: 'eq', args: [l, r], type: BOOL };
-            case 'f64': case 'bool': return l.type.nil || r.type.nil ? { e: 'nileq', l, r, type: BOOL } : { e: 'bin', op: '==', l, r, type: BOOL };
+            case 'f64': case 'bool': return l.type.nil || r.type.nil || l.type.k === 'bool' ? { e: 'nileq', l, r, type: BOOL } : { e: 'bin', op: '==', l, r, type: BOOL };
             case 'obj': return { e: 'oop', op: 'same', args: [l, r], field: '', type: BOOL };
             default: throw new NotInSubset(node, `a ${typeName(l.type)} compared`);
         }
@@ -2026,7 +2038,8 @@ throw new NotInSubset(p.type ?? p, this.types
             // An element TypeScript says is there, held as one that may not be, for what asks later.
             if (this.precise && value.e === 'as' && value.type.k === 'f64' && value.v.type.nil) value = value.v;
             // So is an entry a table may lack.
-            if ((value.e === 'as' || value.e === 'needs') && value.v.e === 'cop' && value.v.op === 'get' && value.type.k !== 'f64' && (value.v.args[0]!.type as { table?: true }).table) value = value.v;
+            if ((value.e === 'as' || value.e === 'needs') && value.type.k !== 'f64' && ((value.v.e === 'cop' && value.v.op === 'get' && (value.v.args[0]!.type as { table?: true }).table)
+                || (value.v.e === 'lop' && (value.v.op === 'get' || value.v.op === 'pop')))) value = value.v;
             if (value.type.k === 'struct') {
                 // A `let` could be pointed at another object later, and one made
                 // in a loop would then outlive the pass that made it.
@@ -2194,7 +2207,7 @@ throw new NotInSubset(p.type ?? p, this.types
                     if (!ts.isIdentifier(name)) { binds.push(...this.takeApart(name, value)); return; }
                     binds.push(...this.bind(name, value, false));
                 };
-                if (t.k === 'list') bind(decl.name, this.element({ e: 'lop', op: 'get', args: [read(of), read(i)], type: t.elem }));
+                if (t.k === 'list') bind(decl.name, t.elem.k === 'f64' && !t.elem.nil ? this.element({ e: 'lop', op: 'get', args: [read(of), read(i)], type: t.elem }) : heldElem(read(of), read(i)));
                 else if (t.k === 'set') bind(decl.name, at('keyAt', t.key));
                 else if (t.k === 'map' && taken === 'keys') {
                     const key = at('keyAt', t.key);
@@ -3310,6 +3323,8 @@ throw new NotInSubset(p.type ?? p, this.types
         const e = this.expr(node);
         const key = (coll.type as { key: EirType }).key;
         if (sameType(e.type, key) || (key.k === 'f64' && e.type.k === 'entity')) return e;
+        // One of several, or an object said to be one of a kind of its own.
+        if (key.nil || (key.k !== 'f64' && key.k !== 'string')) return this.valueFor(node, key, 'the key');
         throw new NotInSubset(node, `the key is a ${typeName(e.type)}, and the collection is keyed by ${typeName(key)}s`);
     }
 
@@ -3448,7 +3463,7 @@ throw new NotInSubset(p.type ?? p, this.types
             case 'join': {
                 arity(0, 1);
                 const by: Expr = node.arguments[0] ? this.expr(node.arguments[0]) : { e: 'text', value: ',', type: STRING };
-                if (by.type.k !== 'string' || (elem.k !== 'string' && elem.k !== 'f64')) throw new NotInSubset(node, `join of a ${typeName(receiver.type)}`);
+                if (by.type.k !== 'string' || (elem.k !== 'string' && (elem.k !== 'f64' || elem.nil))) throw new NotInSubset(node, `join of a ${typeName(receiver.type)}`);
                 return this.lib(node, elem.k === 'string' ? 'join' : 'joinNumbers', [receiver, by], STRING);
             }
             case 'at': {
@@ -3521,6 +3536,8 @@ throw new NotInSubset(p.type ?? p, this.types
 
     /** A value as JS's `+` and `${}` make it a string: ToString of a number or a boolean. */
     private toText(node: ts.Node, e: Expr): Expr {
+        // A number or a boolean TypeScript takes to be there is still written as the nothing it may be.
+        if (e.e === 'as' && e.v.type.nil && (e.v.type.k === 'f64' || e.v.type.k === 'bool') && e.v.e !== 'nil') return this.toText(node, e.v);
         if (e.type.k === 'string') return e;
         // Written out, nothing is the word for it.
         if (e.type.nil && (e.type.k === 'f64' || e.type.k === 'bool')) {
@@ -3529,7 +3546,7 @@ throw new NotInSubset(p.type ?? p, this.types
                 const word = (which: 1 | 2, rest: Expr): Expr => (nil & which ? {
                     e: 'select', cond: { e: 'isnil', which, v, type: BOOL }, then: { e: 'text', value: which === 1 ? 'undefined' : 'null', type: STRING }, otherwise: rest, type: STRING,
                 } : rest);
-                return word(1, word(2, this.toText(node, { e: 'as', v, type: withNil(e.type, 0) })));
+                return word(1, word(2, e.type.k === 'f64' ? { e: 'strop', op: 'fromNumber', args: [{ e: 'as', v, type: F64 }], type: STRING } : { e: 'strop', op: 'fromBool', args: [{ e: 'as', v, type: BOOL }], type: STRING }));
             });
         }
         if (e.type.k === 'mix') {
@@ -3760,7 +3777,9 @@ throw new NotInSubset(p.type ?? p, this.types
             const k = reads ? this.once(key, pre) : key;
             const elem = (list.type as { elem: EirType }).elem;
             let value: Expr;
-            if (elem.k === 'f64') {
+            if (reads && (elem.nil || elem.k === 'mix')) {
+                value = this.fit(node, this.stepped(node, unary, this.narrowed(target, { e: 'lop', op: 'get', args: [xs, k], type: withNil(elem, (elem.nil ?? 0) | 1) }), 'an array element'), elem);
+            } else if (elem.k === 'f64' && !elem.nil) {
                 value = this.writtenValue(node, unary, { e: 'lop', op: 'get', args: [xs, k], type: F64 }, 'an array element');
             } else if (elem.k === 'string' && !unary && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) {
                 // The element read (undefined, if not there, joins as "undefined"), then joined.
@@ -4306,7 +4325,9 @@ throw new NotInSubset(p.type ?? p, this.types
 
     /** `e`, an element read, as this function reads one (`precise`). */
     private element(e: Expr): Expr {
-        return this.precise && e.type.k === 'f64' ? { ...e, type: withNil(e.type, 1) } as Expr : e;
+        const { type } = e;
+        if (type.k === 'obj' || type.k === 'string' || (type.k === 'f64' && !type.nil && !this.precise)) return e;
+        return { ...e, type: withNil(type, (type.nil ?? 0) | 1) } as Expr;
     }
 
     private expr(node: ts.Expression): Expr {
@@ -4426,7 +4447,7 @@ throw new NotInSubset(p.type ?? p, this.types
                 if (eq && !this.loose(node)) return no({ e: 'nileq', l, r, type: BOOL });
                 throw new NotInSubset(node, `operator '${tokenText(node.operatorToken.kind)}' on a value that may be undefined or null`);
             }
-            if (this.names && eq && !this.loose(node) && (l.type.k === 'mix' || r.type.k === 'mix')) return no(this.equal(node, l, r));
+            if (this.names && eq && !this.loose(node) && (l.type.k === 'mix' || r.type.k === 'mix' || (l.type.k === 'bool' && r.type.k === 'bool'))) return no(this.equal(node, l, r));
             // A field's string against a literal: the literal's id.
             if (l.type.k === 'str' || r.type.k === 'str') { l = fieldString(l); r = fieldString(r); }
             if (l.type.k === 'string' || r.type.k === 'string') return this.textBinary(node, op, l, r);
@@ -5259,6 +5280,8 @@ export interface ModuleLowering {
     readonly diagnostics: readonly Diagnostic[];
     /** The exported functions that did not lower, and why: what a wrapper leaves to JS. */
     readonly refused: readonly { readonly name: string; readonly why: string }[];
+    /** The functions that throw where JS would put undefined in a place typed to hold none (`guarded`). */
+    readonly guarded: ReadonlySet<string>;
     /** The object shapes the functions use, by name. */
     readonly structs: ReadonlyMap<string, StructDef>;
     /** The module's variables the functions hold (`STATE`'s fields). */
@@ -5346,14 +5369,17 @@ function refuseUndefinedInHelpers(fns: Map<string, EirFn>, failures: Map<string,
  */
 function refuseUndefinedComparisons(
     fns: Map<string, EirFn>, failures: Map<string, string>,
-    /** The function lowered so that an element that is not there is undefined itself (`precise`), or null when it cannot be. */
-    precisely: (name: string) => EirFn | null = () => null,
+    /**
+     * The function lowered so that an element that is not there is undefined itself (`precise`), and where that is not
+     * enough so that one put where undefined cannot be throws (`guarded`), or null when it cannot be.
+     */
+    precisely: (name: string, guarded: boolean) => EirFn | null = () => null,
     needs: (f: EirFn) => readonly string[] = () => [],
     remake: () => void = () => {},
     /** The function whose lowering made `name`: one refused is lowered again with it. */
     whole: (name: string) => string = (name) => name,
 ): void {
-    const tried = new Set<string>();
+    const tried = new Map<string, number>();
     for (;;) {
         const ssa = new Map([...fns].map(([n, f]) => [n, buildSsa(f)]));
         const ranges = analyzeModule(ssa);
@@ -5382,8 +5408,9 @@ function refuseUndefinedComparisons(
             // Once more, telling the two apart: slower where it reads arrays, so only where it matters.
             const of = whole(n);
             if (redone.has(of)) { if (of !== n) fns.delete(n); continue; }
-            const again = tried.has(of) ? null : precisely(of);
-            tried.add(of);
+            const times = tried.get(of) ?? 0;
+            const again = times > 1 ? null : precisely(of, times === 1);
+            tried.set(of, times + 1);
             if (again) {
                 redone.add(of);
                 fns.set(of, again);
@@ -5594,21 +5621,44 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
     const familyTypes = new Map<string, ts.Type[]>();
     const shaped = new Set<string>();
     const isShape = (t: ts.Type): boolean => fieldsOf(t) !== null && !instanceOf(t) && !checker.isTupleType(t) && !collOf(t) && !typedArrayOf(t) && !branded(t);
+    /** One family made of `objs`, each a shape with a key, or false where one has its shape already. */
+    const link = (objs: readonly ts.Type[], stack: ts.Type[]): boolean => {
+        const keys = objs.map((u) => keyOf(u, stack)!);
+        const fresh = objs.filter((u, i) => {
+            const list = familyTypes.get(keys[i]!) ?? [];
+            if (!list.includes(u)) list.push(u);
+            familyTypes.set(keys[i]!, list);
+            const a = find(keys[0]!), b = find(keys[i]!);
+            if (a === b) return i === 0;
+            if (shaped.has(a) || shaped.has(b)) return true;
+            parents.set(b, a);
+            return true;
+        });
+        if (keys.some((k) => find(k) !== find(keys[0]!))) return false;
+        if (fresh.length < 2) return true;
+        // A field two of them have is one place: the objects they each hold there are of one family too.
+        const names = new Map<string, ts.Type[]>();
+        for (const u of objs) for (const p of fieldsOf(u)!) names.set(nameOf(p), [...(names.get(nameOf(p)) ?? []), checker.getTypeOfSymbol(p)]);
+        for (const list of names.values()) if (list.length > 1) together(list, stack);
+        return true;
+    };
+    /** The objects each of `list` is, or holds as its elements or values, made families. */
+    const together = (list: readonly ts.Type[], stack: ts.Type[]): void => {
+        const all = list.flatMap((t) => { const at = split(t).t; return at.isUnion() ? at.types : [at]; });
+        const objs = all.filter(isShape).filter((u) => keyOf(u, stack) !== null);
+        if (objs.length > 1) link(objs, stack);
+        const elems = all.flatMap((t) => { const e = elemOf(t); return e ? [e] : []; });
+        if (elems.length > 1) together(elems, stack);
+        const values = all.flatMap((t) => { const c = collOf(t); return c && c.kind !== 'set' ? [c.args[1]!] : []; });
+        if (values.length > 1) together(values, stack);
+    };
     const unionKey = (t: ts.UnionType, stack: ts.Type[]): string | null => {
         const objs = t.types.filter(isShape);
         const others = t.types.filter((u) => !isShape(u));
         const keys = objs.map((u) => keyOf(u, stack));
         const rest = others.map((u) => keyOf(u, stack));
         if (keys.some((k) => !k) || rest.some((k) => !k)) return null;
-        for (const [i, u] of objs.entries()) {
-            const list = familyTypes.get(keys[i]!) ?? [];
-            if (!list.includes(u)) list.push(u);
-            familyTypes.set(keys[i]!, list);
-            const a = find(keys[0]!), b = find(keys[i]!);
-            if (a === b) continue;
-            if (shaped.has(a) || shaped.has(b)) return null;
-            parents.set(b, a);
-        }
+        if (!link(objs, stack)) return null;
         const named = [...new Set([...keys, ...rest] as string[])].sort().join('|');
         if (others.length > 0) return `<${named}>`;
         const key = `{any ${named}}`;
@@ -5672,7 +5722,7 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         const elem = elemOf(t);
         if (elem) {
             const e = keyOf(elem, stack);
-            return e && e !== 'bool' ? `${e}[]` : null;
+            return e ? `${e}[]` : null;
         }
         if (stack.length > (names ? 60 : 8)) return null;
         const at = stack.indexOf(t);
@@ -5758,7 +5808,7 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         const info = { arrays: instanceOf(t) !== null || checker.isTupleType(t) || recursive.has(t), inside: [] as string[] };
         seen.set(key, info);
         for (const p of props) {
-            let ft = split(checker.getTypeOfSymbol(p)).t;
+            const ft = split(checker.getTypeOfSymbol(p)).t;
             // A string is counted, as an array is: a shape holding one is held by reference. So is a Set or a Map,
             // and the shapes a Map holds are held by reference too.
             if (stringLike(ft) || typedArrayOf(ft) || signatureOf(ft) || (names && ft.isUnion() && !numberLike(ft) && !(ft.flags & ts.TypeFlags.BooleanLike))) info.arrays = true;
@@ -5768,11 +5818,10 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
                 coll.args.forEach(noteHeld);
                 continue;
             }
-            while (elemOf(ft)) {
+            if (elemOf(ft)) {
                 info.arrays = true;
-                ft = split(elemOf(ft)!).t;
-                const k = note(ft);
-                if (k?.startsWith('{')) inArrays.add(k);
+                noteHeld(ft);
+                continue;
             }
             const k = note(ft);
             note(checker.getTypeOfSymbol(p));
@@ -5829,10 +5878,10 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         if (coll && endless()) return null;
         if (coll) {
             const key = of(coll.args[0]!, depth + 1);
-            if (!key || key.nil || (key.k !== 'f64' && key.k !== 'string')) return null;
+            if (!key || !mayHold(key) || (coll.kind === 'table' && (key.nil || (key.k !== 'f64' && key.k !== 'string')))) return null;
             if (coll.kind === 'set') return { k: 'set', key };
             const value = of(coll.args[1]!, depth + 1);
-            if (!value || !mapHolds(value)) return null;
+            if (!value || !mayHold(value)) return null;
             return { k: 'map', key, value, ...(coll.kind === 'table' ? { table: true } : {}) };
         }
         if (t.flags & ts.TypeFlags.BooleanLike) return BOOL;
@@ -5850,9 +5899,9 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         if (elem) {
             // number[] or an array of objects held by reference: at the top, or as a field of such an object.
             if (numberLike(elem)) return NUMBERS;
+            if (endless()) return null;
             const e = of(elem, depth + 1);
-            if (e?.nil && e.k === 'f64') return null;
-            return e && (e.k === 'obj' || e.k === 'string') ? { k: 'list', elem: e } : null;
+            return e && mayHold(e) ? { k: 'list', elem: e } : null;
         }
         if (depth > (names ? 60 : 8)) return null;
         const sig = signatureOf(t);
@@ -5939,6 +5988,15 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
             if (!ft) return refuse();
             fields.push([n, withNil(ft, nil)]);
         }
+        const family = structs.get(name)!.family!.map((m, i): FamilyMember => {
+            const own = m.fields.flatMap((n): [string, EirType][] => {
+                const shared = fields.find(([f]) => f === n)![1];
+                const t = shared.k === 'mix' ? of(checker.getTypeOfSymbol(fieldsOf(all[i]!)!.find((p) => nameOf(p) === n)!), depth + 1) : null;
+                return t && !sameType(withNil(t, 0), withNil(shared, 0)) ? [[n, t]] : [];
+            });
+            return own.length > 0 ? { ...m, types: Object.fromEntries(own) } : m;
+        });
+        structs.set(name, { ...structs.get(name)!, family });
         return { k: 'obj', name };
     };
     /** A shape of the module's own making, under a name after `base`. */
@@ -5990,12 +6048,8 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         if (t && !walked.has(t)) {
             walked.add(t);
             note(t);
-            let base = split(t).t;
-            while (elemOf(base)) {
-                base = split(elemOf(base)!).t;
-                const k = note(base);
-                if (k?.startsWith('{')) inArrays.add(k);
-            }
+            const base = split(t).t;
+            if (elemOf(base)) noteHeld(elemOf(base)!);
             // One left out is nothing until it is given its default.
             const default_ = names && ts.isParameter(node) && node.initializer ? keyOf(split(t).t) : null;
             if (default_?.startsWith('{')) inArrays.add(default_);
@@ -6059,7 +6113,7 @@ function moduleTypes(checker: ts.TypeChecker, names: ModuleNames | null = null):
         const own = !cls && !collOf(t) && t.getSymbol()?.declarations?.some((d) => /[\\/]lib\.[^\\/]+\.d\.ts$/.test(d.getSourceFile().fileName));
         if (own && !name.startsWith('__')) return `${at} is a ${name}`;
         if (checker.getIndexInfosOfType(t).length > 0) return `${at} is an object used as a table`;
-        if (t.isClass()) return `${at} is an instance of a class of another module`;
+        if (t.isClass() && !cls) return `${at} is an instance of a class of another module`;
         const props = fieldsOf(t);
         if (!props) return `${at} is an object with no fields`;
         for (const p of props) {
@@ -6138,7 +6192,7 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
             const t = types.of(checker.getTypeAtLocation(v.decl.name));
             const at = !t || t.k === 'struct' || t.k === 'array' || t.k === 'void' ? `a module variable this layer does not hold: ${types.blame(checker.getTypeAtLocation(v.decl.name))}`
                 : !v.decl.initializer && !((t.nil ?? 0) & 1) ? 'a module variable with no first value'
-                    : names.reach(v).has(LOADING) ? 'a module variable that code run as the module loads may read or change'
+                    : names.reach(v).has(LOADING) && !names.unchanging(v) ? 'a module variable that code run as the module loads may read or change'
                         : { name: v.name, type: t };
             held.set(v, at);
             if (typeof at !== 'string') {
@@ -6160,7 +6214,7 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
             add: (f, owner) => { values.set(f.name, f); fns.set(f.name, f); ownerOf.set(f.name, ownerOf.get(owner) ?? owner); },
             has: (name) => values.has(name) && fns.has(name),
             name: (said) => names.own(said),
-            lowerer: (precise) => lowering(precise),
+            lowerer: (precise, guarded) => lowering(precise, guarded),
             named: (entry) => {
                 const known = named.get(entry);
                 if (known) return known;
@@ -6184,7 +6238,7 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
                 return at;
             },
         };
-        const lowering = (precise: boolean): SystemLowerer => {
+        const lowering = (precise: boolean, guarded = false): SystemLowerer => {
             const lowerer = new SystemLowerer(new Map(), new Map(), consts, signatures, failures);
             lowerer.types = types;
             lowerer.names = names;
@@ -6192,6 +6246,7 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
             lowerer.closures = closures;
             lowerer.helper = true;
             lowerer.precise = precise;
+            lowerer.guarded = guarded;
             return lowerer;
         };
         /** `run`'s answer, or null and why `name` is refused. */
@@ -6215,8 +6270,8 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
             });
             if (f) signatures.set(c.name, f);
         }
-        const body = (c: Entry, ret: EirType, precise: boolean): EirFn | null =>
-            attempt(c.name, () => lowering(precise).lowerEntry(c, ret, selfOf(c)));
+        const body = (c: Entry, ret: EirType, precise: boolean, guarded = false): EirFn | null =>
+            attempt(c.name, () => lowering(precise, guarded).lowerEntry(c, ret, selfOf(c)));
         for (const c of candidates) {
             const signature = signatures.get(c.name);
             if (!signature) continue;
@@ -6266,9 +6321,11 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
         };
         // A body that did not lower leaves its callers calling nothing.
         refuseCallersOfMissing(fns, failures, needs, calls);
-        refuseUndefinedComparisons(fns, failures, (name) => {
+        const guarded = new Set<string>();
+        refuseUndefinedComparisons(fns, failures, (name, guard) => {
+            if (guard) guarded.add(name); else guarded.delete(name);
             const c = candidates.find((x) => x.name === name);
-            return c ? body(c, signatures.get(name)!.ret, true) : null;
+            return c ? body(c, signatures.get(name)!.ret, true, guard) : null;
         }, needs, calls, (name) => ownerOf.get(name) ?? name);
         const open = new Map(candidates.map((c) => [c.name, c.open]));
         const refused = candidates.filter((c) => c.exported && !fns.has(c.name));
@@ -6283,9 +6340,10 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
         return {
             fns: lowered, structs: usedShapes(lowered, types.structs), diagnostics,
             exports: candidates.filter((c) => c.exported && fns.has(c.name)).map((c) => c.name),
+            guarded: new Set([...guarded].filter((n) => fns.has(n))),
             refused: refused.map((c) => ({ name: c.name, why: failures.get(c.name) ?? 'not lowered' })),
             variables: [...held].flatMap(([v, at]) => (typeof at === 'string' || !fns.has(START + v.name) ? [] : [{
-                name: v.name, exported: v.exported, changes: changes(v, at.type),
+                name: v.name, exported: v.exported, changes: !names.unchanging(v) && changes(v, at.type),
                 reach: new Map([...names.reach(v)].filter((n) => open.has(n)).map((n) => [n, open.get(n)!])),
             }])),
         };

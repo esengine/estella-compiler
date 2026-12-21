@@ -17,7 +17,7 @@ import { engine } from './engine';
 import {
     MATH_FNS, F64, sameType,
     type CompShape, type EirFn, type EirSystem, type EirType, type Expr, type Local, type Place, type Stmt,
-    typeName, withNil, mapHolds,
+    typeName, withNil, mayHold,
     type StructDef,
 } from './eir';
 
@@ -158,7 +158,7 @@ class Verifier {
                 const list = e.op === 'make' ? e.type : ts[0];
                 if (!list || list.k !== 'list') { this.fail(`list.${e.op} on a ${list ? typeName(list) : '?'}`); return e.type; }
                 const elem = list.elem;
-                if (elem.k !== 'f64' && elem.k !== 'obj' && elem.k !== 'string') this.fail(`an array of ${typeName(elem)}`);
+                if (!mayHold(elem)) this.fail(`an array of ${typeName(elem)}`);
                 // What each argument after the array is: an element, the array again, or a number.
                 const want = (k: number): EirType => {
                     if (e.op === 'make' || e.op === 'push') return elem;
@@ -233,8 +233,8 @@ class Verifier {
                 const coll = e.op === 'make' ? e.type : ts[0];
                 if (!coll || (coll.k !== 'set' && coll.k !== 'map')) { this.fail(`coll.${e.op} on a ${coll ? typeName(coll) : '?'}`); return e.type; }
                 const map = coll.k === 'map';
-                if (coll.key.k !== 'f64' && coll.key.k !== 'string') this.fail(`a collection keyed by ${typeName(coll.key)}`);
-                if (map && !mapHolds(coll.value)) this.fail(`a Map of ${typeName(coll.value)}`);
+                if (!mayHold(coll.key)) this.fail(`a collection keyed by ${typeName(coll.key)}`);
+                if (map && !mayHold(coll.value)) this.fail(`a Map of ${typeName(coll.value)}`);
                 if ((e.op === 'add' && map) || ((e.op === 'set' || e.op === 'get' || e.op === 'valueAt') && !map)) this.fail(`coll.${e.op} on a ${typeName(coll)}`);
                 // The collection, then a key (a number key may be given an entity, a number in JS), then a map's value.
                 const key = (t: EirType | null): boolean => !t || sameType(t, coll.key) || (coll.key.k === 'f64' && t.k === 'entity');

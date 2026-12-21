@@ -136,19 +136,19 @@ export function usesState(body: unknown): boolean {
 }
 
 /** How a value of type `t` says what it is among others: a kind of its own, or null for one that has none. */
-export type MixKind = 'num' | 'bool' | 'str' | 'list' | 'olist' | 'slist' | 'obj' | 'buf';
+export type MixKind = 'num' | 'bool' | 'str' | 'list' | 'olist' | 'slist' | 'alist' | 'obj' | 'buf';
 export function mixKind(t: EirType): MixKind | null {
     switch (t.k) {
         case 'f64': return 'num';
         case 'bool': return 'bool';
         case 'string': return 'str';
-        case 'list': return t.elem.k === 'obj' ? 'olist' : t.elem.k === 'string' ? 'slist' : t.elem.k === 'f64' ? 'list' : null;
+        case 'list': return t.elem.k === 'obj' ? 'olist' : t.elem.k === 'string' ? 'slist' : t.elem.k === 'f64' && !t.elem.nil ? 'list' : 'alist';
         case 'obj': return 'obj';
         case 'buf': return 'buf';
         default: return null;
     }
 }
-const MIX_ORDER: readonly MixKind[] = ['num', 'bool', 'str', 'list', 'olist', 'slist', 'obj', 'buf'];
+const MIX_ORDER: readonly MixKind[] = ['num', 'bool', 'str', 'list', 'olist', 'slist', 'alist', 'obj', 'buf'];
 
 /** One type for a value of any of `types`, or null where two of them could not be told apart. */
 export function mixOf(types: readonly EirType[]): EirType | null {
@@ -175,6 +175,8 @@ export interface FamilyMember {
     readonly optional: readonly string[];
     /** The fields whose type is one value: what tells the types apart. */
     readonly tags: Readonly<Record<string, string | number | boolean>>;
+    /** What it holds in a field the family's shape holds one of several types in, where that is fewer. */
+    readonly types?: Readonly<Record<string, EirType>>;
 }
 
 /** What a call of a function held as a value goes through, before the name of its shape. */
@@ -273,14 +275,31 @@ export function cyclicShapes(structs: ReadonlyMap<string, StructDef>): Set<strin
     return out;
 }
 
-/** Whether a Map or a table may hold values of `t`. */
-export const mapHolds = (t: EirType): boolean => ['f64', 'bool', 'string', 'obj', 'list', 'buf', 'mix'].includes(t.k);
+/** Whether an array, a Set or a Map may hold values of `t`. */
+export const mayHold = (t: EirType): boolean => t.k === 'f64' || t.k === 'bool' || isRef(t);
 
-/** A Set's or a Map's kind, as its C is named (runtime.ts CollKey, CollVal): its key's letter, then a Map's value's. */
+/** Whether an array holds elements of `t` as they are; any other is boxed (runtime/any.h), in codegen alone. */
+export const nativeElem = (t: EirType): boolean => (t.k === 'f64' && !t.nil) || t.k === 'obj' || t.k === 'string';
+
+/**
+ * Element `i` of array `xs`, which holds it unless it is a hole: undefined, which throws where the element's type
+ * could not hold it.
+ */
+export function heldElem(xs: Expr, i: Expr): Expr {
+    const { elem } = xs.type as { readonly elem: EirType };
+    const get = (type: EirType): Expr => ({ e: 'lop', op: 'get', args: [xs, i], type });
+    if (elem.k === 'obj' || elem.k === 'string' || (elem.nil ?? 0) & 1) return get(elem);
+    const v = get(withNil(elem, (elem.nil ?? 0) | 1));
+    // One that may be null says itself which nothing it is; one of several types does too.
+    return elem.nil || elem.k === 'mix' ? { e: 'as', v, type: elem } : { e: 'needs', v, name: 'element', type: elem };
+}
+
+/** A Set's or a Map's kind, as its C is named (runtime.ts CollKey, CollVal): its key's letter, then a Map's value's; `m` is boxed. */
 export function collKind(t: EirType): string {
-    const letter = (x: EirType): string => (x.k === 'list' ? (x.elem.k === 'obj' ? 'L' : x.elem.k === 'string' ? 'S' : 'l')
-        : x.k === 'string' ? 's' : x.k === 'obj' ? 'o' : x.k === 'bool' ? 'b' : x.k === 'buf' ? 'B' : x.k === 'mix' ? 'm' : 'n');
-    return t.k === 'set' || t.k === 'map' ? letter(t.key) + (t.k === 'map' ? letter(t.value) : '') : '';
+    const key = (x: EirType): string => (x.nil ? 'm' : x.k === 'f64' ? 'n' : x.k === 'string' ? 's' : x.k === 'obj' ? 'o' : 'm');
+    const value = (x: EirType): string => (x.k === 'list' && nativeElem(x.elem) ? (x.elem.k === 'obj' ? 'L' : x.elem.k === 'string' ? 'S' : 'l')
+        : x.k === 'string' ? 's' : x.k === 'obj' ? 'o' : x.k === 'bool' ? 'b' : x.k === 'buf' ? 'B' : x.k === 'f64' ? 'n' : 'm');
+    return t.k === 'set' || t.k === 'map' ? key(t.key) + (t.k === 'map' ? value(t.value) : '') : '';
 }
 
 /** The types a counted value of type `t` holds directly, and so may let go of: elements, keys, values, fields. */
@@ -806,6 +825,7 @@ export function typeName(t: EirType): string {
         case 'struct': return `struct<${t.name}>`;
         case 'string': return 'string';
         case 'list': return `${typeName(t.elem)}[]`;
+        case 'set': return `set<${typeName(t.key)}>`;
         case 'map': return `${t.table ? 'table' : 'map'}<${typeName(t.key)}, ${typeName(t.value)}>`;
         case 'obj': return `obj<${t.name}>`;
         case 'query': return `query<${t.args.map((a) => (a.mut ? `mut ${a.comp}` : a.comp)).join(', ')}>`;

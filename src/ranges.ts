@@ -701,7 +701,7 @@ export function undefinedList(f: SsaFn, r: Ranges): string | null {
         if (inst.op !== 'lop') continue;
         // An array of strings or objects holds undefined as itself: only an array of numbers conflates it with NaN.
         const list = inst.fn === 'make' ? inst.type : f.values[inst.args[0]!]!.type;
-        if (list.k !== 'list' || list.elem.k !== 'f64') continue;
+        if (list.k !== 'list' || list.elem.k !== 'f64' || list.elem.nil) continue;
         const at = (k: number) => (inst.args[k] === undefined ? null : r.of(inst.args[k]!));
         const undef = (k: number): boolean => { const x = at(k); return x !== null && gone(x); };
         switch (inst.fn) {

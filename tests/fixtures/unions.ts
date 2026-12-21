@@ -71,3 +71,8 @@ export function staleText(n: number): number { loose = 'abc' as typeof loose; if
 export function staleTags(n: number): number { fig = shape(1); if (fig.kind === 'box') { change(n); return fig.tags.length; } return 0; }
 export function stalePush(n: number): number { fig = shape(1); if (fig.kind === 'box') { change(n); fig.tags.push('q'); } return 0; }
 export function staleList(n: number): number { maybe = [1] as typeof maybe; if (maybe) { change(n); const t = maybe; return t.length; } return 0; }
+/** Kinds that each keep something else under one name. */
+type Track = { type: 'pos'; clips: { at: number; x: number }[]; end: { stop: boolean } } | { type: 'say'; clips: { at: number; text: string }[]; end: { word: string } } | { type: 'none'; clips: number[]; end?: undefined };
+function trackLength(t: Track): number { switch (t.type) { case 'pos': return t.clips.reduce((s, c) => s + c.x, 0) + (t.end.stop ? 1 : 0); case 'say': return t.clips.reduce((s, c) => s + c.text.length, t.end.word.length); default: return t.clips.length; } }
+export function tracks(n: number, s: string): string { const ts: Track[] = [{ type: 'pos', clips: [{ at: 0, x: n }], end: { stop: n > 1 } }, { type: 'say', clips: [{ at: 1, text: s }], end: { word: 'fin' } }, { type: 'none', clips: [1, 2] }]; let out = ''; for (const t of ts) out += `${trackLength(t)},`; const first = ts[0]!; if (first.type === 'pos') first.clips.push({ at: 2, x: 3 }); return out + trackLength(first); }
+export function trackOf(t: Track): number { return trackLength(t); }

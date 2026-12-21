@@ -51,7 +51,13 @@ describe('random programs', () => {
                 .map((d) => `${d.message}\n${sourceOf(source, d.message.split(':')[0]!)}`);
             expect(refused.slice(0, 3), `${where}: the generator wrote only what the layer covers`).toEqual([]);
             // A refused function leaves out the ones calling it as well.
-            names.splice(0, names.length, ...names.filter((n) => lowered.exports.includes(n)));
+            // One that throws where JS stores an undefined answers as JS does only where it does not.
+            const unsure = new Set(lowered.guarded);
+            for (let more = true; more;) {
+                more = false;
+                for (const f of lowered.fns.values()) if (!unsure.has(f.name) && [...unsure].some((u) => JSON.stringify(f.body).includes(`"name":"${u}"`))) { unsure.add(f.name); more = true; }
+            }
+            names.splice(0, names.length, ...names.filter((n) => lowered.exports.includes(n) && !unsure.has(n)));
             for (const f of lowered.fns.values()) expect(verifyFn(f, lowered.fns, lowered.structs), `${where}: ${f.name}`).toEqual([]);
 
             const js = join(dir, 'module.mjs');

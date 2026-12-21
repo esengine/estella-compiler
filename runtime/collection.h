@@ -19,6 +19,7 @@
      ES_CL_KEY_EQ(a, b)  SameValueZero
      ES_CL_KEY_NORM(k)   the key as stored (-0 as +0)
      ES_CL_KEY_RETAIN(k) / ES_CL_KEY_RELEASE(k)
+     ES_CL_KEY_VISIT(k, mode)   cycle.h es_node_contents, of one key
      ES_CL_HAS_VALUE     1 for a Map
      ES_CL_VAL, ES_CL_VAL_RETAIN(v), ES_CL_VAL_RELEASE(v), ES_CL_VAL_UNDEF   a Map's values
      ES_CL_VAL_VISIT(v, mode)   cycle.h es_node_contents, of one value
@@ -28,17 +29,8 @@
 #define ES_CL_PASTE(a, b) ES_CL_PASTE2(a, b)
 #define ES_CL_F(name) ES_CL_PASTE(ES_CL, _##name)
 
-#if defined(ES_CYCLES) && ES_CL_KIND >= 0
-#define ES_CL_NODE 1
-#else
-#define ES_CL_NODE 0
-#endif
-
 typedef struct ES_CL {
-    uint32_t rc;
-#if ES_CL_NODE
-    uint32_t mark;
-#endif
+    es_coll h;
     uint32_t n;       /* entries used, live or empty */
     uint32_t live;    /* JS's size */
     uint32_t cap;     /* entries there is room for */
@@ -52,59 +44,45 @@ typedef struct ES_CL {
     uint32_t *index;  /* an entry's number + 1; 0 is an empty slot */
 } ES_CL;
 
+/* What one holds let go of, or given to what traces cycles (cycle.h es_node_contents); without that, itself too. */
+static void ES_CL_F(own)(void *p, int mode) {
+    ES_CL *c = (ES_CL *)p;
+    uint32_t i;
+    for (i = 0; i < c->n; i++) {
+        if (!c->alive[i]) continue;
+        ES_CL_KEY_VISIT(c->keys[i], mode);
+#if ES_CL_HAS_VALUE
+        ES_CL_VAL_VISIT(c->vals[i], mode);
+#endif
+    }
+    if (mode == 1) return;
+    if (c->keys) ES_DISCARD(c->keys, (size_t)c->cap * sizeof(ES_CL_KEY));
+#if ES_CL_HAS_VALUE
+    if (c->vals) ES_DISCARD(c->vals, (size_t)c->cap * sizeof(ES_CL_VAL));
+#endif
+    if (c->alive) ES_DISCARD(c->alive, (size_t)c->cap);
+    if (c->index) ES_DISCARD(c->index, (size_t)c->hcap * sizeof(uint32_t));
+#ifndef ES_CYCLES
+    ES_REF_FREED();
+    ES_DISCARD(c, sizeof(ES_CL));
+#ifdef ES_REF_COUNT
+    c->h.rc = ES_DEAD;
+#endif
+#endif
+}
 ES_ALLOC_FN ES_CL *ES_CL_F(new)(void) {
     ES_CL *c = (ES_CL *)es_alloc(sizeof(ES_CL));
     memset(c, 0, sizeof(ES_CL));
-    c->rc = 1;
-#if ES_CL_NODE
-    c->mark = ES_CYCLIC | ES_KIND(ES_CL_KIND);
+    c->h.rc = 1;
+    c->h.own = ES_CL_F(own);
+#ifdef ES_CYCLES
+    c->h.mark = ES_CYCLIC | ES_KIND(2);
 #endif
     ES_REF_MADE();
     return c;
 }
-
-static inline ES_CL *ES_CL_F(retain)(ES_CL *c) { if (ES_HELD(c)) { ES_LIVE(c->rc); c->rc++; } return c; }
-
-#if ES_CL_NODE
-/* cycle.h es_node_contents, of one of these: a key is in no cycle. */
-static void ES_CL_F(contents)(ES_CL *c, int mode) {
-    uint32_t i;
-    for (i = 0; i < c->n; i++) {
-        if (!c->alive[i]) continue;
-        if (mode != 1) { ES_CL_KEY_RELEASE(c->keys[i]); }
-        ES_CL_VAL_VISIT(c->vals[i], mode);
-    }
-    if (mode == 1) return;
-    if (c->keys) ES_DISCARD(c->keys, (size_t)c->cap * sizeof(ES_CL_KEY));
-    if (c->vals) ES_DISCARD(c->vals, (size_t)c->cap * sizeof(ES_CL_VAL));
-    if (c->alive) ES_DISCARD(c->alive, (size_t)c->cap);
-    if (c->index) ES_DISCARD(c->index, (size_t)c->hcap * sizeof(uint32_t));
-}
-static inline void ES_CL_F(release)(ES_CL *c) { if (!ES_HELD(c)) return; ES_LIVE(c->rc); es_node_release((es_node *)c); }
-#else
-ES_ALLOC_FN void ES_CL_F(free)(ES_CL *c) {
-    uint32_t i;
-    for (i = 0; i < c->n; i++) {
-        if (!c->alive[i]) continue;
-        ES_CL_KEY_RELEASE(c->keys[i]);
-#if ES_CL_HAS_VALUE
-        ES_CL_VAL_RELEASE(c->vals[i]);
-#endif
-    }
-    ES_REF_FREED();
-    if (c->keys) ES_DISCARD(c->keys, (size_t)c->cap * sizeof(ES_CL_KEY));
-#if ES_CL_HAS_VALUE
-    if (c->vals) ES_DISCARD(c->vals, (size_t)c->cap * sizeof(ES_CL_VAL));
-#endif
-    if (c->alive) ES_DISCARD(c->alive, (size_t)c->cap);
-    if (c->index) ES_DISCARD(c->index, (size_t)c->hcap * sizeof(uint32_t));
-    ES_DISCARD(c, sizeof(ES_CL));
-#ifdef ES_REF_COUNT
-    c->rc = ES_DEAD;
-#endif
-}
-static inline void ES_CL_F(release)(ES_CL *c) { if (!ES_HELD(c)) return; ES_LIVE(c->rc); if (--c->rc == 0) ES_CL_F(free)(c); }
-#endif
+static inline ES_CL *ES_CL_F(retain)(ES_CL *c) { if (ES_HELD(c)) { ES_LIVE(c->h.rc); c->h.rc++; } return c; }
+static inline void ES_CL_F(release)(ES_CL *c) { es_coll_release((es_coll *)c); }
 static inline void ES_CL_F(release_made)(ES_CL *c) { ES_CL_F(release)(c); }
 
 #define ES_CL_NONE 0xFFFFFFFFu
@@ -267,8 +245,7 @@ static inline void ES_CL_F(add)(ES_CL *c, ES_CL_KEY k) {
 #undef ES_CL_KEY_RETAIN
 #undef ES_CL_KEY_RELEASE
 #undef ES_CL_HAS_VALUE
-#undef ES_CL_KIND
-#undef ES_CL_NODE
+#undef ES_CL_KEY_VISIT
 #undef ES_CL_VAL
 #undef ES_CL_VAL_RETAIN
 #undef ES_CL_VAL_RELEASE

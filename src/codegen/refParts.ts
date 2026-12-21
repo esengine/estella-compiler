@@ -8,10 +8,10 @@
  *          their runtime from one answer, so a value one of them can hold the other can too.
  */
 import {
-    allocRuntime, anyRuntime, bufRuntime, cycleKinds, cycleRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
+    allocRuntime, anyListRuntime, anyRuntime, collRuntime, bufRuntime, cycleKinds, cycleRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
     stringListRuntime, stringRuntime, type CollKey, type CollVal,
 } from '../runtime';
-import { collKind, cyclicShapes, type EirFn, type EirType, type StructDef } from '../eir';
+import { collKind, heldBy, nativeElem, cyclicShapes, type EirFn, type EirType, type StructDef } from '../eir';
 
 /** The counted values a module holds: strings, arrays of numbers, objects, and arrays of objects or strings. */
 export interface RefParts {
@@ -24,25 +24,29 @@ export interface RefParts {
     readonly nilStrings: boolean;
     /** Values of one of several types. */
     readonly mixes: boolean;
+    /** Arrays of what no other array holds. */
+    readonly anyLists: boolean;
     /** Its types allow values that hold each other. */
     readonly cycles: boolean;
     /** Typed arrays held by reference. */
     readonly bufs: boolean;
     /** Each kind of Set (`n`, `s`) and Map (`nn`, `so`, ...) held: a key, then a Map's value. */
     readonly collections: readonly string[];
-    /** The kinds of Map a table is. */
+    /** The kinds of Set, Map and table a caller hands over or is handed (`crossing`). */
     readonly tables: readonly string[];
 }
 
 /** What `fns` hold, with the shapes held by reference, whose fields may be arrays. */
 export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): RefParts {
     const shown = JSON.stringify([fns, boxed]);
-    const mixes = shown.includes('"k":"mix"');
+    const { anyLists, boxes } = boxesIn([fns, boxed]);
+    const mixes = boxes || shown.includes('"k":"mix"');
     const objectLists = shown.includes('"k":"list","elem":{"k":"obj"');
     return {
         // One of several types is made a string by the runtime that says which it is.
         strings: shown.includes('"k":"string"') || mixes,
         mixes,
+        anyLists,
         lists: shown.includes('"k":"list","elem":{"k":"f64"}'),
         // A method's receiver that may be nothing throws, which the objects' runtime does.
         objects: objectLists || shown.includes('"k":"obj"') || shown.includes('"e":"needs"'),
@@ -52,26 +56,52 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
         cycles: cyclicShapes(new Map(boxed.map((d) => [d.name, d]))).size > 0,
         bufs: shown.includes('"k":"buf"'),
         collections: collectionsIn([fns, boxed]),
-        tables: collectionsIn([fns, boxed], true),
+        tables: [],
     };
 }
 
+/** Whether what a module holds has arrays of boxed elements, or anything boxed at all: a collection's keys or values too. */
+function boxesIn(held: unknown): { anyLists: boolean; boxes: boolean } {
+    const out = { anyLists: false, boxes: false };
+    const visit = (x: unknown): void => {
+        if (typeof x !== 'object' || x === null) return;
+        const t = x as EirType;
+        if (t.k === 'list' && t.elem && !nativeElem(t.elem)) out.anyLists = out.boxes = true;
+        if ((t.k === 'set' || t.k === 'map') && collKind(t).includes('m')) out.boxes = true;
+        for (const v of x instanceof Map ? x.values() : Object.values(x)) visit(v);
+    };
+    visit(held);
+    return out;
+}
+
 /** The kinds of Set and Map held anywhere in what a module holds. */
-function collectionsIn(held: unknown, tables = false): string[] {
+function collectionsIn(held: unknown): string[] {
     const out = new Set<string>();
     const visit = (x: unknown): void => {
         if (typeof x !== 'object' || x === null) return;
-        const { k, table } = x as { readonly k?: string; readonly table?: boolean };
-        if (tables ? table : k === 'set' || k === 'map') out.add(collKind(x as EirType));
+        const { k } = x as { readonly k?: string };
+        if (k === 'set' || k === 'map') out.add(collKind(x as EirType));
         for (const v of x instanceof Map ? x.values() : Object.values(x)) visit(v);
     };
     visit(held);
     return [...out].sort();
 }
 
+/** The kinds of Set, Map and table that `fns` take or answer, at any depth. */
+export function crossing(fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>): string[] {
+    const out = new Set<string>(), seen = new Set<string>();
+    const visit = (t: EirType): void => {
+        if (t.k === 'obj') { if (seen.has(t.name)) return; seen.add(t.name); }
+        if (t.k === 'set' || t.k === 'map') out.add(collKind(t));
+        for (const x of heldBy(t, structs)) visit(x);
+    };
+    for (const f of fns) { visit(f.ret); for (const p of f.params) visit(p.type); }
+    return [...out].sort();
+}
+
 /** Whether the module holds any counted value, and so the state and runtime they need. */
 export function counted(p: RefParts): boolean {
-    return p.strings || p.lists || p.objects || p.bufs || p.collections.length > 0;
+    return p.strings || p.lists || p.objects || p.bufs || p.mixes || p.collections.length > 0;
 }
 
 /** Whether a function of the module may throw: an object's field, or a method of a string an array may lack. */
@@ -90,9 +120,12 @@ export function refRuntimeOf(p: RefParts): string {
         p.objectLists ? objectListRuntime() : '',
         p.stringLists ? stringListRuntime() : '',
         p.bufs ? bufRuntime(p.lists) : '',
-        p.mixes ? anyRuntime([...(p.lists ? ['LIST'] : []), ...(p.objectLists ? ['OLIST'] : []), ...(p.stringLists ? ['SLIST'] : []), ...(p.objects ? ['OBJ'] : []), ...(p.bufs ? ['BUF'] : [])]) : '',
-        p.collections.length > 0 ? collectionKeysRuntime() : '',
+        p.collections.length > 0 ? collRuntime() : '',
+        p.mixes ? anyRuntime([...(p.lists ? ['LIST'] : []), ...(p.objectLists ? ['OLIST'] : []), ...(p.stringLists ? ['SLIST'] : []), ...(p.objects ? ['OBJ'] : []), ...(p.bufs ? ['BUF'] : []),
+            ...(p.anyLists ? ['ALIST'] : []), ...(p.collections.length > 0 ? ['COLL'] : [])]) : '',
+        p.anyLists ? anyListRuntime() : '',
+        p.collections.length > 0 ? collectionKeysRuntime(p.collections.some((c) => c[0] === 'm')) : '',
         ...p.collections.map((c) => collectionRuntime(c[0] as CollKey, (c[1] ?? null) as CollVal | null)),
-        p.cycles ? cycleKinds(p.objectLists, p.collections) : '',
+        p.cycles ? cycleKinds(p.objectLists, p.anyLists, p.collections.length > 0) : '',
     ].join('');
 }

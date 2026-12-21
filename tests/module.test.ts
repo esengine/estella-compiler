@@ -109,9 +109,11 @@ describe('a module of plain functions, with no engine installed', () => {
             'export function checked(a: Float64Array, i: number): boolean { const v = a[i]; return v < 10 ? v === a[0] : false; }',
         ].join('\n'));
         const r = lowerModule([file]);
-        expect(r.exports).toEqual(['self', 'oneSide', 'numbers', 'checked']);
+        expect(r.exports).toEqual(['self', 'viaField', 'oneSide', 'numbers', 'checked']);
+        // Put in a field that holds numbers, one that is not there throws.
+        expect([...r.guarded]).toEqual(['viaField']);
         expect(r.diagnostics.map((d) => d.message.split(':')[0]).sort())
-            .toEqual(['passes', 'viaCall', 'viaChoice', 'viaField']);
+            .toEqual(['passes', 'viaCall', 'viaChoice']);
     });
 
     it('writes an element back through its own conversion', () => {

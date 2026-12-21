@@ -12,7 +12,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { emitModuleC, lowerModule, uninstallEngine, verifyFn } from '../src/index';
+import { callFn, emitModuleC, lowerModule, uninstallEngine, verifyFn } from '../src/index';
 import { differential, type Native } from './differential';
 import * as source from './fixtures/objects';
 
@@ -40,7 +40,7 @@ describe('arrays of objects', () => {
         expect(emitModuleC(lowered.fns, ['sumX', 'moveAll'], lowered.structs).source).not.toContain('omp parallel');
     });
 
-    it('refuses a field given undefined, and takes a shape that holds itself', () => {
+    it('throws for a field given undefined, and takes a shape that holds itself', () => {
         const file = join(mkdtempSync(join(tmpdir(), 'estella-objects-')), 'm.ts');
         writeFileSync(file, `interface P { x: number }
 interface Tree { v: number; kids: Tree[] }
@@ -50,9 +50,9 @@ export function size(t: Tree): number { return t.kids.length; }
 export function keep(ps: P[]): P[] { return ps; }
 `);
         const l = lowerModule([file]);
-        const why = Object.fromEntries(l.diagnostics.map((d) => [d.message.split(':')[0], d.message]));
-        expect(Object.keys(why).sort()).toEqual(['undefField', 'undefMade']);
-        expect(why.undefField).toMatch(/may be undefined in a field/);
+        expect(l.diagnostics).toEqual([]);
+        expect([...l.guarded].sort()).toEqual(['undefField', 'undefMade']);
+        expect(() => callFn(l.fns, 'undefField', [[{ x: 1 }], [2]] as never)).toThrow(TypeError);
         expect(l.exports).toContain('keep');
     });
 });

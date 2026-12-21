@@ -198,6 +198,143 @@ export class ModuleNames {
         return { decl, symbol, why };
     }
 
+    private named: Map<ts.Node, ts.Identifier[]> | null = null;
+    /** What an `export { x }` names. */
+    private readonly handedOut = new Set<ts.Node>();
+
+    /** Every use of the local, parameter or variable `d` declares. */
+    private uses(d: ts.Node): readonly ts.Identifier[] {
+        if (!this.named) {
+            const out = this.named = new Map<ts.Node, ts.Identifier[]>();
+            const visit = (n: ts.Node): void => {
+                if (ts.isTypeNode(n) || ts.isImportDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
+                if (ts.isExportSpecifier(n)) {
+                    const s = n.parent.parent.moduleSpecifier ? null : this.checker.getExportSpecifierLocalTargetSymbol(n);
+                    for (const at of s?.declarations ?? []) this.handedOut.add(at);
+                    return;
+                }
+                if (ts.isIdentifier(n) && !isDeclaredName(n)) {
+                    for (const at of this.symbolOf(n)?.declarations ?? []) {
+                        if (!(ts.isVariableDeclaration(at) || ts.isParameter(at) || ts.isBindingElement(at))) continue;
+                        const list = out.get(at);
+                        if (list) list.push(n); else out.set(at, [n]);
+                    }
+                }
+                ts.forEachChild(n, visit);
+            };
+            this.sources.forEach(visit);
+        }
+        return this.named.get(d) ?? [];
+    }
+
+    private readonly still = new Map<ts.Node, boolean>();
+
+    /**
+     * Whether nothing, compiled or not, ever changes `v` or what it holds: a table of constants, a number worked out
+     * once. The compiled module's own is then the JS module's in all but where it is kept, whoever reads either.
+     */
+    unchanging(v: ModuleVar): boolean {
+        if ((v.decl.parent.flags & ts.NodeFlags.Const) === 0) return false;
+        // One exported is anyone's to write, unless its type says it is not.
+        this.uses(v.decl);
+        return (!(v.exported || this.handedOut.has(v.decl)) || this.lasting(this.checker.getTypeAtLocation(v.decl.name)) || saidReadonly(v.decl)) && this.untouched(v.decl);
+    }
+
+    /** Whether nothing done with what the name `d` declares can write it, or anything it holds. */
+    private untouched(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): boolean {
+        const known = this.still.get(d);
+        if (known !== undefined) return known;
+        // Around a cycle of functions handing it on: whatever else is done with it says.
+        const before = this.still.size;
+        this.still.set(d, true);
+        const ok = this.lasting(this.checker.getTypeAtLocation(d.name)) || (ts.isIdentifier(d.name)
+            ? this.uses(d).every((n) => !writes(n) && this.onlyRead(n))
+            : d.name.elements.every((e) => ts.isOmittedExpression(e) || this.untouched(e)));
+        // What was found on the word that this holds is to be found again.
+        if (!ok) for (const [n] of [...this.still].slice(before)) this.still.delete(n);
+        this.still.set(d, ok);
+        return ok;
+    }
+
+    /** Whether the value of `at`, part of what must not change, is only read where it stands. */
+    private onlyRead(at: ts.Expression): boolean {
+        if (this.lasting(this.checker.getTypeAtLocation(at))) {
+            // A number is no one's to change, but the place it was read from is.
+            const p = at.parent;
+            return !(ts.isBinaryExpression(p) && p.left === at && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+                && !((ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken))
+                && !ts.isDeleteExpression(p);
+        }
+        const p = at.parent;
+        // TypeScript lets no one write it, whoever is given it, unless told it is another type.
+        if (this.sealed(this.checker.getTypeAtLocation(at)) && !ts.isAsExpression(p)) return true;
+        if (ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p)) return this.onlyRead(p);
+        if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === at) {
+            const call = p.parent;
+            if (!ts.isCallExpression(call) || call.expression !== p) return this.onlyRead(p);
+            const name = ts.isPropertyAccessExpression(p) ? p.name.text : '';
+            // The library's own, not a class's method of the name.
+            const own = this.symbolOf(p)?.declarations?.some((d) => /[\\/]lib\.[^\\/]+\.d\.ts$/.test(d.getSourceFile().fileName)) ?? false;
+            return own && READS.has(name) && call.arguments.every((a) => this.givesNothing(a)) && this.onlyRead(call);
+        }
+        if (ts.isBinaryExpression(p)) {
+            const op = p.operatorToken.kind;
+            if (op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.AmpersandAmpersandToken) return this.onlyRead(p);
+            return op < ts.SyntaxKind.FirstAssignment || op > ts.SyntaxKind.LastAssignment;
+        }
+        if (ts.isConditionalExpression(p)) return p.condition === at || this.onlyRead(p);
+        if (ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p) || ts.isIfStatement(p) || ts.isExpressionStatement(p) || ts.isWhileStatement(p)) return true;
+        if (ts.isVariableDeclaration(p) && p.initializer === at) return this.untouched(p);
+        if (ts.isForOfStatement(p) && p.expression === at) {
+            return ts.isVariableDeclarationList(p.initializer) && p.initializer.declarations.every((d) => this.untouched(d));
+        }
+        if (ts.isForInStatement(p)) return p.expression === at;
+        if (ts.isSpreadElement(p) || ts.isSpreadAssignment(p)) return this.shallow(this.checker.getTypeAtLocation(at));
+        if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== at) {
+            const i = p.arguments?.indexOf(at) ?? -1;
+            const callee = ts.isPropertyAccessExpression(p.expression) ? p.expression.name : p.expression;
+            if (ts.isPropertyAccessExpression(p.expression) && ts.isIdentifier(p.expression.expression) && ['Object', 'Array'].includes(p.expression.expression.text)) {
+                return OBJECT_READS.has(p.expression.name.text) && (p.expression.name.text === 'keys' || p.expression.name.text === 'freeze' ? p.expression.name.text === 'keys' || this.onlyRead(p) : this.shallow(this.checker.getTypeAtLocation(at)));
+            }
+            if (ts.isNewExpression(p) && ts.isIdentifier(p.expression) && ['Set', 'Map', ...Object.keys(ARRAY_CTORS)].includes(p.expression.text)) return this.shallow(this.checker.getTypeAtLocation(at));
+            const to = (ts.isNewExpression(p) ? this.maker(callee as ts.Expression) : this.entry(callee))?.params[i];
+            return to !== undefined && !to.dotDotDotToken && this.untouched(to);
+        }
+        return false;
+    }
+
+    /** Whether a function given to a method that hands it parts of what must not change leaves them be. */
+    private givesNothing(a: ts.Expression): boolean {
+        if (isFunction(a)) return a.parameters.every((p) => this.untouched(p));
+        if (this.checker.getSignaturesOfType(this.checker.getTypeAtLocation(a), ts.SignatureKind.Call).length === 0) return true;
+        return this.entry(a)?.params.every((p) => this.untouched(p)) ?? false;
+    }
+
+    /** A value nothing can change: a number, a string, a boolean, nothing. */
+    private lasting(t: ts.Type): boolean {
+        const F = ts.TypeFlags;
+        if (t.isUnion()) return t.types.every((u) => this.lasting(u));
+        return (t.flags & (F.NumberLike | F.StringLike | F.BooleanLike | F.BigIntLike | F.ESSymbolLike | F.Undefined | F.Null | F.Void | F.Never)) !== 0
+            || (t.isIntersection() && t.types.some((u) => this.lasting(u)));
+    }
+
+    /** A collection TypeScript says is only read, of what lasts or of such collections. Not an object: its `readonly` binds no one it is given to. */
+    private sealed(t: ts.Type): boolean {
+        if (t.isUnion()) return t.types.every((u) => this.lasting(u) || this.sealed(u));
+        const name = t.getSymbol()?.name;
+        const only = this.checker.isTupleType(t) ? (t as ts.TupleTypeReference).target.readonly : name === 'ReadonlyArray' || name === 'ReadonlySet' || name === 'ReadonlyMap';
+        return only && this.checker.getTypeArguments(t as ts.TypeReference).every((x) => this.lasting(x) || this.sealed(x));
+    }
+
+    /** Whether what `t` holds directly is all lasting, so a copy of it shares nothing. */
+    private shallow(t: ts.Type): boolean {
+        const args = this.checker.isArrayType(t) || this.checker.isTupleType(t) || ['Set', 'Map', 'ReadonlySet', 'ReadonlyMap'].includes(t.getSymbol()?.name ?? '')
+            ? this.checker.getTypeArguments(t as ts.TypeReference) : null;
+        if (args) return args.every((x) => this.lasting(x));
+        const by = this.checker.getIndexInfosOfType(t);
+        return by.every((i) => this.lasting(i.type)) && this.checker.getPropertiesOfType(t).every((p) => this.lasting(this.checker.getTypeOfSymbol(p)));
+    }
+
     private keeping: Set<ts.ParameterDeclaration> | null = null;
 
     /**
@@ -326,6 +463,14 @@ export class ModuleNames {
 
     /** Everything that may read or write `v`, by itself or through what it calls: entries, `var y`, LOADING. */
     reach(v: ModuleVar): ReadonlySet<string> {
+        let known = this.reaching.get(v);
+        if (!known) this.reaching.set(v, known = this.reached(v));
+        return known;
+    }
+
+    private readonly reaching = new Map<ModuleVar, ReadonlySet<string>>();
+
+    private reached(v: ModuleVar): ReadonlySet<string> {
         const links = this.mentions();
         const back = this.back ??= (() => {
             const m = new Map<string, string[]>();
@@ -347,6 +492,18 @@ export class ModuleNames {
 
     private back: Map<string, string[]> | null = null;
 }
+
+/** Whether `d` is declared so that TypeScript lets no one write it: `as const`, or a type that says readonly. */
+function saidReadonly(d: ts.VariableDeclaration): boolean {
+    const init = d.initializer;
+    if (init && ts.isAsExpression(init) && init.type.getText() === 'const') return true;
+    return d.type !== undefined && /^(readonly\b|Readonly)/.test(d.type.getText());
+}
+
+/** The methods of the library's own collections and strings that change nothing they are called on. */
+const READS: ReadonlySet<string> = new Set(['has', 'get', 'includes', 'indexOf', 'lastIndexOf', 'slice', 'subarray', 'map', 'filter', 'some', 'every', 'find', 'findIndex', 'reduce', 'forEach',
+    'join', 'keys', 'values', 'entries', 'at', 'concat', 'flatMap', 'flat']);
+const OBJECT_READS: ReadonlySet<string> = new Set(['keys', 'values', 'entries', 'from', 'freeze', 'hasOwn', 'isArray']);
 
 /** The code that runs as the module loads and gives no variable its value. */
 export const LOADING = '%loading';
