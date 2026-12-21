@@ -18,8 +18,8 @@
 /* A literal of the module's, wherever its state is: a static of its own, or a part of its state block. */
 #define ES_STR_STATIC(s) ((es_str *)(uintptr_t)&(s))
 
-/* String(s): undefined as the string "undefined". */
-static inline es_str *es_str_real(es_str *s) { return s == ES_STR_UNDEF ? ES_STR_UNDEFINED_TEXT : s; }
+/* String(s): undefined as the string "undefined", null as "null". */
+static inline es_str *es_str_real(es_str *s) { return s == ES_STR_UNDEF ? ES_STR_UNDEFINED_TEXT : s == ES_STR_NULL ? ES_STR_NULL_TEXT : s; }
 
 /* The bytes a string of len units takes: its head, its units and a zero after them. */
 #define ES_STR_BYTES(len) (sizeof(es_str) + (size_t)(len) * 2u + 2u)
@@ -285,12 +285,13 @@ static inline uint32_t es_str_hash(es_str *s) {
     uint32_t h = 2166136261u, i;
     const uint16_t *u;
     if (s == ES_STR_UNDEF) return 0x9e3779b9u;
+    if (s == ES_STR_NULL) return 0x7f4a7c15u;
     u = es_units(s);
     for (i = 0; i < s->len; i++) { h ^= u[i]; h *= 16777619u; }
     return h;
 }
 static inline int es_str_eq(es_str *a, es_str *b) {
-    if (a == ES_STR_UNDEF || b == ES_STR_UNDEF) return a == b;
+    if (es_str_nil(a) || es_str_nil(b)) return a == b;
     /* Each test its own return: written as one || and &&, GCC lays the common case (lengths differ) out slower. */
     if (a == b) return 1;
     if (a->len != b->len) return 0;

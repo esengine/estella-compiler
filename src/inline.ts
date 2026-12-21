@@ -20,7 +20,7 @@
  *          that is safe here (subset expressions are pure), it is work the C
  *          compiler would then have to undo.
  */
-import { BOOL, type EirFn, type EirModule, type EirSystem, type Expr, type Local, type Place, type Stmt } from './eir';
+import { bindsIn, BOOL, partsOf, type EirFn, type EirModule, type EirSystem, type Expr, type Local, type Place, type Stmt } from './eir';
 
 function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
     const expr = (e: Expr): void => {
@@ -29,6 +29,7 @@ function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
+            case 'as': case 'isnil': case 'nileq': case 'bind': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': for (const a of e.args) expr(a); break;
             case 'index': expr(e.index); break;
             case 'object': for (const [, v] of e.fields) expr(v); break;
@@ -117,7 +118,10 @@ class Inliner {
 
     private expr(e: Expr): Expr {
         switch (e.e) {
-            case 'const': case 'str': case 'read': case 'svc': case 'len': return e;
+            case 'const': case 'str': case 'read': case 'svc': case 'len': case 'nil': return e;
+            case 'as': case 'isnil': return { ...e, v: this.expr(e.v) };
+            case 'nileq': return { ...e, l: this.expr(e.l), r: this.expr(e.r) };
+            case 'bind': return { ...e, v: this.expr(e.v), body: this.expr(e.body) };
             case 'index': return { ...e, index: this.expr(e.index) };
             case 'object': return { ...e, fields: e.fields.map(([k, v]) => [k, this.expr(v)] as const) };
             case 'text': return e;
@@ -145,6 +149,12 @@ class Inliner {
                     this.hoisted.push({ s: 'let', id: tmp.id, value: args[i]! });
                     subst.set(p.id, { e: 'read', place: { p: 'local', id: tmp.id }, type: p.type });
                 });
+                // A local the body binds is this copy's own.
+                for (const b of bindsIn(only.value)) {
+                    const l = def.locals.find((x) => x.id === b.id)!;
+                    const own = this.mint(l.name, l.type);
+                    subst.set(b.id, { e: 'read', place: { p: 'local', id: own.id }, type: l.type });
+                }
                 // The body is one `return <expr>`, so inlining is substitution.
                 this.inlining.add(def.name);
                 try {
@@ -160,7 +170,14 @@ class Inliner {
 /** Replace reads of the given locals with the expressions bound to them. */
 function substitute(e: Expr, subst: ReadonlyMap<number, Expr>): Expr {
     switch (e.e) {
-        case 'const': case 'str': return e;
+        case 'const': case 'str': case 'nil': return e;
+        case 'as': case 'isnil': return { ...e, v: substitute(e.v, subst) };
+        case 'nileq': return { ...e, l: substitute(e.l, subst), r: substitute(e.r, subst) };
+        case 'bind': {
+            const to = subst.get(e.id);
+            const id = to?.e === 'read' && to.place.p === 'local' ? to.place.id : e.id;
+            return { ...e, id, v: substitute(e.v, subst), body: substitute(e.body, subst) };
+        }
         case 'read':
             if (e.place.p === 'local') return subst.get(e.place.id) ?? e;
             return { ...e, place: rebase(e.place, subst) };

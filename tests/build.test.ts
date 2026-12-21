@@ -137,6 +137,37 @@ describe('build', () => {
             }
         }
         expect(objWrong.slice(0, 5)).toEqual([]);
+        // undefined and null cross as themselves, in a parameter, a field, an array and an answer.
+        const nilFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/nil.ts');
+        const nilOut = mkdtempSync(join(tmpdir(), 'estella-build-nil-'));
+        const nilReport = build({ files: [nilFile], out: nilOut, target: 'wasm' });
+        const nilLowered = lowerModule([nilFile]);
+        expect([...nilReport.compiled].sort()).toEqual([...nilLowered.exports].sort());
+        const nils = (await import(pathToFileURL(join(nilOut, 'nil.js')).href)) as Native;
+        const nilNative = (await import(pathToFileURL(nilFile).href)) as Native;
+        const nc = codec(nilLowered, { calls: 120, seed: 5 });
+        const nilWrong: string[] = [];
+        for (const name of nilLowered.exports) {
+            const f = nilLowered.fns.get(name)!;
+            for (const args of nc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args);
+                const b = copyArgs(args);
+                const want = nc.decode(answerOf(() => nilNative[name]!(...a)), a, f);
+                const got = nc.decode(answerOf(() => nils[name]!(...b)), b, f);
+                if (got !== want) nilWrong.push(`${name}(${nc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(nilWrong.slice(0, 5)).toEqual([]);
+        const said = (run: () => unknown): string => { try { run(); return 'no throw'; } catch (e) { return `${(e as Error).name}: ${(e as Error).message}`; } };
+        for (const [name, ...args] of [['banged', null], ['banged', undefined], ['bangedSet', null, 3]] as const) {
+            const call = (m: unknown): string => said(() => (m as Record<string, (...a: unknown[]) => unknown>)[name]!(...args));
+            expect(call(nils), `${name}(${args.join()})`).toBe(call(nilNative));
+            expect(call(nils)).toMatch(/^TypeError: Cannot/);
+        }
+        // An optional field left out is left out of what comes back, and one given undefined is not.
+        const spot = (nils as unknown as Record<string, (...a: unknown[]) => object>)['fields']!;
+        expect(Object.keys(spot(1))).toEqual(['x', 'next']);
+        expect(Object.keys(spot(1, 't')).sort()).toEqual(['next', 'tag', 'x']);
         // The object handed back is the caller's own; one made in C is a new JS object, the same one wherever it is.
         const pts = [{ x: 1, y: 2 }, { x: 5, y: 0 }];
         expect(objs.best!(pts)).toBe(pts[1]);

@@ -17,7 +17,7 @@
  *          The analyses read this; the C is still emitted from the EIR.
  */
 import { isRef, STR_RECEIVER_OPS, type ArrayElem, type BinOp, type EirFn, type EirType, type Expr, type MathFn, type Place, type Stmt,
-    type StrOp, type ListOp, type ObjOp, type CollOp } from './eir';
+    type StrOp, type ListOp, type ObjOp, type CollOp, type Nil } from './eir';
 
 export type ValueId = number;
 
@@ -41,6 +41,10 @@ export type SsaOp =
     | { readonly op: 'strop'; readonly fn: StrOp; readonly args: readonly ValueId[] }
     | { readonly op: 'lop'; readonly fn: ListOp; readonly args: readonly ValueId[] }
     | { readonly op: 'cop'; readonly fn: CollOp; readonly args: readonly ValueId[] }
+    | { readonly op: 'nil'; readonly which: 1 | 2; readonly args: readonly ValueId[] }
+    | { readonly op: 'as'; readonly args: readonly ValueId[] }
+    | { readonly op: 'isnil'; readonly which: Nil; readonly args: readonly ValueId[] }
+    | { readonly op: 'nileq'; readonly args: readonly ValueId[] }
     | { readonly op: 'oop'; readonly fn: ObjOp; readonly field: string; readonly args: readonly ValueId[] }
     /**
      * args[0], read as the receiver of a method or a field named `method`: undefined throws here (a method's before
@@ -92,6 +96,11 @@ function note<K>(m: Map<K, ValueId[]>, k: K, v: ValueId): void {
 const BOOL: EirType = { k: 'bool' };
 const F64: EirType = { k: 'f64' };
 const COMPARISONS: ReadonlySet<BinOp> = new Set<BinOp>(['<', '<=', '>', '>=', '==', '!=']);
+
+/** A condition whose operands are known better on each side of a branch on it. */
+function narrows(c: SsaInst): boolean {
+    return c.op === 'isnil' || (c.op === 'bin' && COMPARISONS.has(c.bin));
+}
 
 class Builder {
     private readonly blocks: SsaBlock[] = [];
@@ -297,6 +306,18 @@ class Builder {
                 const args = e.args.map((a) => this.expr(a));
                 return this.emit({ op: 'cop', fn: e.op, args }, e.type);
             }
+            case 'nil': return this.emit({ op: 'nil', which: e.which, args: [] }, e.type);
+            case 'as': return this.emit({ op: 'as', args: [this.expr(e.v)] }, e.type);
+            case 'isnil': return this.emit({ op: 'isnil', which: e.which, args: [this.expr(e.v)] }, e.type);
+            case 'nileq': {
+                const l = this.expr(e.l);
+                return this.emit({ op: 'nileq', args: [l, this.expr(e.r)] }, e.type);
+            }
+            case 'bind': {
+                const v = this.held(e.id, this.expr(e.v));
+                this.write(e.id, this.cur, v);
+                return this.expr(e.body);
+            }
             case 'oop': {
                 // A field of undefined throws: a read as the object is read, a write once its value is taken (JS's
                 // order). Either way the object is not undefined after it.
@@ -376,7 +397,7 @@ class Builder {
         const cond = this.expr(e);
         if (settle) this.settle();
         const c = this.values[cond]!;
-        if (c.op !== 'bin' || !COMPARISONS.has(c.bin)) { this.end({ k: 'branch', cond, then, otherwise }); return; }
+        if (!narrows(c)) { this.end({ k: 'branch', cond, then, otherwise }); return; }
         const yes = this.block();
         const no = this.block();
         this.end({ k: 'branch', cond, then: yes, otherwise: no });
@@ -394,12 +415,13 @@ class Builder {
      */
     private refine(cond: ValueId, truth: boolean): void {
         const c = this.values[cond]!;
-        if (c.op !== 'bin' || !COMPARISONS.has(c.bin)) return;
+        if (!narrows(c)) return;
         const pred = this.blocks[this.cur]!.preds[0];
         if (pred === undefined) return;
         for (const [v, m] of this.defs) {
             const t = this.types.get(v);
-            if (t?.k !== 'f64') continue;
+            // An ordering narrows numbers; a test for nothing, whatever may be nothing.
+            if (!t || (c.op === 'bin' && t.k !== 'f64')) continue;
             // The local's value where the branch was taken: a local the comparison
             // read was read in that block, so its value is recorded there.
             const at = m.get(pred);

@@ -48,7 +48,7 @@ export interface DifferentialResult {
 }
 
 /** What the harness's C needs of the runtime. */
-export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean }
+export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean }
 
 /** How a module's calls are drawn and shown: inputs from a seed, answers as text. */
 export interface Codec {
@@ -103,9 +103,13 @@ export function codec(
             const number = (): number => (next() < 0.6
                 ? EDGES[Math.floor(next() * EDGES.length)]!
                 : (next() - 0.5) * 10 ** Math.floor(next() * 12 - 4));
+            /** Now and then nothing, where the type may be: which of the two is even. */
+            const NOTHING = Symbol('nothing');
+            const nothing = (t: EirType): undefined | null | typeof NOTHING => (!t.nil || next() > 0.35 ? NOTHING
+                : t.nil === 3 ? (next() < 0.5 ? undefined : null) : t.nil === 1 ? undefined : null);
             const object = (t: EirType): FnObject => Object.fromEntries(lowered.structs.get((t as { name: string }).name)!
-                .fields.map(([n, ft]) => [n, ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5
-                    : ft.k === 'obj' ? (next() < 0.1 ? undefined : held(ft)) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number()]));
+                .fields.map(([n, ft]) => { const z = nothing(ft); return [n, z !== NOTHING ? z : ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5
+                    : ft.k === 'obj' ? (next() < 0.1 ? undefined : held(ft)) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number()]; })) as FnObject;
             // Up to 8 numbers or objects, now and then a hole, or an element that is undefined, among them.
             const listOf = (t: EirType & { k: 'list' }): (number | string | FnObject | undefined)[] => {
                 const xs: (number | string | FnObject | undefined)[] = [];
@@ -133,6 +137,8 @@ export function codec(
             const PIECES = ['', 'a', 'abc', 'Hello', ' ', 'ab ab', '0', '42', '-1.5', '1e21', 'é', '世界', '😀', '\uD800', '\uDC00', 'x\uD83D', 'AAAAA', 'b'];
             const text = (): string => Array.from({ length: Math.floor(next() * 4) }, () => PIECES[Math.floor(next() * PIECES.length)]!).join('');
             yield types.map((t): FnArg => {
+                const z = nothing(t);
+                if (z !== NOTHING) return z as unknown as FnArg;
                 if (t.k === 'bool') return next() < 0.5;
                 if (t.k === 'string') return text();
                 if (t.k === 'obj') return (next() < 0.1 ? undefined : held(t)) as unknown as FnArg;
@@ -151,7 +157,9 @@ export function codec(
     }
 
     /** A value as the harness writes it: 16 hex digits of the double, or 0/1. */
-    function bits(v: number | boolean): string {
+    function bits(v: number | boolean | undefined | null): string {
+        if (v === undefined) return 'U';
+        if (v === null) return 'L';
         if (typeof v === 'boolean') return v ? '1' : '0';
         // NaN has many encodings and ECMAScript does not say which one an operation
         // makes; every other value has one.
@@ -170,7 +178,7 @@ export function codec(
      */
     function encode(args: readonly FnArg[], f?: EirFn): string {
         if (!f || !f.params.some((p) => holdsObjects(p.type))) {
-            return args.map((a, i) => (f && f.params[i]!.type.k === 'list' && (f.params[i]!.type as { elem: EirType }).elem.k === 'string'
+            return args.map((a, i) => (a === undefined || a === null ? nilToken(a, f!.params[i]!.type) : f && f.params[i]!.type.k === 'list' && (f.params[i]!.type as { elem: EirType }).elem.k === 'string'
                 ? textList(a as unknown as unknown[]) : encodePlain([a]))).join(' ');
         }
         // Every object the call reaches, each once, and every array an object's field holds, each once.
@@ -181,6 +189,7 @@ export function codec(
         const kinds = [...lowered.structs.values()].filter((d) => d.boxed).map((d) => d.name);
         const ref = (o: unknown, t: EirType): string => {
             if (o === undefined) return 'u';
+            if (o === null) return 'n';
             let k = table.get(o as FnObject);
             if (k === undefined) {
                 k = table.size;
@@ -189,7 +198,7 @@ export function codec(
                 for (const [n, ft] of lowered.structs.get((t as { name: string }).name)!.fields) {
                     const v = (o as FnObject)[n] as unknown;
                     if (ft.k === 'obj') ref(v, ft);
-                    if (ft.k === 'list') array(v as unknown[], ft);
+                    if (ft.k === 'list' && v !== undefined && v !== null) array(v as unknown[], ft);
                 }
             }
             return String(k);
@@ -206,6 +215,7 @@ export function codec(
         };
         const toks = args.map((a, i) => {
             const t = f.params[i]!.type;
+            if (t.k !== 'obj' && (a === undefined || a === null)) return nilToken(a, t);
             if (t.k === 'obj') return `p,${ref(a, t)}`;
             if (t.k === 'list' && t.elem.k === 'obj') {
                 const xs = a as unknown as unknown[];
@@ -219,7 +229,9 @@ export function codec(
             const def = lowered.structs.get(shapes[k]!)!;
             return [kinds.indexOf(def.name), def.fields.length, ...def.fields.map(([n, ft]) => {
                 const v = o[n] as unknown;
-                if (ft.k === 'bool') return v ? 'Y' : 'N';
+                if (ft.k === 'bool') return v === undefined ? 'U' : v === null ? 'L' : v ? 'Y' : 'N';
+                if (ft.k !== 'string' && ft.k !== 'f64' && v === null) return 'n';
+                if (ft.k === 'list' && v === undefined) return 'u';
                 if (ft.k === 'obj') return v === undefined ? 'u' : `o${ref(v, ft)}`;
                 if (ft.k === 'list') return `l${array(v as unknown[], ft)}`;
                 // A string by its code units, each in hex: t41.42 is "AB", t alone is "".
@@ -239,8 +251,14 @@ export function codec(
     /** A string as the harness reads it: t and its code units in hex, dot apart (t41.42 is "AB"), u undefined. */
     function unitsOf(v: unknown): string {
         if (v === undefined) return 'u';
+        if (v === null) return 'n';
         const t = v as string;
         return `t${Array.from({ length: t.length }, (_, i) => t.charCodeAt(i).toString(16)).join('.')}`;
+    }
+
+    /** undefined or null where a value of type `t` may be it, as the harness reads one. */
+    function nilToken(v: undefined | null, t: EirType): string {
+        return t.k === 'f64' ? hexOf(v as never) : t.k === 'bool' ? (v === undefined ? '2' : '3') : v === undefined ? 'u' : 'n';
     }
 
     /** An array of strings: S, its length, each element (h a hole). */
@@ -258,7 +276,8 @@ export function codec(
     }
 
     /** An object's numbers and booleans, in its shape's order: what the harness reads and prints. */
-    function flat(o: FnObject): (number | boolean)[] {
+    function flat(o: FnObject, known?: EirType): (number | boolean)[] {
+        if (known) return leaves(known).map((l) => leafOf(o, l.path));
         const shape = Object.keys(o).sort().join();
         const t = [...lowered.structs.values()].find((d) => d.fields.map(([n]) => n).sort().join() === shape)!;
         return leaves({ k: 'struct', name: t.name }).map((l) => leafOf(o, l.path));
@@ -289,6 +308,9 @@ export function codec(
         const seen = new Map<FnObject, number>();
         const seenLists = new Map<unknown, number>();
         const typed = (v: unknown, t: EirType): string => {
+            if (t.k === 'struct') return `{${flat(v as FnObject, t).map((x) => (x === undefined || x === null ? bits(x) : bits(Number(x)))).join(',')}}`;
+            if (v === null) return t.k === 'f64' || t.k === 'bool' ? 'L' : 'n';
+            if (v === undefined && t.nil) return t.k === 'f64' || t.k === 'bool' ? 'U' : 'u';
             if (t.k === 'obj') {
                 if (v === undefined) return 'u';
                 const o = v as FnObject;
@@ -297,7 +319,7 @@ export function codec(
                 seen.set(o, seen.size);
                 const at = seen.size - 1;
                 return `#${at}{${lowered.structs.get(t.name)!.fields.map(([n, ft]) => (ft.k === 'obj' || ft.k === 'list' ? typed(o[n], ft)
-                    : ft.k === 'string' ? typed(o[n], ft) : bits(Number(o[n])))).join(',')}}`;
+                    : ft.k === 'string' || o[n] === undefined || (o[n] as unknown) === null ? typed(o[n], ft) : bits(Number(o[n])))).join(',')}}`;
             }
             if (t.k === 'list') {
                 const k = seenLists.get(v);
@@ -322,6 +344,9 @@ export function codec(
     }
 
     function hexOf(v: number): string {
+        // The two patterns nil.h holds undefined and null as.
+        if (v === undefined) return '7ff8000000000bae';
+        if (v === null) return '7ff8000000000baf';
         return Number.isNaN(v) ? '7ff8000000000000' : bits(v);
     }
 
@@ -329,7 +354,7 @@ export function codec(
         const strings = refs.strings;
         const objects = refs.objects || refs.objectLists;
         // A module with arrays of strings may throw (a method of undefined) without any object.
-        const throws = objects || refs.stringLists;
+        const throws = objects || refs.nilStrings;
         const boxed = [...lowered.structs.values()].filter((d) => d.boxed);
         const cases = fns.map((f, k) => {
             const setup: string[] = [];
@@ -368,8 +393,8 @@ export function codec(
                     const T = `es_s_${p.type.name}`;
                     const ls = leaves(p.type);
                     setup.push(`${T} s${i}; uint32_t n${i} = 0; free(vec(${tok} + 1, 1, &n${i}));`,
-                        ...ls.map((l, j) => `s${i}.${l.path.join('.')} = ${l.type.k === 'bool' ? `vals[${j}] != 0.0` : `vals[${j}]`};`));
-                    after.push(`printf(" {"); ${ls.map((l, j) => `${j ? 'printf(","); ' : ''}${l.type.k === 'bool' ? `hex(s${i}.${l.path.join('.')} ? 1.0 : 0.0)` : `hex(s${i}.${l.path.join('.')})`};`).join(' ')} printf("}");`);
+                        ...ls.map((l, j) => `s${i}.${l.path.join('.')} = ${l.type.k === 'bool' ? `${l.type.nil ? `nilbool(vals[${j}])` : `vals[${j}] != 0.0`}` : `vals[${j}]`};`));
+                    after.push(`printf(" {"); ${ls.map((l, j) => `${j ? 'printf(","); ' : ''}${l.type.k === 'bool' ? `${l.type.nil ? 'showflag' : 'hex'}(s${i}.${l.path.join('.')}${l.type.nil ? '' : ' ? 1.0 : 0.0'})` : `hex(s${i}.${l.path.join('.')})`};`).join(' ')} printf("}");`);
                     return `&s${i}`;
                 }
                 if (p.type.k !== 'array') return `d(${tok})`;
@@ -384,7 +409,7 @@ export function codec(
             const ret = f.ret;
             const [held, show] = ((): [string, string] => {
                 switch (ret.k) {
-                    case 'bool': return [`int r = ${call};`, 'printf("%d", r ? 1 : 0);'];
+                    case 'bool': return [`int r = ${call};`, ret.nil ? 'printf("%s", r == 2 ? "U" : r == 3 ? "L" : r ? "1" : "0");' : 'printf("%d", r ? 1 : 0);'];
                     case 'void': return [`${call};`, 'printf("void");'];
                     case 'list':
                         return ret.elem.k === 'obj'
@@ -396,7 +421,7 @@ export function codec(
                         return [`es_str *r = ${call};`, 'showstr(r); es_str_drop(r);'];
                     case 'struct': {
                         const ls = leaves(ret);
-                        return [`es_s_${ret.name} r = ${call};`, `printf("{"); ${ls.map((l, j) => `${j ? 'printf(","); ' : ''}${l.type.k === 'bool' ? `hex(r.${l.path.join('.')} ? 1.0 : 0.0)` : `hex(r.${l.path.join('.')})`};`).join(' ')} printf("}");`];
+                        return [`es_s_${ret.name} r = ${call};`, `printf("{"); ${ls.map((l, j) => `${j ? 'printf(","); ' : ''}${l.type.k === 'bool' ? `${l.type.nil ? 'showflag' : 'hex'}(r.${l.path.join('.')}${l.type.nil ? '' : ' ? 1.0 : 0.0'})` : `hex(r.${l.path.join('.')})`};`).join(' ')} printf("}");`];
                     }
                     default: return [`double r = ${call};`, 'hex(r);'];
                 }
@@ -406,6 +431,10 @@ export function codec(
             return `        case ${k}: { nseen = 0; nlseen = 0; ${setup.join(' ')} ${print} ${after.join(' ')}${drop} printf("\\n"); break; }`;
         });
         return `/* Test scaffolding, not compiler output. */
+    /* Not what is tested, and read once a call: optimising it took as long as the module. */
+    #if defined(__GNUC__) && !defined(__clang__)
+    #pragma GCC optimize ("O0")
+    #endif
     #include <stdio.h>
     #include <stdlib.h>
     #include <string.h>
@@ -414,10 +443,17 @@ export function codec(
     static inline double d(const char *s) { unsigned long long u = strtoull(s, NULL, 16); double v; memcpy(&v, &u, 8); return v; }
     static inline void hex(double v) {
         unsigned long long u;
-        if (v != v) { printf("nan"); return; }
         memcpy(&u, &v, 8);
+        if (u == 0x7ff8000000000baeull) { printf("U"); return; }
+        if (u == 0x7ff8000000000bafull) { printf("L"); return; }
+        if (v != v) { printf("nan"); return; }
         printf("%08x%08x", (unsigned)(u >> 32), (unsigned)(u & 0xffffffffu));
     }
+    static __attribute__((unused)) int nilbool(double v) { unsigned long long u; memcpy(&u, &v, 8); return u == 0x7ff8000000000baeull ? 2 : u == 0x7ff8000000000bafull ? 3 : v != 0.0; }
+    static __attribute__((unused)) void showflag(int b) { if (b == 2) printf("U"); else if (b == 3) printf("L"); else hex(b ? 1.0 : 0.0); }
+    /* undefined and null as every counted value but a string holds them (ref.h). */
+    static __attribute__((unused)) int shownil(const void *p) { if ((uintptr_t)p == 16u) { printf("u"); return 1; } if ((uintptr_t)p == 8u) { printf("n"); return 1; } return 0; }
+    static __attribute__((unused)) void *niltok(char c) { return (void *)(uintptr_t)(c == 'u' ? 16u : c == 'n' ? 8u : 0u); }
     static double vals[64];
     /* The objects and arrays a call's answer and arguments show, numbered where first seen. */
     static __attribute__((unused)) void *seen[1024], *lseen[1024];
@@ -427,6 +463,7 @@ export function codec(
     static __attribute__((unused)) void showstr(es_str *r) {
         uint32_t j;
         if (r == es_str_undefined()) { printf("u"); return; }
+        if (r == es_str_null()) { printf("n"); return; }
         printf("s:");
         for (j = 0; j < es_str_length(r); j++) printf("%04x", (unsigned)es_str_data(r)[j]);
     }
@@ -436,6 +473,7 @@ export function codec(
         uint32_t n = 0, i;
         es_str *str;
         if (*q == 'u') return es_str_undefined();
+        if (*q == 'n') return es_str_null();
         q++;
         while (*q && *q != ',' && *q != ' ' && *q != '\\n' && n < 256u) { units[n++] = (uint16_t)strtoul(q, &q, 16); if (*q == '.') q++; }
         str = es_str_make(n);
@@ -445,6 +483,7 @@ export function codec(
 ` : ''}
     ${refs.stringLists ? `/* "S,n,t41,h,u,..." as an array of strings the call borrows: h a hole, u undefined. */
     static es_slist *mkslist(char *s) {
+        if (niltok(*s)) return (es_slist *)niltok(*s);
         uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
         es_slist *r = es_slist_alloc(n);
         char *p = strchr(s + 2, ',');
@@ -457,7 +496,9 @@ export function codec(
     }
     static __attribute__((unused)) void showslist(es_slist *l) {
         uint32_t j;
-        int k = seen_in(lseen, &nlseen, l);
+        int k;
+        if (shownil(l)) return;
+        k = seen_in(lseen, &nlseen, l);
         if (k >= 0) { printf("@%d", k); return; }
         printf("@%d[", -1 - k);
         for (j = 0; j < es_slist_size(l); j++) { if (j) printf(","); if (!es_slist_data(l)[j]) printf("h"); else showstr(es_slist_data(l)[j]); }
@@ -467,6 +508,7 @@ export function codec(
 ` : ''}
     ${strings ? `/* "t,n,u0,u1,..." as a string the call borrows. */
     static inline es_str *mkstr(char *s) {
+        if (*s == 'u' || *s == 'n') return units_of(s);
         uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
         es_str *r = es_str_make(n);
         char *p = strchr(s + 2, ',');
@@ -476,6 +518,7 @@ export function codec(
 ` : ''}
     ${refs.lists ? `/* "l,n,e0,h,..." as an array the call borrows: h a hole. */
     static inline es_list *mklist(char *s) {
+        if (niltok(*s)) return (es_list *)niltok(*s);
         uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
         es_list *r = es_list_alloc(n);
         char *p = strchr(s + 2, ',');
@@ -484,7 +527,9 @@ export function codec(
     }
     static inline void showlist(es_list *l) {
         uint32_t j;
-        int k = seen_in(lseen, &nlseen, l);
+        int k;
+        if (shownil(l)) return;
+        k = seen_in(lseen, &nlseen, l);
         if (k >= 0) { printf("@%d", k); return; }
         printf("@%d[", -1 - k);
         for (j = 0; j < es_list_size(l); j++) { if (j) printf(","); if (es_is_hole(es_list_data(l)[j])) printf("h"); else hex(es_list_data(l)[j]); }
@@ -493,6 +538,7 @@ export function codec(
     }` : ''}
     ${objects ? `/* The objects a call holds, from "T,count,(kind,k,v0,...)*": k fields each of the kind-th shape,
        Y/N a boolean, oK the table's object K, u undefined, lK the arrays table's array K. */
+    static __attribute__((unused)) int strfield(int kind, int j) { return ${boxed.flatMap((x, i) => x.fields.flatMap(([, ft], j) => (ft.k === 'string' ? [`(kind == ${i} && j == ${j})`] : []))).join(' || ') || '(void)kind, (void)j, 0'}; }
     static void *ob[256];
     static int nob;
     static int pend_ob[1024], pend_field[1024], pend_to[1024];
@@ -512,17 +558,17 @@ export function codec(
             o = (unsigned char *)es_obj_new((uint32_t)k, (uint32_t)kind);
             p = strchr(p + 1, ',');
             for (j = 0; j < k && p; j++) {
-                if (p[1] == 'Y' || p[1] == 'N') { int64_t b = p[1] == 'Y'; memcpy(o + 16 + 8 * j, &b, 8); }
-${refs.strings ? `                else if (p[1] == 't') {
+                if (p[1] == 'Y' || p[1] == 'N' || p[1] == 'U' || p[1] == 'L') { int64_t b = p[1] == 'Y' ? 1 : p[1] == 'U' ? 2 : p[1] == 'L' ? 3 : 0; memcpy(o + 16 + 8 * j, &b, 8); }
+${refs.strings ? `                else if (p[1] == 't' || ((p[1] == 'u' || p[1] == 'n') && strfield(kind, j))) {
                     /* t41.42: the code units in hex, put in the field (which counts it), then let go of here. */
                     es_str *str = units_of(p + 1);
                     es_obj_put_str(o, (uint32_t)j, str);
                     es_str_drop(str);
                 }
 ` : ''}
-                else if (p[1] == 'o' || p[1] == 'u' || p[1] == 'l') {
+                else if (p[1] == 'o' || p[1] == 'u' || p[1] == 'n' || p[1] == 'l') {
                     pend_ob[npend] = nob; pend_field[npend] = j; pend_kind[npend] = p[1];
-                    pend_to[npend++] = p[1] == 'u' ? -1 : atoi(p + 2);
+                    pend_to[npend++] = p[1] == 'u' ? -1 : p[1] == 'n' ? -2 : atoi(p + 2);
                 }
                 else { double v = d(p + 1); memcpy(o + 16 + 8 * j, &v, 8); }
                 p = strchr(p + 1, ',');
@@ -572,7 +618,7 @@ ${refs.lists ? `            if (kind == 'n') {
         }
         for (i = 0; i < npend; i++) {
             void *o = ob[pend_ob[i]];
-            if (pend_kind[i] != 'l') es_obj_put_obj(o, (uint32_t)pend_field[i], pend_to[i] < 0 ? es_undefined() : ob[pend_to[i]]);
+            if (pend_kind[i] != 'l') es_obj_put_obj(o, (uint32_t)pend_field[i], pend_to[i] < 0 ? niltok(pend_to[i] == -1 ? 'u' : 'n') : ob[pend_to[i]]);
 ${refs.lists ? `            else if (arrkind[pend_to[i]] == 'n') es_obj_put_list(o, (uint32_t)pend_field[i], (es_list *)arr[pend_to[i]]);
 ` : ''}${refs.objectLists ? `            else if (arrkind[pend_to[i]] == 'o') es_obj_put_olist(o, (uint32_t)pend_field[i], (es_olist *)arr[pend_to[i]]);
 ` : ''}${refs.stringLists ? `            else if (arrkind[pend_to[i]] == 's') es_obj_put_slist(o, (uint32_t)pend_field[i], (es_slist *)arr[pend_to[i]]);
@@ -588,9 +634,10 @@ ${refs.lists ? `            if (arrkind[j] == 'n') es_list_drop((es_list *)arr[j
         for (j = 0; j < nob; j++) es_obj_drop(ob[j]);
     }
     /* "p,k" the table's object k, "p,u" undefined. */
-    static __attribute__((unused)) void *objarg(char *s) { return s[2] == 'u' ? es_undefined() : ob[atoi(s + 2)]; }
+    static __attribute__((unused)) void *objarg(char *s) { return niltok(s[2]) ? niltok(s[2]) : ob[atoi(s + 2)]; }
 ${refs.objectLists ? `    /* "L,n,e0,h,u,..." as an array of the table's objects: h a hole, u undefined. */
     static es_olist *mkolist(char *s) {
+        if (niltok(*s)) return (es_olist *)niltok(*s);
         uint32_t n = (uint32_t)strtoul(s + 2, NULL, 10), k = 0;
         es_olist *r = es_olist_alloc(n);
         char *p = strchr(s + 2, ',');
@@ -606,7 +653,7 @@ ${refs.objectLists ? `    /* "L,n,e0,h,u,..." as an array of the table's objects
 ${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(es_olist *l);
 ` : ''}`).join('')}${boxed.map((def) => `    static void show_${def.name}(es_s_${def.name} *o) {
         int k;
-        if ((void *)o == es_undefined()) { printf("u"); return; }
+        if (shownil(o)) return;
         if (((es_obj *)o)->rc == 0xDEADDEADu) { printf("dead"); return; }
         k = seen_in(seen, &nseen, o);
         if (k >= 0) { printf("#%d", k); return; }
@@ -614,12 +661,14 @@ ${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(
         ${def.fields.map(([n, ft], j) => `${j ? 'printf(","); ' : ''}${ft.k === 'obj' ? `show_${ft.name}(o->${n});`
             : ft.k === 'string' ? `showstr(o->${n});`
             : ft.k === 'list' ? (ft.elem.k === 'obj' ? `showl_${(ft.elem as { name: string }).name}(o->${n});` : ft.elem.k === 'string' ? `showslist(o->${n});` : `showlist(o->${n});`)
-                : `hex((double)o->${n});`}`).join(' ')}
+                : ft.k === 'bool' && ft.nil ? `showflag(o->${n});` : `hex((double)o->${n});`}`).join(' ')}
         printf("}");
     }
 ${refs.objectLists ? `    static void showl_${def.name}(es_olist *l) {
         uint32_t j;
-        int k = seen_in(lseen, &nlseen, l);
+        int k;
+        if (shownil(l)) return;
+        k = seen_in(lseen, &nlseen, l);
         if (k >= 0) { printf("@%d", k); return; }
         printf("@%d[", -1 - k);
         for (j = 0; j < es_olist_size(l); j++) { if (j) printf(","); if (!es_olist_data(l)[j]) printf("h"); else show_${def.name}((es_s_${def.name} *)es_olist_data(l)[j]); }
@@ -681,7 +730,7 @@ export function differential(
     writeFileSync(join(dir, 'module.c'), c.source);
     const refs: Refs = {
         strings: c.decls.includes('es_str_make'), lists: c.decls.includes('es_list_alloc'),
-        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'),
+        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'),
     };
     const counted = refs.strings || refs.lists || refs.objects;
     writeFileSync(join(dir, 'main.c'), harness(fns, refs));
@@ -704,7 +753,7 @@ export function differential(
             // The layer's one stated difference: returning a read from outside an
             // array returns NaN, where JS returns undefined.
             const answer = answerOf(() => native[f.name]!(...js));
-            const want = decode(answer === undefined && f.ret.k === 'f64' ? NaN : answer, js, f);
+            const want = decode(answer === undefined && f.ret.k === 'f64' && !f.ret.nil ? NaN : answer, js, f);
             const ir = copyArgs(args);
             const got = decode(answerOf(() => callFn(lowered.fns, f.name, ir)), ir, f);
             if (got !== want) interpreted.push(`${call} = ${want}, interpreter gave ${got}`);
@@ -713,7 +762,10 @@ export function differential(
         }
     });
     if (build) return { build, interpreted, compiled: [], run: null, calls: expected.length };
-    const run = spawnSync(exe, [], { input: `${lines.join('\n')}\n`, encoding: 'utf8', maxBuffer: 1 << 26, timeout: 60_000 });
+    // Three threads show a parallel loop's as well as every core does, and leave the machine the others.
+    const run = spawnSync(exe, [], {
+        env: { ...process.env, OMP_NUM_THREADS: '3', OMP_WAIT_POLICY: 'passive' },
+        input: `${lines.join('\n')}\n`, encoding: 'utf8', maxBuffer: 1 << 26, timeout: 60_000 });
     if (run.status !== 0) {
         // The calls kept beside the program, to run it again by hand.
         writeFileSync(join(dir, 'input.txt'), `${lines.join('\n')}\n`);

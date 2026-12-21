@@ -9,7 +9,7 @@
  *          only when every call in it does neither (no thread may write what another reads, or leave by a
  *          throw). Each function's own effects, then its callers', to a fixpoint: calls may go around a cycle.
  */
-import { COLL_WRITES, STR_RECEIVER_OPS, type EirFn, type Expr, type Stmt } from './eir';
+import { COLL_WRITES, partsOf, STR_RECEIVER_OPS, type EirFn, type Expr, type Stmt } from './eir';
 
 /** The functions of a module that may write memory a caller sees, that may throw, and that do neither. */
 export interface Effects {
@@ -29,11 +29,11 @@ interface Own {
 const LIST_WRITES = new Set(['set', 'setLength', 'push', 'pop', 'fill']);
 
 /**
- * A module's functions' effects. `undefStrings`: the module holds arrays of strings, so a string may be undefined
+ * A module's functions' effects. `undefStrings`: a string of the module may be undefined or null
  * and a method of one throws (STR_RECEIVER_OPS); left out, it is read from the functions' types.
  */
 export function moduleEffects(fns: ReadonlyMap<string, EirFn>, undefStrings?: boolean): Effects {
-    const strings = undefStrings ?? JSON.stringify([...fns.values()]).includes('"k":"list","elem":{"k":"string"');
+    const strings = undefStrings ?? JSON.stringify([...fns.values()]).match(/"k":"list","elem":\{"k":"string"|"k":"string","nil"/) !== null;
     const own = new Map<string, Own>();
     for (const [name, f] of fns) own.set(name, ownEffects(f, strings));
     const writes = new Set([...own].filter(([, o]) => o.writes).map(([n]) => n));
@@ -104,6 +104,7 @@ function walkExpr(e: Expr, visit: (x: Expr) => void): void {
         case 'select': visit(e.cond); visit(e.then); visit(e.otherwise); break;
         case 'index': visit(e.index); break;
         case 'object': e.fields.forEach(([, v]) => visit(v)); break;
+        case 'as': case 'isnil': case 'nileq': case 'bind': partsOf(e).forEach(visit); break;
         case 'call': case 'strop': case 'lop': case 'cop': case 'oop': e.args.forEach(visit); break;
         default: break;
     }

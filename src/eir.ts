@@ -20,7 +20,7 @@
  */
 
 /** Every value in EIR carries one of these; there is no `any` to fall back to. */
-export type EirType =
+export type EirType = (
     | { readonly k: 'f64' }
     | { readonly k: 'bool' }
     /**
@@ -89,7 +89,24 @@ export type EirType =
      * of that throws a TypeError, as in JS. Its fields are numbers and
      * booleans.
      */
-    | { readonly k: 'obj'; readonly name: string };
+    | { readonly k: 'obj'; readonly name: string }
+) & {
+    /**
+     * Whether a value of the type may be nothing: 1 undefined, 2 null, 3 either; absent, neither. A property of the
+     * type and not a kind of its own, as `number | undefined` is still held where a number is. Only a value typed so
+     * holds one: `as` makes it a plain one, which for a number is ToNumber (undefined NaN, null 0).
+     */
+    readonly nil?: Nil;
+};
+
+export type Nil = 1 | 2 | 3;
+
+/** `t` with `nil` as given (0 for a plain one), whatever it had. */
+export function withNil(t: EirType, nil: number): EirType {
+    if ((t.nil ?? 0) === nil) return t;
+    const { nil: _was, ...plain } = t;
+    return (nil === 0 ? plain : { ...plain, nil: nil as Nil }) as EirType;
+}
 
 /** A fixed object shape: its fields, each a number, a boolean or another shape. */
 export interface StructDef {
@@ -97,6 +114,8 @@ export interface StructDef {
     readonly fields: readonly (readonly [string, EirType])[];
     /** Held by reference (`obj`), because the module keeps the shape in arrays. */
     readonly boxed?: boolean;
+    /** The fields declared `f?`: undefined in one is the field not there, to what hands an object on to JS (build.ts). */
+    readonly optional?: readonly string[];
 }
 
 /** A typed array's element type, one per JS typed array constructor of numbers. */
@@ -137,7 +156,7 @@ export function heldBy(t: EirType, structs: ReadonlyMap<string, StructDef>): rea
 }
 
 export function sameType(a: EirType, b: EirType): boolean {
-    if (a.k !== b.k) return false;
+    if (a.k !== b.k || (a.nil ?? 0) !== (b.nil ?? 0)) return false;
     if ((a.k === 'struct' || a.k === 'obj') && (b.k === 'struct' || b.k === 'obj')) return a.name === b.name;
     if (a.k === 'array' && b.k === 'array') return a.elem === b.elem;
     if (a.k === 'list' && b.k === 'list') return sameType(a.elem, b.elem);
@@ -157,9 +176,7 @@ export type ObjOp =
     /** (obj, value) -> void: `o.f = v` */
     | 'set'
     /** (obj, obj) -> boolean: `a === b`, the same object, undefined only itself */
-    | 'same'
-    /** (obj) -> boolean: `o === undefined` */
-    | 'isUndefined';
+    | 'same';
 
 /**
  * What a module function does with arrays, each as ECMAScript says. A read of
@@ -204,7 +221,7 @@ export type CollOp =
     | 'add'
     /** (map, key, value) -> void: `m.set(k, v)` */
     | 'set'
-    /** (map, key) -> value: undefined (NaN for a number) for a key it lacks */
+    /** (map, key) -> value or undefined, for a key it lacks */
     | 'get'
     /** (coll, key) -> boolean: whether there was one */
     | 'delete'
@@ -260,9 +277,7 @@ export type StrOp =
     /** (string, string[, number]) -> boolean */
     | 'includes' | 'startsWith' | 'endsWith'
     /** (string, string) -> boolean, by code unit */
-    | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge'
-    /** (string) -> boolean: `s === undefined`, an array's element that was not there */
-    | 'isUndefined';
+    | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge';
 
 /**
  * The string operations that are a method of their first argument (`s.slice(…)`, `s.length`). Of undefined (an
@@ -348,6 +363,16 @@ export type Expr =
     | { readonly e: 'text'; readonly value: string; readonly type: EirType }
     | { readonly e: 'strop'; readonly op: StrOp; readonly args: readonly Expr[]; readonly type: EirType }
     | { readonly e: 'lop'; readonly op: ListOp; readonly args: readonly Expr[]; readonly type: EirType }
+    /** `undefined` (1) or `null` (2), of a type that may be it. */
+    | { readonly e: 'nil'; readonly which: 1 | 2; readonly type: EirType }
+    /** `v` typed otherwise as to `nil`: a plain value taken as one that may be nothing, or one that is not here read as plain. */
+    | { readonly e: 'as'; readonly v: Expr; readonly type: EirType }
+    /** Whether `v` is undefined (1), null (2) or either (3). */
+    | { readonly e: 'isnil'; readonly which: Nil; readonly v: Expr; readonly type: EirType }
+    /** `l === r` of two numbers or two booleans, either of which may be nothing: each nil is itself only. */
+    | { readonly e: 'nileq'; readonly l: Expr; readonly r: Expr; readonly type: EirType }
+    /** `v` held in local `id`, then `body`: a value read more than once in an expression that takes it once (`a ?? b`). */
+    | { readonly e: 'bind'; readonly id: number; readonly v: Expr; readonly body: Expr; readonly type: EirType }
     /** A Set's or a Map's operation; the collection is the first argument but for `make`. */
     | { readonly e: 'cop'; readonly op: CollOp; readonly args: readonly Expr[]; readonly type: EirType }
     /** `field` is the one `get` reads and `set` writes; `same` has none. */
@@ -563,6 +588,7 @@ export interface EirModule {
 // =============================================================================
 
 export function typeName(t: EirType): string {
+    if (t.nil) return `${typeName(withNil(t, 0))}${t.nil & 1 ? ' | undefined' : ''}${t.nil & 2 ? ' | null' : ''}`;
     switch (t.k) {
         case 'comp': return `comp<${t.name}>`;
         case 'res': return `res<${t.name}>`;
@@ -601,6 +627,11 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
                     : `same(${exprText(e.args[0]!, locals)}, ${exprText(e.args[1]!, locals)})`;
         case 'bin':
         case 'logic': return `(${exprText(e.l, locals)} ${e.op} ${exprText(e.r, locals)})`;
+        case 'nil': return e.which === 1 ? 'undefined' : 'null';
+        case 'as': return `(${exprText(e.v, locals)} as ${typeName(e.type)})`;
+        case 'isnil': return `isnil${e.which}(${exprText(e.v, locals)})`;
+        case 'nileq': return `(${exprText(e.l, locals)} === ${exprText(e.r, locals)})`;
+        case 'bind': return `(${locals.get(e.id)?.name ?? `%${e.id}`} := ${exprText(e.v, locals)}; ${exprText(e.body, locals)})`;
         case 'neg': return `-${exprText(e.v, locals)}`;
         case 'not': return `!${exprText(e.v, locals)}`;
         case 'select':
@@ -676,4 +707,42 @@ export function printSystem(sys: EirSystem): string {
         ...sys.body.flatMap((s) => stmtText(s, byId, '  ')),
         '}',
     ].join('\n');
+}
+
+/** Every `bind` inside `e`, itself included: locals an expression writes, which a scan of statements alone misses. */
+export function bindsIn(e: Expr, out: { readonly id: number; readonly v: Expr }[] = []): { readonly id: number; readonly v: Expr }[] {
+    eachExpr(e, (x) => { if (x.e === 'bind') out.push(x); });
+    return out;
+}
+
+/** `visit` for `e` and every expression inside it, outermost first. */
+export function eachExpr(e: Expr, visit: (x: Expr) => void): void {
+    visit(e);
+    for (const x of partsOf(e)) eachExpr(x, visit);
+}
+
+/** The expressions directly inside `e`, in the order they are evaluated. */
+export function partsOf(e: Expr): readonly Expr[] {
+    switch (e.e) {
+        case 'bin': case 'logic': case 'nileq': return [e.l, e.r];
+        case 'neg': case 'not': case 'as': case 'isnil': return [e.v];
+        case 'bind': return [e.v, e.body];
+        case 'select': return [e.cond, e.then, e.otherwise];
+        case 'index': return [e.index];
+        case 'object': return e.fields.map(([, v]) => v);
+        case 'call': case 'strop': case 'lop': case 'cop': case 'oop': return e.args;
+        case 'const': case 'str': case 'read': case 'len': case 'text': case 'svc': case 'nil': return [];
+    }
+}
+
+/** The expressions a statement evaluates itself, not those of the statements inside it. */
+export function exprsOf(s: Stmt): readonly Expr[] {
+    switch (s.s) {
+        case 'let': case 'assign': case 'do': return [s.value];
+        case 'return': return s.value ? [s.value] : [];
+        case 'store': return [s.index, s.value];
+        case 'emit': return s.args;
+        case 'if': case 'while': return [s.cond];
+        case 'random': case 'rowLoop': case 'break': case 'continue': return [];
+    }
 }

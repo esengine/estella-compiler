@@ -49,7 +49,7 @@ ES_ALLOC_FN ES_CL *ES_CL_F(new)(void) {
     return c;
 }
 
-static inline ES_CL *ES_CL_F(retain)(ES_CL *c) { ES_LIVE(c->rc); c->rc++; return c; }
+static inline ES_CL *ES_CL_F(retain)(ES_CL *c) { if (ES_HELD(c)) { ES_LIVE(c->rc); c->rc++; } return c; }
 
 ES_ALLOC_FN void ES_CL_F(free)(ES_CL *c) {
     uint32_t i;
@@ -72,7 +72,7 @@ ES_ALLOC_FN void ES_CL_F(free)(ES_CL *c) {
     c->rc = ES_DEAD;
 #endif
 }
-static inline void ES_CL_F(release)(ES_CL *c) { if (c) ES_LIVE(c->rc); if (c && --c->rc == 0) ES_CL_F(free)(c); }
+static inline void ES_CL_F(release)(ES_CL *c) { if (!ES_HELD(c)) return; ES_LIVE(c->rc); if (--c->rc == 0) ES_CL_F(free)(c); }
 static inline void ES_CL_F(release_made)(ES_CL *c) { ES_CL_F(release)(c); }
 
 #define ES_CL_NONE 0xFFFFFFFFu

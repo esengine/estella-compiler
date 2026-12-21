@@ -187,7 +187,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         case 'index': {
             const arr = readPlace(e.arr, frame, host, owners) as ArrayLike<number>;
             const v = arr[evalExpr(e.index, frame, fns, host, owners) as number];
-            return v === undefined ? NaN : v;
+            return v === undefined && !e.type.nil ? NaN : v as number;
         }
         case 'len': return (readPlace(e.arr, frame, host, owners) as ArrayLike<number>).length;
         case 'text': return e.value as unknown as number;
@@ -195,18 +195,35 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             if (!STR_RECEIVER_OPS.has(e.op)) return textOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as number;
             // A method of undefined throws when it is read: after the receiver, before the other arguments.
             const receiver = evalExpr(e.args[0]!, frame, fns, host, owners) as unknown;
-            if (receiver === undefined && STR_RECEIVER_OPS.has(e.op)) throw new TypeError(`Cannot read properties of undefined (reading '${e.op}')`);
+            if ((receiver === undefined || receiver === null) && STR_RECEIVER_OPS.has(e.op)) throw new TypeError(`Cannot read properties of ${String(receiver)} (reading '${e.op}')`);
             const rest = e.args.slice(1).map((a) => evalExpr(a, frame, fns, host, owners) as unknown);
             return textOp(e.op, [receiver, ...rest]) as number;
         }
-        case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64') as number;
-        case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64') as number;
+        case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
+        case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
+        case 'nil': return (e.which === 1 ? undefined : null) as unknown as number;
+        case 'as': {
+            const v = evalExpr(e.v, frame, fns, host, owners) as unknown;
+            // Read as plain: ToNumber of what is not there; a boolean not there is false wherever it is read.
+            if (!e.type.nil && (v === undefined || v === null)) {
+                if (e.type.k === 'f64') return v === undefined ? NaN : 0;
+                if (e.type.k === 'bool') return false;
+            }
+            return v as number;
+        }
+        case 'isnil': {
+            const v = evalExpr(e.v, frame, fns, host, owners) as unknown;
+            return (v === undefined && (e.which & 1) !== 0) || (v === null && (e.which & 2) !== 0);
+        }
+        case 'nileq': return evalExpr(e.l, frame, fns, host, owners) === evalExpr(e.r, frame, fns, host, owners);
+        case 'bind':
+            frame.set(e.id, evalExpr(e.v, frame, fns, host, owners));
+            return evalExpr(e.body, frame, fns, host, owners);
         case 'oop': {
             const a = e.args.map((x) => evalExpr(x, frame, fns, host, owners) as unknown);
             // JS's own: a field of undefined throws its TypeError, after a value written is evaluated.
             if (e.op === 'get') return (a[0] as Record<string, number>)[e.field]!;
             if (e.op === 'set') { (a[0] as Record<string, unknown>)[e.field] = a[1]; return undefined as unknown as number; }
-            if (e.op === 'isUndefined') return a[0] === undefined;
             return a[0] === a[1];
         }
         // A new object; a function returning one returns it, which a caller
@@ -243,7 +260,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
             // exits belong to a system and cannot reach here.
             if (def.ret.k === 'void') return undefined as unknown as number;
             // An object held by reference may be undefined: an element that was not there.
-            if (def.ret.k === 'obj' || def.ret.k === 'string') return out as unknown as number;
+            if (def.ret.nil || def.ret.k === 'obj' || def.ret.k === 'string') return out as unknown as number;
             if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {
                 throw new Error(`EIR: '${def.name}' returned nothing`);
             }
@@ -309,7 +326,11 @@ function exec(
         switch (s.s) {
             case 'return':
                 if (s.value === null) return LEFT;
-                return evalExpr(s.value, frame, fns, host, owners) ?? RETURNED_UNDEFINED;
+                {
+                    // null is an answer; only undefined would read as no return at all.
+                    const v = evalExpr(s.value, frame, fns, host, owners);
+                    return v === undefined ? RETURNED_UNDEFINED : v;
+                }
             case 'continue': return NEXT_ROW;
             case 'break': return NO_MORE_ROWS;
             case 'let':
@@ -520,7 +541,7 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
         def.params.forEach((p, i) => frame.set(p.id, args[i]));
         const out = returned(exec(def.body, frame, fns, NO_WORLD, new Map()));
         if (def.ret.k === 'void') return undefined;
-        if (def.ret.k === 'obj' || def.ret.k === 'string') return out as unknown as FnObject;
+        if (def.ret.nil || def.ret.k === 'obj' || def.ret.k === 'string') return out as unknown as FnObject;
         if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {
             throw new Error(`EIR: '${name}' returned nothing`);
         }
@@ -578,7 +599,6 @@ export function textOp(op: StrOp, a: readonly unknown[]): unknown {
         case 'fromNumber': return String(a[0] as number);
         case 'fromBool': return String(a[0] as boolean);
         case 'show': return String(a[0]);
-        case 'isUndefined': return a[0] === undefined;
         case 'fromCharCode': return String.fromCharCode(...(a as number[]));
         case 'length': return s.length;
         case 'charCodeAt': return s.charCodeAt(n(1));

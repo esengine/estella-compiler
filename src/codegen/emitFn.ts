@@ -42,6 +42,12 @@ export class FnEmitter extends LoopEmitter {
             case 'index': {
                 const a = this.arrayOf(e.arr);
                 const x = this.access(e.arr, e.index);
+                // Outside, undefined itself rather than the NaN arithmetic makes of it.
+                if (e.type.nil && x.mode !== 'direct') {
+                    const i = this.temp('i');
+                    this.decls.push(`double ${i} = 0;`);
+                    return `(${i} = ${coerce(this.expr(e.index), e.index.type, F64)}, es_at(${i}, ${a.name}_len) ? es_lx_${a.elem}(${a.name}, (uint32_t)${i}) : ES_NUM_UNDEF)`;
+                }
                 if (x.mode === 'direct') return `es_lx_${a.elem}(${a.name}, ${x.at})`;
                 if (x.mode === 'int') return `es_ldk_${a.elem}(${a.name}, ${a.name}_len, ${x.at})`;
                 return `es_ld_${a.elem}(${a.name}, ${a.name}_len, ${coerce(this.expr(e.index), e.index.type, F64)})`;
@@ -62,6 +68,14 @@ export class FnEmitter extends LoopEmitter {
                 if (e.base.p !== 'local') throw new Error('codegen: a service receiver must be a local');
                 return `es_bit(${cName(this.local(e.base.id))} + ${at.offset}u, ${at.bit}u)`;
             }
+            case 'nil': return this.nothing(e);
+            case 'as': return this.retyped(e);
+            case 'isnil': return this.isNil(e);
+            case 'nileq': {
+                const { pre, vals: [l, r] } = this.ordered([e.l, e.r], (c) => c);
+                return seq(pre, e.l.type.k === 'bool' ? `(${l} == ${r})` : `es_num_same(${l}, ${r})`);
+            }
+            case 'bind': return this.bound(e, () => this.expr(e.body));
             case 'neg':
                 return `(-${coerce(this.expr(e.v), e.v.type, F64)})`;
             case 'not':

@@ -47,7 +47,7 @@ ES_ALLOC_FN ES_RL *ES_RL_F(new)(uint32_t cap) {
     return l;
 }
 
-static inline ES_RL *ES_RL_F(retain)(ES_RL *l) { ES_LIVE(l->rc); l->rc++; return l; }
+static inline ES_RL *ES_RL_F(retain)(ES_RL *l) { if (ES_HELD(l)) { ES_LIVE(l->rc); l->rc++; } return l; }
 ES_ALLOC_FN void ES_RL_F(free)(ES_RL *l) {
     uint32_t i;
     for (i = 0; i < l->len; i++) ES_RL_RELEASE(l->data[i]);
@@ -60,7 +60,7 @@ ES_ALLOC_FN void ES_RL_F(free)(ES_RL *l) {
     l->rc = ES_DEAD;
 #endif
 }
-static inline void ES_RL_F(release)(ES_RL *l) { if (l) ES_LIVE(l->rc); if (l && --l->rc == 0) ES_RL_F(free)(l); }
+static inline void ES_RL_F(release)(ES_RL *l) { if (!ES_HELD(l)) return; ES_LIVE(l->rc); if (--l->rc == 0) ES_RL_F(free)(l); }
 static inline void ES_RL_F(release_made)(ES_RL *l) { ES_RL_F(release)(l); }
 
 /* Room for n elements, holes from the old length up to n. */

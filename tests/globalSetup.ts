@@ -5,7 +5,9 @@
  *          run without one must say so rather than report a smaller suite.
  */
 import { proveHostCC } from '../src/hostCC';
+import { runQuietly } from './quiet';
 
-export default async function setup(): Promise<void> {
+export default async function setup(): Promise<() => void> {
     proveHostCC('compiler-core-tests');
+    return runQuietly('core');
 }

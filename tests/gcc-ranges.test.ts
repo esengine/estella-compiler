@@ -3,7 +3,7 @@
 /**
  * @file    gcc-ranges.test.ts — the programs that showed GCC 16 narrowing a factor
  *          of a product as if the product could not be NaN, and folding a
- *          subtraction from zero to a negation (see GCC_FLAGS). Built with CFLAGS
+ *          subtraction from zero to a negation, and dropping a loop's exit (see GCC_FLAGS). Built with CFLAGS
  *          and compilerFlags each must answer as ECMAScript does: whatever the
  *          host compiler, the flags it is given keep this meaning at the levels
  *          code is built at.
@@ -75,5 +75,37 @@ it('a subtraction from zero is +0 at zero, at every level code is built at', () 
         const built = spawnSync(cc!, [...flags, '-o', exe, join(dir, 'z.c'), '-lm'], { encoding: 'utf8' });
         expect(built.status, built.stderr).toBe(0);
         expect(spawnSync(exe, [], { encoding: 'utf8' }).stdout.trim(), `${cc} ${level}`).toBe('0000000000000000 0000000000000000');
+    }
+});
+
+/** A loop left in its first pass by a quotient's test, its counter a constant where it starts. */
+const LOOP_EXIT = `#include <stdio.h>
+#include <stdint.h>
+static inline int whole(double x) { return x >= -4503599627370496.0 && x <= 4503599627370496.0 && (double)(int64_t)x == x; }
+__attribute__((noinline)) int f(double l, double p) {
+    int64_t h = 12;
+    if (whole(l) && whole(p)) {
+        int64_t ls = (int64_t)l;
+        while (ls < h) {
+            if (!((0.5 / (double)h) >= 4294967295.0)) return 8;
+            ls = (int64_t)((int32_t)ls + 1); h = (int64_t)((int32_t)h - 1);
+        }
+    }
+    return 1;
+}
+int main(void) { printf("%d\\n", f(6.0, 5.0)); return 0; }
+`;
+
+it('a loop keeps the exit a quotient decides, at every level code is built at', () => {
+    const cc = findHostCC();
+    expect(cc, 'a host C compiler').not.toBeNull();
+    const dir = mkdtempSync(join(tmpdir(), 'estella-gcc-loop-'));
+    writeFileSync(join(dir, 'l.c'), LOOP_EXIT);
+    for (const level of ['-O0', '-O2', '-O3']) {
+        const exe = join(dir, `l${level}${process.platform === 'win32' ? '.exe' : ''}`);
+        const flags = [...CFLAGS.filter((f) => !/^-O/.test(f)), level, ...compilerFlags(cc!)];
+        const built = spawnSync(cc!, [...flags, '-o', exe, join(dir, 'l.c'), '-lm'], { encoding: 'utf8' });
+        expect(built.status, built.stderr).toBe(0);
+        expect(spawnSync(exe, [], { encoding: 'utf8' }).stdout.trim(), `${cc} ${level}`).toBe('8');
     }
 });

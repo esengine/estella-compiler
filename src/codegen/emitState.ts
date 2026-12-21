@@ -226,13 +226,18 @@ export abstract class EmitterState {
      */
     protected mayBeUndefined(e: Expr): boolean {
         const r = this.view?.range(e);
-        return !r || r.undef;
+        return !r || r.undef || r.nul === true;
     }
 
     /** `o`, an object of type `t`, tested first: undefined throws (`kind` 1 a read, 2 a write of `field`). */
     protected defined(o: string, t: EirType, kind: 1 | 2, field: string): string {
         const v = this.temp('o');
-        return `({ ${cType(t)}${v} = ${o}; if ((void *)${v} == (void *)ES_UNDEF) { es_throw(${kind}, ${this.throwName(field)}u); goto ${this.throwTo()}; } ${v}; })`;
+        return `({ ${cType(t)}${v} = ${o}; ${this.throwNil(v, kind, field)}${v}; })`;
+    }
+
+    /** The test of `v`, an object's address, for nothing: it throws JS's TypeError, naming which nothing it was. */
+    protected throwNil(v: string, kind: 1 | 2, field: string): string {
+        return `if (!ES_HELD(${v})) { es_throw((void *)${v} == (void *)ES_UNDEF ? ${kind} : ${kind + 2}, ${this.throwName(field)}u); goto ${this.throwTo()}; } `;
     }
 
     /** A call `c` to a function of the module: one that may throw is followed by the test, and leaves when it threw. */
@@ -250,6 +255,8 @@ export abstract class EmitterState {
             const c = v as { e?: string; target?: { k: string; name?: string } } | null;
             if (c && c.e === 'call' && c.target?.k === 'fn' && !this.unit.pure.has(c.target.name!)) found = true;
             if (c && c.e === 'lop' && MUTATES.has((c as { op: ListOp }).op)) found = true;
+            // A bind writes its local: what stands beside it in C must not run between the write and its read.
+            if (c && c.e === 'bind') found = true;
             if (c && c.e === 'cop' && COLL_WRITES.has((c as { op: CollOp }).op)) found = true;
             if (c && c.e === 'oop' && (c as { op: string }).op === 'set') found = true;
             return found ? undefined : v;
@@ -262,7 +269,9 @@ export abstract class EmitterState {
         switch (e.e) {
             case 'const': case 'text': case 'str': case 'len': return true;
             case 'read': return e.place.p === 'local' && e.type.k !== 'struct';
-            case 'neg': case 'not': return this.stable(e.v);
+            case 'nil': return true;
+            case 'neg': case 'not': case 'as': case 'isnil': return this.stable(e.v);
+            case 'nileq': return this.stable(e.l) && this.stable(e.r);
             case 'bin': case 'logic': return this.stable(e.l) && this.stable(e.r);
             case 'select': return this.stable(e.cond) && this.stable(e.then) && this.stable(e.otherwise);
             case 'strop': return e.args.every((a) => this.stable(a));

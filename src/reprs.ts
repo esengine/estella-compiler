@@ -26,8 +26,8 @@
  *          the emitter holds each local, which is the emitter's to say (an int64 local, a double, a float an
  *          array element is moved in as).
  */
-import type { ArrayElem, EirFn, Expr, Place, Stmt } from './eir';
-import type { Range } from './ranges';
+import { partsOf, type ArrayElem, type EirFn, type Expr, type Place, type Stmt } from './eir';
+import { gone, type Range } from './ranges';
 
 export type Repr = 'f64' | 'i64' | 'i32' | 'u32';
 
@@ -39,7 +39,7 @@ export const C_TYPE: Readonly<Record<Repr, string>> = { f64: 'double', i64: 'int
 
 /** A whole number within 2^53, never NaN, -0 or an outside read: an int64 holds it exactly. */
 export function wholeRange(r: Range): boolean {
-    return !r.frac && !r.nan && !r.negz && !r.undef && r.lo >= -(2 ** 53) && r.hi <= 2 ** 53;
+    return !r.frac && !r.nan && !r.negz && !gone(r) && r.lo >= -(2 ** 53) && r.hi <= 2 ** 53;
 }
 
 /** A whole-number constant an int64 holds exactly, as JS has it (not -0). */
@@ -280,6 +280,7 @@ function carriers(
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
+            case 'as': case 'isnil': case 'nileq': case 'bind': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': e.args.forEach(expr); break;
             case 'object': e.fields.forEach(([, f]) => expr(f)); break;
             default: break;

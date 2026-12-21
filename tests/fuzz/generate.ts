@@ -87,6 +87,9 @@ interface Scope {
     readonly sets: string[];
     readonly maps: string[];
     readonly walking: string[];
+    /** Numbers that may be undefined or null, and objects that may be, in scope: only asked of, or asserted. */
+    readonly nils: string[];
+    readonly nilPts: string[];
     /** 'for' where a `continue` takes the step; 'while' where it would skip it; null outside loops. */
     readonly loop: 'for' | 'while' | null;
     readonly depth: number;
@@ -326,7 +329,7 @@ class Generator {
      * Whether it writes Sets and Maps: decided from a stream of its own, so a program without them draws from `r`
      * exactly what it drew before they existed, and every seed that was a program before is the same program.
      */
-    constructor(private readonly r: () => number, private readonly collections = false) {
+    constructor(private readonly r: () => number, private readonly collections = false, private readonly nothing = false) {
         this.strings = r() < 0.5;
         this.arrays = r() < 0.4;
         this.objects = r() < 0.35;
@@ -373,6 +376,7 @@ class Generator {
         if (roll < 0.68) return `Math.${this.pick(MATH2)}(${this.expr(sc, depth + 1)}, ${this.expr(sc, depth + 1)})`;
         if (roll < 0.72) return `(${this.cond(sc, depth + 1)} ? ${this.expr(sc, depth + 1)} : ${this.expr(sc, depth + 1)})`;
         if (roll < 0.75) return `(${this.pick(['-', '~'])}(${this.expr(sc, depth + 1)}))`;
+        if (this.nothing && this.chance(0.2)) return this.nilNumber(sc, depth);
         if (this.collections && (sc.sets.length > 0 || sc.maps.length > 0) && this.chance(0.15)) return this.collNumber(sc, depth);
         if (this.strings && roll < 0.8) return this.textNumber(sc, depth);
         if (this.arrays && roll < 0.86 && this.chance(0.5)) return this.listNumber(sc, depth);
@@ -437,12 +441,13 @@ class Generator {
         const inner: Scope = { ...sc, reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites],
             lists: [...sc.lists], listWrites: [...sc.listWrites],
             objs: [...sc.objs], objWrites: [...sc.objWrites], items: [...sc.items], itemWrites: [...sc.itemWrites],
-            bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words], sets: [...sc.sets], maps: [...sc.maps] };
+            bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words], sets: [...sc.sets], maps: [...sc.maps], nils: [...sc.nils], nilPts: [...sc.nilPts] };
         for (let k = 0; k < n; k++) out.push(...this.stmt(inner));
         return out;
     }
 
     private stmt(sc: Scope): string[] {
+        if (this.nothing && this.chance(0.3)) return this.nilStmt(sc);
         if (this.collections && this.chance(0.3)) return this.collStmt(sc);
         if (this.strings && this.chance(0.25)) return this.textStmt(sc);
         if (this.arrays && this.chance(0.3)) return this.listStmt(sc);
@@ -488,6 +493,59 @@ class Generator {
             case 'Pt': return this.item(sc, 0);
             default: return this.expr(sc, 0);
         }
+    }
+
+    /** A number that may be nothing. */
+    private maybe(sc: Scope, depth: number): string {
+        const roll = this.r();
+        if (sc.nils.length > 0 && (depth >= 2 || roll < 0.35)) return this.pick(sc.nils);
+        if (roll < 0.45) return 'undefined';
+        if (roll < 0.55) return 'null';
+        if (roll < 0.7 && sc.lists.length > 0) return `${this.pick(sc.lists)}[${this.index(sc)}]`;
+        if (roll < 0.75 && sc.nilPts.length > 0) return `${this.pick(sc.nilPts)}?.x`;
+        if (roll < 0.85) return `(${this.cond(sc, depth + 1)} ? ${this.expr(sc, depth + 1)} : ${this.pick(['null', 'undefined'])})`;
+        return this.expr(sc, depth + 1);
+    }
+
+    /** A number read through what may be nothing. */
+    private nilNumber(sc: Scope, depth: number): string {
+        if (sc.nilPts.length > 0 && this.chance(0.35)) {
+            const q = this.pick(sc.nilPts);
+            return this.pick([`(${q}?.x ?? ${this.expr(sc, depth + 1)})`, `(${q} ? ${q}.y : ${this.expr(sc, depth + 1)})`, `(${q}?.on ? 1 : 0)`]);
+        }
+        if (sc.nils.length === 0) return `(${this.expr(sc, depth + 1)})`;
+        const n = this.pick(sc.nils);
+        switch (this.pick(['or', 'or', 'is', 'loose', 'bang', 'truth', 'same'])) {
+            case 'is': return `(${n} === ${this.pick(['undefined', 'null'])} ? 1 : 0)`;
+            case 'loose': return `(${n} == null ? ${this.expr(sc, depth + 1)} : ${n} + 1)`;
+            case 'bang': return `(${n}! * ${this.pick(['1', '2', '-0.5'])})`;
+            case 'truth': return `(${n} ? 1 : 0)`;
+            case 'same': return `(${n} === ${this.pick(sc.nils)} ? 1 : 0)`;
+            default: return `(${n} ?? ${this.expr(sc, depth + 1)})`;
+        }
+    }
+
+    private nilStmt(sc: Scope): string[] {
+        if (sc.nils.length === 0 || this.chance(0.3)) {
+            if (this.objects && this.chance(0.4)) {
+                const q = this.fresh('Q');
+                const line = `let ${q}: Pt | null | undefined = ${this.chance(0.4) ? this.pick(['null', 'undefined']) : this.item(sc, 1)};`;
+                sc.nilPts.push(q);
+                return [line];
+            }
+            const n = this.fresh('N');
+            // Declared through a cast, so what it is first given narrows nothing.
+            const line = `let ${n} = (${this.maybe(sc, 0)}) as number | null | undefined;`;
+            sc.nils.push(n);
+            return [line];
+        }
+        const n = this.pick(sc.nils);
+        if (this.chance(0.4) && sc.depth < 3) {
+            const inner: Scope = { ...sc, depth: sc.depth + 1, reads: [...sc.reads, `${n}!`] };
+            return [`if (${n} ${this.pick(['!== undefined', '!= null', '!== null'])}) {`, ...this.block(inner, 1 + Math.floor(this.r() * 2)).map((l) => `    ${l}`), '}'];
+        }
+        if (sc.nilPts.length > 0 && this.chance(0.3)) return [`${this.pick(sc.nilPts)} = ${this.chance(0.5) ? this.pick(['null', 'undefined']) : this.item(sc, 1)};`];
+        return [`${n} = ${this.maybe(sc, 0)};`];
     }
 
     /** A key: a small whole number mostly, sometimes one rounded (NaN, -0 and big ones among them). */
@@ -657,7 +715,7 @@ class Generator {
         this.hasLoop = false;
         const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays, texts: [...texts], textWrites: [], lists: [...lists], listWrites: [],
             objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], words: [...words],
-            sets: [], maps: [], walking: [], loop: null, depth: 0 };
+            sets: [], maps: [], walking: [], nils: [], nilPts: [], loop: null, depth: 0 };
         for (const b of bags) this.holdBag(sc, b);
         // The body's own statements in this scope, so its locals reach the return.
         const body: string[] = [];
@@ -684,7 +742,7 @@ export function generateModule(seed: number, programs: number): { source: string
     const names: string[] = [];
     for (let p = 0; p < programs; p++) {
         const at = Math.floor(r() * 2 ** 31);
-        const g = new Generator(stream(at), stream(at ^ 0x2545f491)() < 0.35);
+        const g = new Generator(stream(at), stream(at ^ 0x2545f491)() < 0.35, stream(at ^ 0x6c078965)() < 0.4);
         const count = 1 + Math.floor(r() * 3);
         for (let k = 0; k < count; k++) {
             const f = g.fn(`f${p}_`);

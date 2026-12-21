@@ -99,7 +99,7 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                 case 'load': {
                     const arr = get(a[0]!).value as ArrayLike<number>;
                     const v = arr[num(a[1]!)];
-                    set(inst, v === undefined ? { value: NaN, undef: true } : { value: v, undef: false });
+                    set(inst, v === undefined ? { value: inst.type.nil ? undefined : NaN, undef: true } : { value: v, undef: false });
                     break;
                 }
                 case 'store': {
@@ -112,22 +112,36 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                     const args = a.map((x) => get(x).value as unknown);
                     // A key it lacks answers undefined: NaN for a number, as the layer reads it.
                     const miss = inst.fn === 'get' && !(args[0] as EirColl).has(args[1]);
-                    set(inst, { value: collOp(inst.fn, args, inst.type.k === 'f64') as number, undef: miss });
+                    set(inst, { value: collOp(inst.fn, args, inst.type.k === 'f64' && !inst.type.nil) as number, undef: miss });
                     break;
                 }
                 case 'lop': {
                     const v = listOpRaw(inst.fn, a.map((x) => get(x).value));
                     // An array of objects answers undefined as itself.
                     set(inst, v === undefined && (inst.fn === 'get' || inst.fn === 'pop') && inst.type.k === 'f64'
-                        ? { value: NaN, undef: true } : { value: v as number, undef: false });
+                        ? { value: inst.type.nil ? undefined : NaN, undef: true } : { value: v as number, undef: false });
                     break;
                 }
                 case 'hold': set(inst, get(a[0]!)); break;
+                case 'nil': set(inst, { value: (inst.which === 1 ? undefined : null) as Value, undef: inst.which === 1 }); break;
+                case 'as': {
+                    const v = get(a[0]!);
+                    const nothing = (v.value as unknown) === undefined || (v.value as unknown) === null;
+                    const plain = inst.type.k === 'f64' ? ((v.value as unknown) === undefined ? NaN : 0) : false;
+                    set(inst, nothing && !inst.type.nil && (inst.type.k === 'f64' || inst.type.k === 'bool') ? { value: plain, undef: v.undef } : v);
+                    break;
+                }
+                case 'isnil': {
+                    const v = get(a[0]!).value as unknown;
+                    set(inst, { value: (v === undefined && (inst.which & 1) !== 0) || (v === null && (inst.which & 2) !== 0), undef: false });
+                    break;
+                }
+                case 'nileq': set(inst, { value: get(a[0]!).value === get(a[1]!).value, undef: false }); break;
                 case 'defined':
                     // A method or a field of undefined throws when it is read (a field written, once its value is taken).
-                    if (get(a[0]!).value === undefined) {
-                        throw new TypeError(inst.write ? `Cannot set properties of undefined (setting '${inst.method}')`
-                            : `Cannot read properties of undefined (reading '${inst.method}')`);
+                    if (get(a[0]!).value === undefined || (get(a[0]!).value as unknown) === null) {
+                        throw new TypeError(inst.write ? `Cannot set properties of ${String(get(a[0]!).value)} (setting '${inst.method}')`
+                            : `Cannot read properties of ${String(get(a[0]!).value)} (reading '${inst.method}')`);
                     }
                     set(inst, get(a[0]!));
                     break;
@@ -136,7 +150,6 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                     // JS's own TypeError for a field of undefined, a value written evaluated first.
                     if (inst.fn === 'get') set(inst, { value: o[inst.field]!, undef: false });
                     else if (inst.fn === 'set') o[inst.field] = get(a[1]!).value as number;
-                    else if (inst.fn === 'isUndefined') set(inst, { value: o === undefined, undef: false });
                     else set(inst, { value: o === (get(a[1]!).value as unknown), undef: false });
                     break;
                 }

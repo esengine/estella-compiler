@@ -55,8 +55,8 @@ typedef struct es_str {
 typedef struct es_state {
     int thrown;
     uint32_t thrown_field;
-    es_str empty, t, f, undef, undefined_text;
-    uint16_t units[18];
+    es_str empty, t, f, undef, undefined_text, null_, null_text;
+    uint16_t units[22];
     void *pool[ES_POOL_CLASSES];
     uint32_t pooled[ES_POOL_CLASSES];
 } es_state;
@@ -71,15 +71,18 @@ static inline void es_state_runtime_init(void) {
     u[0] = 't'; u[1] = 'r'; u[2] = 'u'; u[3] = 'e';
     u[4] = 'f'; u[5] = 'a'; u[6] = 'l'; u[7] = 's'; u[8] = 'e';
     u[9] = 'u'; u[10] = 'n'; u[11] = 'd'; u[12] = 'e'; u[13] = 'f'; u[14] = 'i'; u[15] = 'n'; u[16] = 'e'; u[17] = 'd';
+    u[18] = 'n'; u[19] = 'u'; u[20] = 'l'; u[21] = 'l';
     st->thrown = 0;
     st->thrown_field = 0;
     for (i = 0; i < ES_POOL_CLASSES; i++) { st->pool[i] = 0; st->pooled[i] = 0; }
-    st->empty.rc = st->t.rc = st->f.rc = st->undef.rc = st->undefined_text.rc = ES_STR_IMMORTAL;
+    st->empty.rc = st->t.rc = st->f.rc = st->undef.rc = st->undefined_text.rc = st->null_.rc = st->null_text.rc = ES_STR_IMMORTAL;
     st->empty.len = 0; st->empty.u = st->units;
     st->t.len = 4; st->t.u = st->units;
     st->f.len = 5; st->f.u = st->units + 4;
     st->undef.len = 9; st->undef.u = st->units + 9;
     st->undefined_text.len = 9; st->undefined_text.u = st->units + 9;
+    st->null_.len = 4; st->null_.u = st->units + 18;
+    st->null_text.len = 4; st->null_text.u = st->units + 18;
 }
 #define es_thrown (ES_STATE->thrown)
 #define es_thrown_field (ES_STATE->thrown_field)
@@ -90,15 +93,19 @@ static inline void es_state_runtime_init(void) {
 #define ES_STR_FALSE (&ES_STATE->f)
 #define ES_STR_UNDEF (&ES_STATE->undef)
 #define ES_STR_UNDEFINED_TEXT (&ES_STATE->undefined_text)
+#define ES_STR_NULL (&ES_STATE->null_)
+#define ES_STR_NULL_TEXT (&ES_STATE->null_text)
 #else
 /* Natively each is a static of its own. The strings are const: a compiler that sees their count is immortal
    drops the free a release of one would otherwise hold (and does not warn of it). */
-static ES_MAYBE_UNUSED const uint16_t es_static_units[18] = { 't', 'r', 'u', 'e', 'f', 'a', 'l', 's', 'e', 'u', 'n', 'd', 'e', 'f', 'i', 'n', 'e', 'd' };
+static ES_MAYBE_UNUSED const uint16_t es_static_units[22] = { 't', 'r', 'u', 'e', 'f', 'a', 'l', 's', 'e', 'u', 'n', 'd', 'e', 'f', 'i', 'n', 'e', 'd', 'n', 'u', 'l', 'l' };
 static ES_MAYBE_UNUSED const es_str es_str_empty_v = { ES_STR_IMMORTAL, 0, es_static_units };
 static ES_MAYBE_UNUSED const es_str es_str_true_v = { ES_STR_IMMORTAL, 4, es_static_units };
 static ES_MAYBE_UNUSED const es_str es_str_false_v = { ES_STR_IMMORTAL, 5, es_static_units + 4 };
 static ES_MAYBE_UNUSED const es_str es_str_undef_v = { ES_STR_IMMORTAL, 9, es_static_units + 9 };
 static ES_MAYBE_UNUSED const es_str es_str_undefined_text_v = { ES_STR_IMMORTAL, 9, es_static_units + 9 };
+static ES_MAYBE_UNUSED const es_str es_str_null_v = { ES_STR_IMMORTAL, 4, es_static_units + 18 };
+static ES_MAYBE_UNUSED const es_str es_str_null_text_v = { ES_STR_IMMORTAL, 4, es_static_units + 18 };
 static ES_MAYBE_UNUSED int es_thrown_v = 0;
 static ES_MAYBE_UNUSED uint32_t es_thrown_field_v = 0;
 static ES_MAYBE_UNUSED void *es_pool_v[ES_POOL_CLASSES];
@@ -112,10 +119,21 @@ static ES_MAYBE_UNUSED uint32_t es_pooled_v[ES_POOL_CLASSES];
 #define ES_STR_FALSE ((es_str *)(uintptr_t)&es_str_false_v)
 #define ES_STR_UNDEF ((es_str *)(uintptr_t)&es_str_undef_v)
 #define ES_STR_UNDEFINED_TEXT ((es_str *)(uintptr_t)&es_str_undefined_text_v)
+#define ES_STR_NULL ((es_str *)(uintptr_t)&es_str_null_v)
+#define ES_STR_NULL_TEXT ((es_str *)(uintptr_t)&es_str_null_text_v)
 #endif
 /* ES_STR_UNDEF is undefined as a string value holds it (an array's element that is not there). Its units are
    "undefined", what JS makes of it wherever it becomes a string, so a join or a search for it needs
-   nothing more; compared it is itself only, and its fields throw where the module tests for it. */
+   nothing more; compared it is itself only, and its fields throw where the module tests for it. ES_STR_NULL is
+   null the same way, its units "null". */
+static inline int es_str_nil(const es_str *s) { return s == ES_STR_UNDEF || s == ES_STR_NULL; }
+
+/* undefined and null as every other counted value holds them: two addresses no allocation gives (in the null page),
+   compared and never read, written, counted or freed. Anything above ES_NIL_MAX is a value; NULL is a local not
+   yet written, or a hole. */
+#define ES_NIL_NULL 8u
+#define ES_NIL_MAX 16u
+#define ES_HELD(p) ((uintptr_t)(p) > (uintptr_t)ES_NIL_MAX)
 
 /* A block of size bytes, its contents unwritten: one of its 16-byte class let go of before, when one is kept.
    A word of the program is a string of a few units or an object of a few fields, made and let go of again and

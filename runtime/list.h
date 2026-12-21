@@ -59,10 +59,11 @@ ES_ALLOC_FN es_list *es_list_new(uint32_t cap) {
     return l;
 }
 
-static inline es_list *es_list_retain(es_list *l) { ES_LIVE(l->rc); l->rc++; return l; }
+static inline es_list *es_list_retain(es_list *l) { if (ES_HELD(l)) { ES_LIVE(l->rc); l->rc++; } return l; }
 static inline void es_list_release(es_list *l) {
-    if (l) ES_LIVE(l->rc);
-    if (l && --l->rc == 0) {
+    if (!ES_HELD(l)) return;
+    ES_LIVE(l->rc);
+    if (--l->rc == 0) {
         ES_REF_FREED();
         if (l->data) ES_DISCARD(l->data, (size_t)l->cap * sizeof(double));
         if (l->props) ES_DISCARD(l->props, (size_t)l->capprops * sizeof(es_prop));
@@ -113,6 +114,18 @@ static inline double es_list_get(es_list *l, double k) {
 }
 static inline double es_list_length(es_list *l) { return (double)l->len; }
 
+/* a[k] and pop where undefined is told from NaN: a hole or a missing key as undefined itself (nil.h). */
+static inline double es_list_get_nil(es_list *l, double k) {
+    uint32_t i;
+    es_prop *p;
+    if (es_index_key(k, &i)) {
+        double v = i < l->len ? l->data[i] : ES_NUM_UNDEF;
+        return es_is_hole(v) ? ES_NUM_UNDEF : v;
+    }
+    p = es_list_prop(l, k);
+    return p ? p->value : ES_NUM_UNDEF;
+}
+
 /* a[k] = v: past the end leaves holes; a key not an index is kept beside. The caller's k is never NaN. */
 static inline void es_list_set(es_list *l, double k, double v) {
     uint32_t i;
@@ -158,6 +171,13 @@ static inline double es_list_pop(es_list *l) {
     if (l->len == 0) return (double)NAN;
     v = l->data[--l->len];
     return es_is_hole(v) ? (double)NAN : v;
+}
+
+static inline double es_list_pop_nil(es_list *l) {
+    double v;
+    if (l->len == 0) return ES_NUM_UNDEF;
+    v = l->data[--l->len];
+    return es_is_hole(v) ? ES_NUM_UNDEF : v;
 }
 
 ES_ALLOC_FN es_list *es_list_make(const double *v, uint32_t n) {

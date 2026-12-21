@@ -19,7 +19,7 @@
  *          loop as written (codegen/emitLoops.ts). The region's facts come from the function analysed again taking those
  *          values to be whole (ranges.ts analyzeRegion): an assumption reaches no other function.
  */
-import type { EirFn, Expr, Stmt } from './eir';
+import { partsOf, type EirFn, type Expr, type Stmt } from './eir';
 import { analyzeModule, analyzeRegion, insideArray, INT32_BOUNDS as INT32, join, WHOLE, type Bounds, type Range, type Ranges } from './ranges';
 import { wholeRange } from './reprs';
 import { buildSsa, type SsaFn, type ValueId } from './ssa';
@@ -120,6 +120,8 @@ function regionUses(loop: Stmt & { s: 'while' }): RegionUses {
     const expr = (e: Expr): void => {
         switch (e.e) {
             case 'read': if (e.place.p === 'local') add(u.reads, e.place.id, e); break;
+            // Written where no statement is, so no guard can stand on the write.
+            case 'bind': u.unsafe.add(e.id); expr(e.v); expr(e.body); break;
             case 'index': want(e.index); expr(e.index); break;
             case 'bin':
                 if (['<', '<=', '>', '>=', '==', '!='].includes(e.op)) { want(e.l); want(e.r); }
@@ -127,6 +129,7 @@ function regionUses(loop: Stmt & { s: 'while' }): RegionUses {
             case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
+            case 'as': case 'isnil': case 'nileq': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': e.args.forEach(expr); break;
             case 'object': e.fields.forEach(([, f]) => expr(f)); break;
             default: break;
@@ -210,7 +213,7 @@ function outerLoops(body: readonly Stmt[], out: (Stmt & { s: 'while' })[] = []):
  */
 function regionOf(fn: EirFn, f: SsaFn, loop: Stmt & { s: 'while' }, module: ReadonlyMap<string, Ranges>, plain: FnFacts): Region | null {
     const u = regionUses(loop);
-    const numbers = new Map([...fn.params, ...fn.locals].map((l) => [l.id, l.type.k === 'f64'] as const));
+    const numbers = new Map([...fn.params, ...fn.locals].map((l) => [l.id, l.type.k === 'f64' && !l.type.nil] as const));
     const readIds = (id: number): ValueId[] => (u.reads.get(id) ?? []).flatMap((e) => f.exprs.get(e) ?? []);
     const writeIds = (id: number): ValueId[] => (u.writes.get(id) ?? []).flatMap((st) => f.writes.get(st) ?? []);
     // Each round: of the candidates, keep those no value the loop writes to can be a fraction or -0 (taking what

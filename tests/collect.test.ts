@@ -34,7 +34,7 @@ describe('collecting every refusal', () => {
         expect(messages).toHaveLength(3);
         expect(messages[0]).toMatch(/'GetWorld' is not a parameter intrinsic/);
         expect(messages[1]).toMatch(/Math\.hypot/);
-        expect(messages[2]).toMatch(/NullKeyword/);
+        expect(messages[2]).toMatch(/RegularExpressionLiteral/);
         // `world.spawn()` uses the refused parameter: a consequence, not a fourth.
         expect(messages.join('\n')).not.toMatch(/world/);
         // Still a refusal: a system refused anywhere does not compile.

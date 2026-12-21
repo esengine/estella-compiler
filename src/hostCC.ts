@@ -21,7 +21,7 @@
  *          run AOT.
  */
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -53,22 +53,34 @@ export function nativeLinkFlags(platform: string = process.platform): readonly s
  * knows whether anything was promised.
  */
 export function findHostCC(): string | null {
-    const dir = mkdtempSync(join(tmpdir(), 'estella-cc-'));
-    const src = join(dir, 'probe.c');
-    writeFileSync(src, 'int main(void) { return 0; }\n');
-    for (const cc of ['clang', 'gcc', 'cc']) {
-        if (spawnSync(cc, ['-std=c11', '-o', join(dir, `probe-${cc}`), src], { encoding: 'utf8' }).status === 0) {
-            return cc;
-        }
+    // Asked once a PATH: the question is a program built, and callers ask it before each of theirs.
+    const path = process.env['PATH'] ?? '';
+    let found = HOST_CC.get(path);
+    if (found === undefined) {
+        found = probeHostCC();
+        HOST_CC.set(path, found);
     }
-    return null;
+    return found;
+}
+
+const HOST_CC = new Map<string, string | null>();
+
+function probeHostCC(): string | null {
+    const dir = mkdtempSync(join(tmpdir(), 'estella-cc-'));
+    try {
+        const src = join(dir, 'probe.c');
+        writeFileSync(src, 'int main(void) { return 0; }\n');
+        return ['clang', 'gcc', 'cc'].find((cc) => spawnSync(cc, ['-std=c11', '-o', join(dir, `probe-${cc}`), src], { encoding: 'utf8' }).status === 0) ?? null;
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 }
 
 /**
  * What GCC needs beyond CFLAGS: its range reasoning (GCC 16.1, MinGW-w64) bounds
  * a factor on the false side of `x * y > c` as if a NaN factor could not make
  * the product NaN, and folds later code wrongly; and it folds a subtraction from
- * zero to a negation, which differs at zero. tests/gcc-ranges.test.ts shows both.
+ * zero to a negation, which differs at zero. tests/gcc-ranges.test.ts shows each.
  * At CFLAGS' -O2 (and -O3) the pass that does it is VRP; at -O1, which nothing
  * here builds at, the dominator pass does the same, and -fno-tree-dominator-opts
  * would be needed too. That pass is worth keeping: without it, code over objects
@@ -80,6 +92,9 @@ export const GCC_FLAGS: readonly string[] = [
     // level and with -fsigned-zeros: at x = +0 that is -0 where ECMAScript has +0. Only with rounding not taken
     // as to-nearest does it keep the subtraction.
     '-frounding-math',
+    // Under that flag GCC 16.1's count of a loop's passes by trying them (loop_niter_by_eval) takes a division it may
+    // not fold for a test that failed, and drops the loop's exit: none are tried.
+    '--param=max-iterations-to-track=0',
     // GCC's -O2 vectorises only loops needing no runtime test; clang's -O2, as
     // this, any that pays. Lane by lane, each element is the same number.
     '-fvect-cost-model=dynamic',
@@ -115,6 +130,7 @@ export function openmpFlags(cc: string): readonly string[] {
         writeFileSync(src, '#include <omp.h>\nint main(void) { return omp_get_max_threads() > 0 ? 0 : 1; }\n');
         const built = spawnSync(cc, ['-fopenmp', '-o', exe, src], { encoding: 'utf8' });
         flags = built.status === 0 && spawnSync(exe, []).status === 0 ? ['-fopenmp'] : [];
+        rmSync(dir, { recursive: true, force: true });
         OPENMP.set(cc, flags);
     }
     return flags;

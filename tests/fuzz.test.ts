@@ -21,8 +21,10 @@ uninstallEngine();
 
 const env = (name: string, fallback: number): number => Number(process.env[name] ?? fallback);
 const FIRST = env('ESTELLA_FUZZ_SEED', 1);
-const ROUNDS = env('ESTELLA_FUZZ_ROUNDS', 3);
-const PROGRAMS = env('ESTELLA_FUZZ_PROGRAMS', 25);
+// Nearly all a round costs is its one C build, most of that the same for a few functions as for many: few rounds of
+// many functions test the most.
+const ROUNDS = env('ESTELLA_FUZZ_ROUNDS', 1);
+const PROGRAMS = env('ESTELLA_FUZZ_PROGRAMS', 200);
 const CALLS = env('ESTELLA_FUZZ_CALLS', 40);
 
 /** The source of one generated function, to show beside a failure. */

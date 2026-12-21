@@ -16,7 +16,7 @@
  *          moved one double outward. tests/ranges.test.ts checks each value a
  *          run of random programs makes against what this says it can be.
  */
-import type { BinOp, MathFn } from './eir';
+import type { BinOp, EirType, MathFn } from './eir';
 import type { SsaFn, SsaInst, ValueId } from './ssa';
 
 export interface Range {
@@ -29,6 +29,8 @@ export interface Range {
     readonly negz: boolean;
     /** Some value may be a read from outside an array: NaN here, undefined in JS. */
     readonly undef: boolean;
+    /** Some value may be null: 0 where it is read as a number (`as`). Absent is false. */
+    readonly nul?: boolean;
     /** Upper bounds against arrays: every non-NaN value v has v <= length(arr) + off. */
     readonly bounds?: readonly Bound[];
 }
@@ -58,9 +60,15 @@ const shift = (bs: readonly Bound[] | undefined, c: number): Bound[] => (bs ?? [
 
 /** Whether every value of `index` names an element of `arr`: whole, never NaN, from 0 to length - 1. */
 export function insideArray(index: Range, arr: ValueId): boolean {
-    return !index.frac && !index.nan && !index.undef && index.lo >= 0
+    return !index.frac && !index.nan && !gone(index) && index.lo >= 0
         && (index.bounds ?? []).some((b) => b.arr === arr && b.off <= -1);
 }
+
+/** Whether some value may be nothing, undefined or null. */
+export const gone = (r: Range): boolean => r.undef || r.nul === true;
+
+/** What a value of type `t` may be of nothing, by its type alone. */
+const byType = (t: EirType): { undef: boolean; nul: boolean } => ({ undef: ((t.nil ?? 0) & 1) !== 0, nul: ((t.nil ?? 0) & 2) !== 0 });
 
 /** A string or an object: a value that is undefined as itself (ES_STR_UNDEF, ES_UNDEF), not as a NaN. */
 const mayBeUndefined = (t: { k: string }): boolean => t.k === 'string' || t.k === 'obj';
@@ -81,21 +89,21 @@ function interval(lo: number, hi: number, rest: Partial<Range> = {}): Range {
 const empty = (r: Range): boolean => r.lo > r.hi;
 
 /** No value at all: what a join starts from. */
-const bottom = (r: Range): boolean => r.lo > r.hi && !r.nan && !r.undef && !r.negz && !r.frac;
+const bottom = (r: Range): boolean => r.lo > r.hi && !r.nan && !gone(r) && !r.negz && !r.frac;
 
 export function join(a: Range, b: Range): Range {
     if (bottom(a)) return b;
     if (bottom(b)) return a;
     return {
         lo: Math.min(a.lo, b.lo), hi: Math.max(a.hi, b.hi),
-        frac: a.frac || b.frac, nan: a.nan || b.nan, negz: a.negz || b.negz, undef: a.undef || b.undef,
+        frac: a.frac || b.frac, nan: a.nan || b.nan, negz: a.negz || b.negz, undef: a.undef || b.undef, ...(a.nul || b.nul ? { nul: true } : {}),
         bounds: joinBounds(a.bounds, b.bounds),
     };
 }
 
 function same(a: Range, b: Range): boolean {
     return Object.is(a.lo, b.lo) && Object.is(a.hi, b.hi) && a.frac === b.frac && a.nan === b.nan
-        && a.negz === b.negz && a.undef === b.undef
+        && a.negz === b.negz && a.undef === b.undef && (a.nul === true) === (b.nul === true)
         && JSON.stringify(a.bounds ?? []) === JSON.stringify(b.bounds ?? []);
 }
 
@@ -153,7 +161,7 @@ function add(a: Range, b: Range): Range {
 
 /** The one whole number a range is, or null. */
 function constant(r: Range): number | null {
-    return r.lo === r.hi && Number.isInteger(r.lo) && !r.nan && !r.undef ? r.lo : null;
+    return r.lo === r.hi && Number.isInteger(r.lo) && !r.nan && !gone(r) ? r.lo : null;
 }
 
 function mul(a: Range, b: Range): Range {
@@ -196,7 +204,7 @@ function rem(a: Range, b: Range): Range {
 
 /** ToInt32 of a range that is already whole numbers in int32 and never NaN: itself. */
 function asInt32(a: Range): Range | null {
-    return !a.frac && !a.nan && a.lo >= -2147483648 && a.hi <= 2147483647 ? { ...a, negz: false, undef: false } : null;
+    return !a.frac && !a.nan && a.lo >= -2147483648 && a.hi <= 2147483647 ? { ...a, negz: false, undef: false, nul: false } : null;
 }
 
 function bits(op: BinOp, a: Range, b: Range): Range {
@@ -374,6 +382,13 @@ export function analyzeRanges(
     const visits = new Map<ValueId, number>();
 
     const transfer = (i: SsaInst): Range => {
+        const r = plain(i);
+        // A value typed as one that may be nothing may be it, but for what an operation made here or a test ruled out.
+        if (!i.type.nil || i.op === 'nil' || i.op === 'as' || i.op === 'pi' || i.op === 'phi' || i.op === 'hold' || i.op === 'defined') return r;
+        const t = byType(i.type);
+        return { ...r, undef: r.undef || t.undef, nul: r.nul === true || t.nul };
+    };
+    const plain = (i: SsaInst): Range => {
         const a = i.args.map(get);
         switch (i.op) {
             // A string's or an object's range is only whether it may be undefined (an array's element that was not there).
@@ -400,7 +415,15 @@ export function analyzeRanges(
             case 'call': return i.type.k === 'f64' ? callee(i.fn) : mayBeUndefined(i.type) ? { ...NONE, undef: callee(i.fn).undef } : NONE;
             // A typed array has every element below its length: an index proved inside reads one, not undefined.
             case 'load': return insideArray(a[1]!, i.args[0]!) ? { ...LOADS[i.elem]! } : { ...LOADS[i.elem]!, nan: true, undef: true };
-            case 'object': case 'text': return NONE;
+            case 'object': case 'text': case 'isnil': case 'nileq': return NONE;
+            case 'nil': return { ...NONE, undef: i.which === 1, nul: i.which === 2 };
+            // Read as plain: a number undefined is NaN and one null 0, each still known not to have been a number.
+            case 'as': {
+                const v = a[0]!;
+                if (i.type.nil || i.type.k !== 'f64' || !gone(v)) return v;
+                const n = v.nul ? join({ ...v, undef: false, nul: false }, exact(0)) : v;
+                return { ...n, nan: n.nan || v.undef, undef: v.undef, nul: v.nul === true };
+            }
             case 'strop':
                 // The numbers a string answers: a length or a place, within the
                 // uint32_t a C string's length is, or a code unit, NaN outside the string.
@@ -428,10 +451,15 @@ export function analyzeRanges(
                 : i.fn === 'get' && i.type.k === 'obj' ? { ...NONE, undef: true } : NONE;
             case 'store': case 'setField': return NONE;
             // The receiver, once read without throwing: whatever it is, it is not undefined.
-            case 'defined': return { ...a[0]!, undef: false };
+            case 'defined': return { ...a[0]!, undef: false, nul: false };
             case 'hold': return a[0]!;
             case 'pi': {
                 const c = f.values[i.cond]!;
+                if (c.op === 'isnil') {
+                    const v = a[0]!;
+                    if (i.truth) return { ...NONE, undef: (c.which & 1) !== 0 && v.undef, nul: (c.which & 2) !== 0 && v.nul === true };
+                    return { ...v, undef: v.undef && !(c.which & 1), nul: v.nul === true && !(c.which & 2) };
+                }
                 if (c.op !== 'bin') return a[0]!;
                 const [l, r] = c.args;
                 const v = a[0]!;
@@ -455,7 +483,7 @@ export function analyzeRanges(
             const block = f.blocks[b]!;
             for (const i of [...block.phis, ...block.insts]) {
                 if (((i.op === 'object' && i.type.k === 'struct') || i.op === 'setField')
-                    && i.args.slice(i.op === 'setField' ? 1 : 0).some((x) => get(x).undef) && !fieldsUndef) {
+                    && i.args.slice(i.op === 'setField' ? 1 : 0).some((x) => !f.values[x]!.type.nil && gone(get(x))) && !fieldsUndef) {
                     fieldsUndef = true;
                     changed = true;
                 }
@@ -506,7 +534,7 @@ export const INT32_BOUNDS: Bounds = { lo: INT32.lo, hi: INT32.hi };
 function guardedRange(r: Range, box: Bounds): Range {
     return {
         lo: Math.max(r.lo, box.lo), hi: Math.min(r.hi, box.hi),
-        frac: false, nan: false, negz: false, undef: false, bounds: r.bounds ?? [],
+        frac: false, nan: false, negz: false, undef: false, nul: false, bounds: r.bounds ?? [],
     };
 }
 
@@ -560,7 +588,8 @@ export function analyzeModule(
             for (const inst of f.values) {
                 if (inst.op !== 'call' || !r.reachable.has(inst.block)) continue;
                 inst.args.forEach((a, k) => {
-                    if (!r.of(a).undef) return;
+                    // A parameter that may be nothing says so itself.
+                    if (!gone(r.of(a)) || f.values[a]!.type.nil) return;
                     let set = undefParams.get(inst.fn);
                     if (!set) undefParams.set(inst.fn, (set = new Set()));
                     if (!set.has(k)) { set.add(k); grew = true; }
@@ -605,7 +634,8 @@ export function undefinedComparison(f: SsaFn, r: Ranges): ValueId | null {
     for (const id of f.equalities) {
         const inst = f.values[id]!;
         if (!r.reachable.has(inst.block)) continue;
-        if (inst.args.every((a) => r.of(a).undef)) return id;
+        // Undefined on both sides is equal in JS and NaN here is not; null on either was 0 here.
+        if (inst.args.every((a) => r.of(a).undef) || inst.args.some((a) => r.of(a).nul)) return id;
     }
     return null;
 }
@@ -625,18 +655,18 @@ export function undefinedList(f: SsaFn, r: Ranges): string | null {
         if (!r.reachable.has(inst.block)) continue;
         // A field of an object held by reference holds a number, and is read from where no analysis follows it.
         const number = (a: ValueId): boolean => f.values[a]!.type.k === 'f64';
-        if ((inst.op === 'object' && inst.type.k === 'obj' && inst.args.some((a) => number(a) && r.of(a).undef))
-            || (inst.op === 'oop' && inst.fn === 'set' && number(inst.args[1]!) && r.of(inst.args[1]!).undef)) {
+        if ((inst.op === 'object' && inst.type.k === 'obj' && inst.args.some((a) => number(a) && !f.values[a]!.type.nil && gone(r.of(a))))
+            || (inst.op === 'oop' && inst.fn === 'set' && number(inst.args[1]!) && !f.values[inst.args[1]!]!.type.nil && gone(r.of(inst.args[1]!)))) {
             return 'stores a value that may be undefined in a field of an object held by reference';
         }
         if (inst.op === 'cop') {
             // A number's undefined is NaN here, and a Set or a Map keeps undefined apart from NaN.
             const coll = inst.fn === 'make' ? inst.type : f.values[inst.args[0]!]!.type;
             const keyed = inst.fn === 'has' || inst.fn === 'add' || inst.fn === 'set' || inst.fn === 'get' || inst.fn === 'delete';
-            if (keyed && (coll.k === 'set' || coll.k === 'map') && coll.key.k === 'f64' && r.of(inst.args[1]!).undef) {
+            if (keyed && (coll.k === 'set' || coll.k === 'map') && coll.key.k === 'f64' && !coll.key.nil && gone(r.of(inst.args[1]!))) {
                 return 'uses a key that may be undefined in a Set or a Map (JS keeps undefined apart from NaN)';
             }
-            if (inst.fn === 'set' && coll.k === 'map' && coll.value.k === 'f64' && r.of(inst.args[2]!).undef) {
+            if (inst.fn === 'set' && coll.k === 'map' && coll.value.k === 'f64' && !coll.value.nil && gone(r.of(inst.args[2]!))) {
                 return 'stores a value that may be undefined in a Map';
             }
             continue;
@@ -646,13 +676,13 @@ export function undefinedList(f: SsaFn, r: Ranges): string | null {
         const list = inst.fn === 'make' ? inst.type : f.values[inst.args[0]!]!.type;
         if (list.k !== 'list' || list.elem.k !== 'f64') continue;
         const at = (k: number) => (inst.args[k] === undefined ? null : r.of(inst.args[k]!));
-        const undef = (k: number): boolean => at(k)?.undef ?? false;
+        const undef = (k: number): boolean => { const x = at(k); return x !== null && gone(x); };
         switch (inst.fn) {
             case 'make': if (inst.args.some((_, k) => undef(k))) return 'stores a value that may be undefined in an array'; break;
             case 'push': if (inst.args.some((_, k) => k > 0 && undef(k))) return 'stores a value that may be undefined in an array'; break;
             case 'set': {
                 const key = at(1)!;
-                if (key.nan || key.undef) return 'writes an array at a key that may be NaN or undefined (JS keys them "NaN" and "undefined")';
+                if (key.nan || gone(key)) return 'writes an array at a key that may be NaN or undefined (JS keys them "NaN" and "undefined")';
                 if (undef(2)) return 'stores a value that may be undefined in an array';
                 break;
             }
@@ -661,7 +691,7 @@ export function undefinedList(f: SsaFn, r: Ranges): string | null {
             case 'includes': if (undef(1)) return 'looks for a value that may be undefined (JS finds it in a hole)'; break;
             case 'setLength': {
                 const n = at(1)!;
-                if (n.frac || n.nan || n.undef || n.lo < 0 || n.hi > 4294967295) return 'sets a length that may not be one (JS throws)';
+                if (n.frac || n.nan || gone(n) || n.lo < 0 || n.hi > 4294967295) return 'sets a length that may not be one (JS throws)';
                 break;
             }
             default: break;
@@ -682,8 +712,38 @@ export function undefinedText(f: SsaFn, r: Ranges): ValueId | null {
         const inst = f.values[id]!;
         if (inst.op !== 'strop' || !r.reachable.has(inst.block)) continue;
         const end = inst.fn === 'slice' || inst.fn === 'substring' || inst.fn === 'endsWith' ? inst.args[2] : undefined;
-        const shown = inst.fn === 'fromNumber' ? inst.args[0] : undefined;
-        if ((end !== undefined && r.of(end).undef) || (shown !== undefined && r.of(shown).undef)) return id;
+        const shown = inst.fn === 'fromNumber' || inst.fn === 'fromBool' ? inst.args[0] : undefined;
+        if ((end !== undefined && gone(r.of(end))) || (shown !== undefined && gone(r.of(shown)))) return id;
+    }
+    return null;
+}
+
+/**
+ * Where a value the types call plain may be nothing and the program could tell, or null, with why. A plain number
+ * that was undefined is NaN here and one that was null 0 (`as`: a `!` that was wrong, a read past an array's end),
+ * which arithmetic cannot tell from JS's own conversion; taken where nothing is told apart, it could.
+ */
+export function mistakenPlain(f: SsaFn, r: Ranges): string | null {
+    for (const inst of f.values) {
+        if (!r.reachable.has(inst.block)) continue;
+        const v = (k: number): SsaInst => f.values[inst.args[k]!]!;
+        const number = (x: SsaInst): boolean => (x.type.k === 'f64' || x.type.k === 'bool') && !x.type.nil;
+        switch (inst.op) {
+            case 'as':
+                if (inst.type.nil && number(v(0)) && gone(r.of(inst.args[0]!))) return 'takes a value that may be undefined, though its type says not, as one that may';
+                // An array, a Set or a Map has no throwing read here: what is read as one must be one.
+                if (!inst.type.nil && v(0).type.nil && ['list', 'set', 'map'].includes(inst.type.k) && gone(r.of(inst.args[0]!))) {
+                    return 'reads an array, a Set or a Map that may be undefined or null where it is read';
+                }
+                break;
+            case 'isnil': if (number(v(0)) && gone(r.of(inst.args[0]!))) return 'asks whether a value is undefined that may be, though its type says not'; break;
+            case 'nileq': if (inst.args.some((a, k) => number(v(k)) && gone(r.of(a)))) return 'compares a value that may be undefined, though its type says not'; break;
+            // A key or an index made from null is 0 here and "null" in JS.
+            case 'lop': case 'cop': case 'load': case 'store': case 'strop':
+                if (inst.args.some((a, k) => number(v(k)) && r.of(a).nul)) return 'uses a value that may be null as a number where JS would not';
+                break;
+            default: break;
+        }
     }
     return null;
 }

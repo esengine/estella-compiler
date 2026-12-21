@@ -46,14 +46,14 @@ const TRIG_AT = '/* ES_EXACT_TRIG: the exact trigonometry (trig.h) goes here, wh
 export function mathRuntime(exact: EngineExactCoefficients | null): string {
     const math = RUNTIME['math.h'];
     if (!math.includes(TRIG_AT)) throw new Error('runtime: math.h has lost its place for the trigonometry');
-    if (!exact) return math.replace(TRIG_AT, '');
+    if (!exact) return math.replace(TRIG_AT, '') + RUNTIME['nil.h'];
     const coefficients = [
         ['ES_PIO2_HI', exact.PIO2_HI], ['ES_PIO2_LO', exact.PIO2_LO], ['ES_TWO_OVER_PI', exact.TWO_OVER_PI],
         ...[exact.S1, exact.S2, exact.S3, exact.S4, exact.S5, exact.S6].map((v, i) => [`ES_EXACT_S${i + 1}`, v] as const),
         ...[exact.C1, exact.C2, exact.C3, exact.C4, exact.C5, exact.C6].map((v, i) => [`ES_EXACT_C${i + 1}`, v] as const),
     ] as const;
     const defines = coefficients.map(([name, v]) => `#define ${name} ${num(v)}\n`).join('');
-    return math.replace(TRIG_AT, `${defines}${RUNTIME['trig.h']}`);
+    return math.replace(TRIG_AT, `${defines}${RUNTIME['trig.h']}`) + RUNTIME['nil.h'];
 }
 
 /** What strings, arrays and objects share: where memory comes from, a string's head, the module's state, index rules. */
@@ -110,7 +110,7 @@ const KEYS: Readonly<Record<CollKey, readonly string[]>> = {
     s: ['es_str *', 'es_str_hash(k)', 'es_str_eq((a), (b))', '(k)', 'es_retain(k)', 'es_release(k)'],
 };
 const VALUES: Readonly<Record<CollVal, readonly string[]>> = {
-    n: ['double', '(v)', '((void)(v))', '((double)NAN)'],
+    n: ['double', '(v)', '((void)(v))', 'ES_NUM_UNDEF'],
     s: ['es_str *', 'es_retain(v)', 'es_release(v)', 'ES_STR_UNDEF'],
     o: ['es_obj *', '((es_obj *)es_obj_retain(v))', 'es_obj_release(v)', 'ES_UNDEF'],
 };
@@ -153,6 +153,7 @@ export function objectExports(drops: readonly (string | null)[]): string {
 
 export const STRING_DECLS = `ES_EXPORT es_str *es_str_make(uint32_t len);
 ES_EXPORT es_str *es_str_undefined(void);
+ES_EXPORT es_str *es_str_null(void);
 ES_EXPORT uint16_t *es_str_data(es_str *s);
 ES_EXPORT uint32_t es_str_length(es_str *s);
 ES_EXPORT void es_str_drop(es_str *s);`;

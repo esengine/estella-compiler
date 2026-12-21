@@ -98,7 +98,7 @@ function helpersOf(module: EirModule, systems: readonly EirSystem[]) {
     const shown = JSON.stringify([helperFns, bodies]);
     const boxed = [...(module.structs?.values() ?? [])].filter((d) => d.boxed && shown.includes(`"name":"${d.name}"`));
     const parts = refPartsOf([...helperFns, ...bodies], boxed);
-    const effects = moduleEffects(new Map([...helperFns, ...bodies].map((f) => [f.name, f])), parts.stringLists);
+    const effects = moduleEffects(new Map([...helperFns, ...bodies].map((f) => [f.name, f])), parts.nilStrings);
     /** Whether a call of `sys` may end in a TypeError: its own body's, or a helper's it calls. */
     const throws = (sys: EirSystem): boolean => effects.throws.has(asFn(sys).name);
     return { called, helperFns, parts, effects, throws, shown };
@@ -146,7 +146,7 @@ export function emitC(
     const literals = new Map<string, string>();
     const unit: Unit = {
         layout, offsets, literals, structDefs: module.structs ?? new Map(), pure: effects.pure, throwers: effects.throws,
-        undefStrings: parts.stringLists, throwNames: new Map(),
+        undefStrings: parts.nilStrings, throwNames: new Map(),
     };
     const helpers: string[] = [];
     for (const name of called) {

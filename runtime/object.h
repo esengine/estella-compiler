@@ -31,7 +31,7 @@ typedef struct es_obj { uint32_t rc; uint32_t size; union { void (*drop)(void *)
 
 /* undefined: an address no allocation gives (in the null page), compared and never read, written, counted or freed.
    Not an object of the module's: a module sharing the engine's memory holds none. */
-#define ES_UNDEF ((es_obj *)(uintptr_t)16u)
+#define ES_UNDEF ((es_obj *)(uintptr_t)ES_NIL_MAX)
 
 /* What was thrown, if anything (es_thrown, in the module's state): 1 a field read of undefined, 2 a field written;
    and which field, by its number in the module's table of thrown names: a module sharing the engine's memory may
@@ -51,7 +51,7 @@ ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *)) {
 /* Under ES_REF_COUNT an object let go is kept, its fields made 0xFF and its count ES_DEAD (ref.h ES_DISCARD). */
 #ifdef ES_REF_COUNT
 static inline void *es_obj_retain(void *p) {
-    if (p == (void *)ES_UNDEF) return p;
+    if (!ES_HELD(p)) return p;
     if (((es_obj *)p)->rc == ES_DEAD) abort();
     ((es_obj *)p)->rc++;
     return p;
@@ -70,7 +70,7 @@ static inline void es_obj_release(void *p) {
     }
 }
 #else
-static inline void *es_obj_retain(void *p) { if (p != (void *)ES_UNDEF) ((es_obj *)p)->rc++; return p; }
+static inline void *es_obj_retain(void *p) { if (ES_HELD(p)) ((es_obj *)p)->rc++; return p; }
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
     if ((uintptr_t)o > (uintptr_t)ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o); es_small_free(o, o->size); }

@@ -20,6 +20,8 @@ export interface RefParts {
     readonly objects: boolean;
     readonly objectLists: boolean;
     readonly stringLists: boolean;
+    /** A string may be undefined or null: an array of them lacks one, or a type says so. A method of one may throw. */
+    readonly nilStrings: boolean;
     /** Each kind of Set (`n`, `s`) and Map (`nn`, `so`, ...) held: a key, then a Map's value. */
     readonly collections: readonly string[];
 }
@@ -34,6 +36,7 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
         objects: objectLists || shown.includes('"k":"obj"'),
         objectLists,
         stringLists: shown.includes('"k":"list","elem":{"k":"string"'),
+        nilStrings: shown.includes('"k":"list","elem":{"k":"string"') || shown.includes('"k":"string","nil"'),
         collections: collectionsIn(shown),
     };
 }
@@ -54,7 +57,7 @@ export function counted(p: RefParts): boolean {
 
 /** Whether a function of the module may throw: an object's field, or a method of a string an array may lack. */
 export function mayThrow(p: RefParts): boolean {
-    return p.objects || p.stringLists;
+    return p.objects || p.nilStrings;
 }
 
 /** The runtime C for those parts, in the order each needs the one before. */

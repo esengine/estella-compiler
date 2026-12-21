@@ -4,18 +4,22 @@
  * @file    codegen/emitRefs.ts
  * @brief   Strings, arrays and objects: each borrowed for the statement, or owned by what receives it.
  */
-import { BOOL, F64, STR_RECEIVER_OPS, type Expr } from '../eir';
-import { cField, collC, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
+import { BOOL, F64, STR_RECEIVER_OPS, type Expr, type Local } from '../eir';
+import { cField, cName, collC, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
 import { seq } from './emitState';
 import { PlaceEmitter } from './emitPlaces';
 
 export abstract class RefEmitter extends PlaceEmitter {
+    /** What a write gives local `l` (emitLoops.ts). */
+    protected abstract localValue(l: Local, value: Expr): string;
+
     /**
      * `e`, a string, array or object, as it is held where it is read: an element of an array, a field of an object,
      * with no count of its own. Only for an operation that lets go of nothing before it counts what it keeps, with
      * nothing evaluated between the read and it that could let go of the array or object holding `e` (`ordered`).
      */
     protected borrowed(e: Expr): string {
+        if (e.e === 'as') return this.borrowed(e.v);
         if (e.e === 'lop' && e.op === 'get') return `((${cType(e.type)})${this.listValue(e)})`;
         if (e.e === 'oop' && e.op === 'get') return this.objValue(e);
         if (e.e === 'cop' && (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt')) return `((${cType(e.type)})${this.collValue(e)})`;
@@ -26,6 +30,9 @@ export abstract class RefEmitter extends PlaceEmitter {
     protected strBorrow(e: Expr): string {
         switch (e.e) {
             case 'text': return this.lit(e.value);
+            case 'nil': return this.nothing(e);
+            case 'as': return this.strBorrow(e.v);
+            case 'bind': return this.bound(e, () => this.strBorrow(e.body));
             case 'read': return this.read(e.place, e.type);
             case 'select':
                 return `(${coerce(this.expr(e.cond), e.cond.type, BOOL)} ? ${this.strBorrow(e.then)} : ${this.strBorrow(e.otherwise)})`;
@@ -37,6 +44,10 @@ export abstract class RefEmitter extends PlaceEmitter {
     protected strOwned(e: Expr): string {
         switch (e.e) {
             case 'text': return this.lit(e.value);
+            // Nothing is counted by no one.
+            case 'nil': return this.nothing(e);
+            case 'as': return this.strOwned(e.v);
+            case 'bind': return this.bound(e, () => this.strOwned(e.body));
             case 'read': case 'select': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'lop': return this.listOwned(e);
             case 'cop': return this.collOwned(e);
@@ -69,6 +80,49 @@ export abstract class RefEmitter extends PlaceEmitter {
         throw new Error(`codegen: ${e.e} does not make a string`);
     }
 
+    /** undefined or null, as a value of its type holds it. */
+    protected nothing(e: Expr & { e: 'nil' }): string {
+        const undef = e.which === 1;
+        switch (e.type.k) {
+            case 'f64': return undef ? 'ES_NUM_UNDEF' : 'ES_NUM_NULL';
+            case 'bool': return undef ? '2' : '3';
+            case 'string': return undef ? 'ES_STR_UNDEF' : 'ES_STR_NULL';
+            default: return `((${cType(e.type)})(uintptr_t)${undef ? 'ES_NIL_MAX' : 'ES_NIL_NULL'})`;
+        }
+    }
+
+    /** `e`'s value taken into its local, then what reads it; `body` gives that once the local is written. */
+    protected bound(e: Expr & { e: 'bind' }, body: () => string): string {
+        const l = this.local(e.id);
+        if (!isRef(l.type)) { const v = this.localValue(l, e.v); return `(${this.lname(l.id)} = ${v}, ${body()})`; }
+        if (this.borrows.has(l.id)) { const v = this.borrowed(e.v); return `(${cName(l)} = ${v}, ${body()})`; }
+        const t = this.temp('s');
+        const v = this.strOwned(e.v);
+        return `({ ${cType(l.type)}${t} = ${v}; ${refFns(l.type).release}(${cName(l)}); ${cName(l)} = ${t}; ${body()}; })`;
+    }
+
+    /** Whether `e.v` is undefined, null or either. */
+    protected isNil(e: Expr & { e: 'isnil' }): string {
+        const t = e.v.type;
+        const v = isRef(t) ? this.borrowed(e.v) : this.expr(e.v);
+        // What the analysis rules out is not asked, though what makes it still runs.
+        if (this.view && !this.mayBeUndefined(e.v)) return `((void)${v}, 0)`;
+        if (t.k === 'f64') return `es_num_nil(${v}, ${e.which})`;
+        if (t.k === 'bool') return `es_bool_nil(${v}, ${e.which})`;
+        const s = this.temp('q');
+        this.decls.push(`${cType(t)}${s} = NULL;`);
+        const is = t.k === 'string' ? { 1: `${s} == ES_STR_UNDEF`, 2: `${s} == ES_STR_NULL`, 3: `es_str_nil(${s})` }[e.which]
+            : { 1: `(uintptr_t)${s} == ES_NIL_MAX`, 2: `(uintptr_t)${s} == ES_NIL_NULL`, 3: `!ES_HELD(${s})` }[e.which];
+        return `(${s} = ${v}, ${is})`;
+    }
+
+    /** `e.v` typed otherwise as to nothing: held alike, but a number or a boolean read as plain is converted as JS's operators do. */
+    protected retyped(e: Expr & { e: 'as' }): string {
+        const v = this.expr(e.v);
+        if (e.type.nil || !e.v.type.nil || (this.view && !this.mayBeUndefined(e.v))) return v;
+        return e.type.k === 'f64' ? `es_num_of(${v})` : `(${v} == 1)`;
+    }
+
     /** An array operation's arguments in order: arrays and objects borrowed, numbers as doubles. */
     protected listArgs(e: Expr & { e: 'lop' }): { pre: string[]; vals: string[] } {
         // An array operation counts what it keeps before it lets go of what it replaces (runtime/reflist.h).
@@ -93,14 +147,13 @@ export abstract class RefEmitter extends PlaceEmitter {
         const old = this.temp('w');
         const f = refFns(v.type);
         return seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${cType(v.type)}${val} = ${vc}; ${cType(v.type)}${old}; `
-            + (this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${this.throwName(e.field)}u); goto ${this.throwTo()}; } ` : '')
+            + (this.mayBeUndefined(o) ? this.throwNil(t, 2, e.field) : '')
             + `${old} = ${t}->${cField(e.field)}; ${t}->${cField(e.field)} = ${f.retain}(${val}); ${f.release}(${old}); })`);
     }
 
     /** An object operation: a field read or written, two objects compared. */
     protected objValue(e: Expr & { e: 'oop' }): string {
         const o = e.args[0]!;
-        if (e.op === 'isUndefined') return `((void *)${this.expr(o)} == (void *)ES_UNDEF)`;
         if (e.op === 'same') {
             const { pre, vals: [a, b] } = this.ordered(e.args, (c) => c, true);
             return seq(pre, a === b ? `((void)${a}, 1)` : `((void *)${a} == (void *)${b})`);
@@ -121,7 +174,7 @@ export abstract class RefEmitter extends PlaceEmitter {
         // The value first, as JS takes it before it finds no object to write it to.
         const t = this.temp('o');
         const val = this.temp('w');
-        const test = this.mayBeUndefined(o) ? `if ((void *)${t} == (void *)ES_UNDEF) { es_throw(2, ${this.throwName(e.field)}u); goto ${this.throwTo()}; } ` : '';
+        const test = this.mayBeUndefined(o) ? this.throwNil(t, 2, e.field) : '';
         return seq(pre, `({ ${cType(o.type)}${t} = ${oc}; ${decl(cType(want), val)} = ${vc}; ${test}${t}->${cField(e.field)} = ${val}; })`);
     }
 
@@ -157,7 +210,7 @@ export abstract class RefEmitter extends PlaceEmitter {
         const body = ((): string => {
             switch (e.op) {
                 // An element of an array of objects, borrowed: only an object's field read takes one so.
-                case 'get': return `${L('get')}(${a[0]}, ${a[1]})`;
+                case 'get': return `${L(e.type.k === 'f64' && e.type.nil ? 'get_nil' : 'get')}(${a[0]}, ${a[1]})`;
                 case 'length': return `${L('length')}(${a[0]})`;
                 case 'set': return `${L('set')}(${a[0]}, ${a[1]}, ${a[2]})`;
                 case 'setLength': return `${L('set_length')}(${a[0]}, ${a[1]})`;
@@ -170,7 +223,7 @@ export abstract class RefEmitter extends PlaceEmitter {
                     this.decls.push(`${k === 'obj' ? 'es_obj *' : k === 'string' ? 'es_str *' : 'double '}${v}[${a.length - 1}] = { 0 };`);
                     return `(${a.slice(1).map((x, k) => `${v}[${k}] = ${x}`).join(', ')}, ${L('push_n')}(${a[0]}, ${v}, ${a.length - 1}u))`;
                 }
-                case 'pop': return `es_list_pop(${a[0]})`;
+                case 'pop': return `es_list_pop${e.type.nil ? '_nil' : ''}(${a[0]})`;
                 case 'indexOf': return `${L('index_of')}(${a[0]}, ${a[1]}, ${opt(2)})`;
                 case 'includes': return `${L('includes')}(${a[0]}, ${a[1]}, ${opt(2)})`;
                 // An array is itself: said so, as C warns of a comparison with itself.
@@ -222,7 +275,7 @@ export abstract class RefEmitter extends PlaceEmitter {
         const v = this.temp('u');
         this.decls.push(`es_str *${v} = NULL;`);
         const receiver = e.args.some((x) => this.writes(x)) ? this.expr(e.args[0]!) : this.borrowed(e.args[0]!);
-        const test = `(void)(${v} = ${receiver}, ${v} == ES_STR_UNDEF ? (es_throw(1, ${this.throwName(e.op)}u), ({ goto ${this.throwTo()}; 0; })) : 0)`;
+        const test = `(void)(${v} = ${receiver}, es_str_nil(${v}) ? (es_throw(${v} == ES_STR_UNDEF ? 1 : 3, ${this.throwName(e.op)}u), ({ goto ${this.throwTo()}; 0; })) : 0)`;
         const rest = this.ordered(e.args.slice(1), show, true);
         return { pre: [test, ...rest.pre], vals: [v, ...rest.vals] };
     }
@@ -241,7 +294,6 @@ export abstract class RefEmitter extends PlaceEmitter {
                 case 'startsWith': return `es_starts_with(${a[0]}, ${a[1]}, ${opt(2)})`;
                 case 'endsWith': return `es_ends_with(${a[0]}, ${a[1]}, ${opt(2)})`;
                 case 'eq': return `es_str_eq(${a[0]}, ${a[1]})`;
-                case 'isUndefined': return `(${a[0]} == ES_STR_UNDEF)`;
                 case 'ne': return `(!es_str_eq(${a[0]}, ${a[1]}))`;
                 // undefined against anything is false every way.
                 case 'lt': case 'le': case 'gt': case 'ge': return `es_str_${e.op}(${a[0]}, ${a[1]})`;

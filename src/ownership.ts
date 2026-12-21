@@ -20,14 +20,15 @@
  *          Liveness is over the SSA (ssa.ts, whose `hold` marks each write to such a local), found to a fixpoint:
  *          a local that cannot borrow owns, and its writes then may let go of what others borrowed.
  */
-import { heldBy, isRef, type EirFn, type EirType, type Expr, type Stmt, type StructDef } from './eir';
+import { bindsIn, exprsOf, heldBy, isRef, type EirFn, type EirType, type Expr, type Stmt, type StructDef } from './eir';
 import type { SsaFn, SsaInst, ValueId } from './ssa';
 
 /** What a borrowing local may take: what something else holds while it is read. */
 function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<number>): boolean {
     const local = (x: Expr): boolean => x.e === 'read' && x.place.p === 'local';
     switch (e.e) {
-        case 'text': return true;
+        case 'text': case 'nil': return true;
+        case 'as': return source(e.v, params, borrowing);
         case 'read': return e.place.p === 'local' && (params.has(e.place.id) || borrowing.has(e.place.id));
         case 'lop': return e.op === 'get' && local(e.args[0]!);
         case 'cop': return (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt') && local(e.args[0]!);
@@ -39,6 +40,7 @@ function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<num
 /** Each write to a local in a body, with the value written. */
 function writes(body: readonly Stmt[], out = new Map<number, Expr[]>()): Map<number, Expr[]> {
     for (const s of body) {
+        for (const e of exprsOf(s)) for (const b of bindsIn(e)) out.set(b.id, [...(out.get(b.id) ?? []), b.v]);
         if (s.s === 'let') out.set(s.id, [...(out.get(s.id) ?? []), s.value]);
         else if (s.s === 'assign' && s.target.p === 'local') out.set(s.target.id, [...(out.get(s.target.id) ?? []), s.value]);
         else if (s.s === 'if') { writes(s.then, out); writes(s.otherwise, out); }

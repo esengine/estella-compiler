@@ -17,7 +17,7 @@ import { engine } from './engine';
 import {
     MATH_FNS, F64, sameType,
     type CompShape, type EirFn, type EirSystem, type EirType, type Expr, type Local, type Place, type Stmt,
-    typeName,
+    typeName, withNil,
     type StructDef,
 } from './eir';
 
@@ -88,8 +88,39 @@ class Verifier {
         return f.type;
     }
 
+    /** An operand arithmetic, a condition or an index takes: a value that may be nothing is read as plain first (`as`). */
+    private plain(t: EirType | null, what: string): void {
+        if (t?.nil) this.fail(`${what} of a ${typeName(t)}`);
+    }
+
     exprType(e: Expr): EirType | null {
         switch (e.e) {
+            case 'nil':
+                if (!((e.type.nil ?? 0) & e.which)) this.fail(`${e.which === 1 ? 'undefined' : 'null'} is declared ${typeName(e.type)}`);
+                return e.type;
+            case 'as': {
+                const t = this.exprType(e.v);
+                if (t && !sameType(withNil(t, 0), withNil(e.type, 0))) this.fail(`a ${typeName(t)} taken as a ${typeName(e.type)}`);
+                return e.type;
+            }
+            case 'isnil':
+                this.exprType(e.v);
+                if (e.type.k !== 'bool' || e.type.nil) this.fail(`isnil declared ${typeName(e.type)}`);
+                return e.type;
+            case 'nileq': {
+                const l = this.exprType(e.l);
+                const r = this.exprType(e.r);
+                if (l && r && (l.k !== r.k || (l.k !== 'f64' && l.k !== 'bool'))) this.fail(`a ${typeName(l)} compared with a ${typeName(r)}`);
+                return e.type;
+            }
+            case 'bind': {
+                const t = this.exprType(e.v);
+                const l = this.local(e.id)?.type;
+                if (t && l && !sameType(t, l)) this.fail(`a ${typeName(l)} bound to a ${typeName(t)}`);
+                const b = this.exprType(e.body);
+                if (b && !sameType(b, e.type)) this.fail(`a bind declared ${typeName(e.type)} is a ${typeName(b)}`);
+                return e.type;
+            }
             case 'const':
                 if ((typeof e.value === 'boolean') !== (e.type.k === 'bool')) {
                     this.fail(`constant ${String(e.value)} is declared ${typeName(e.type)}`);
@@ -135,7 +166,9 @@ class Verifier {
                     : e.op === 'make' || e.op === 'slice' || e.op === 'fill' ? list
                         : e.op === 'set' || e.op === 'setLength' ? { k: 'void' }
                             : e.op === 'includes' || e.op === 'same' ? { k: 'bool' } : F64;
-                if (!sameType(e.type, gives)) this.fail(`list.${e.op} declared ${typeName(e.type)}`);
+                // An element read as one that may not be there says so, or is taken as a plain one (undefined a NaN).
+                const absent = (e.op === 'get' || e.op === 'pop') && sameType(e.type, withNil(elem, (elem.nil ?? 0) | 1));
+                if (!sameType(e.type, gives) && !absent) this.fail(`list.${e.op} declared ${typeName(e.type)}`);
                 return e.type;
             }
             case 'cop': {
@@ -157,7 +190,8 @@ class Verifier {
                 if ((e.op === 'liveAt' || e.op === 'keyAt' || e.op === 'valueAt') && ts[1] && ts[1].k !== 'f64') this.fail(`coll.${e.op} at a ${typeName(ts[1])}`);
                 if (e.op === 'set' && map && ts[2] && !sameType(ts[2], coll.value)) this.fail(`coll.set given a ${typeName(ts[2])} where the Map holds ${typeName(coll.value)}`);
                 const gives: EirType = e.op === 'make' ? coll
-                    : e.op === 'get' || e.op === 'valueAt' ? (coll as { value: EirType }).value
+                    : e.op === 'get' ? withNil((coll as { value: EirType }).value, ((coll as { value: EirType }).value.nil ?? 0) | 1)
+                    : e.op === 'valueAt' ? (coll as { value: EirType }).value
                         : e.op === 'keyAt' ? coll.key
                             : e.op === 'has' || e.op === 'delete' || e.op === 'liveAt' ? { k: 'bool' }
                                 : e.op === 'size' || e.op === 'slots' ? F64 : { k: 'void' };
@@ -168,10 +202,6 @@ class Verifier {
                 const ts = e.args.map((a) => this.exprType(a));
                 const o = ts[0];
                 if (!o || o.k !== 'obj') { this.fail(`a field of a ${o ? typeName(o) : '?'}`); return e.type; }
-                if (e.op === 'isUndefined') {
-                    if (e.args.length !== 1 || e.type.k !== 'bool') this.fail('isUndefined of one object, a boolean');
-                    return e.type;
-                }
                 if (e.op === 'same') {
                     if (e.args.length !== 2 || !ts[1] || !sameType(ts[1], o)) this.fail('same() of two objects of different shapes');
                     if (e.type.k !== 'bool') this.fail(`same() declared ${typeName(e.type)}`);
@@ -203,7 +233,7 @@ class Verifier {
             }
             case 'read': {
                 const t = this.placeType(e.place);
-                if (t && t.k !== e.type.k) {
+                if (t && (t.k !== e.type.k || (t.nil ?? 0) !== (e.type.nil ?? 0))) {
                     this.fail(`a read declared ${typeName(e.type)} resolves to ${typeName(t)}`);
                 }
                 return t;
@@ -225,16 +255,19 @@ class Verifier {
             }
             case 'neg': {
                 const t = this.exprType(e.v);
+                this.plain(t, 'negation');
                 if (t && t.k !== 'f64') this.fail(`negation of a ${typeName(t)}`);
                 return t;
             }
             case 'not': {
                 const t = this.exprType(e.v);
+                this.plain(t, 'the negation');
                 if (t && t.k !== 'bool') this.fail(`'!' applied to a ${typeName(t)}`);
                 return e.type;
             }
             case 'logic': {
                 for (const t of [this.exprType(e.l), this.exprType(e.r)]) {
+                    this.plain(t, `operator '${e.op}'`);
                     if (t && t.k !== 'bool') this.fail(`operator '${e.op}' applied to a ${typeName(t)}`);
                 }
                 return e.type;
@@ -251,6 +284,7 @@ class Verifier {
                     return e.type;
                 }
                 for (const t of [l, r]) {
+                    this.plain(t, `operator '${e.op}'`);
                     if (t && t.k !== 'f64') this.fail(`operator '${e.op}' applied to a ${typeName(t)}`);
                 }
                 return e.type;

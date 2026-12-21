@@ -14,7 +14,7 @@ export const manySystem = defineSystem(
             t.position.x = Math.hypot(t.position.x, 1);
         }
         world.spawn();
-        const nothing = null;
+        const nothing = /x/;
         for (const [, t] of query) {
             t.position.y = t.position.y + 1;
         }

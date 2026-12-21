@@ -13,7 +13,7 @@
  *          accesses skip the per-access test; when it fails, the loop as
  *          written runs. Both give the same numbers.
  */
-import type { Expr, Place, Stmt } from './eir';
+import { bindsIn, exprsOf, partsOf, type Expr, type Place, type Stmt } from './eir';
 
 /** What a counted loop's entry test needs, and which accesses it frees. */
 export interface CountedLoop {
@@ -70,6 +70,7 @@ function onlySteps(list: readonly Stmt[], v: number, top: boolean, nested: boole
 /** The locals anything in `list` writes. */
 export function written(list: readonly Stmt[], out = new Set<number>()): Set<number> {
     for (const s of list) {
+        for (const e of exprsOf(s)) for (const b of bindsIn(e)) out.add(b.id);
         if (s.s === 'assign' && s.target.p === 'local') out.add(s.target.id);
         else if (s.s === 'let' || s.s === 'random') out.add(s.id);
         else if (s.s === 'if') { written(s.then, out); written(s.otherwise, out); }
@@ -112,6 +113,7 @@ function uses(list: readonly Stmt[], v: number, ignore: (index: Expr) => boolean
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
             case 'select': expr(e.cond); expr(e.then); expr(e.otherwise); break;
+            case 'as': case 'isnil': case 'nileq': case 'bind': partsOf(e).forEach(expr); break;
             case 'call': case 'strop': case 'lop': case 'cop': case 'oop': e.args.forEach(expr); break;
             case 'object': e.fields.forEach(([, f]) => expr(f)); break;
             default: break;
