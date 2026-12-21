@@ -8,7 +8,7 @@
  *          their runtime from one answer, so a value one of them can hold the other can too.
  */
 import {
-    allocRuntime, bufRuntime, cycleKinds, cycleRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
+    allocRuntime, anyRuntime, bufRuntime, cycleKinds, cycleRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
     stringListRuntime, stringRuntime, type CollKey, type CollVal,
 } from '../runtime';
 import { cyclicShapes, type EirFn, type StructDef } from '../eir';
@@ -22,6 +22,8 @@ export interface RefParts {
     readonly stringLists: boolean;
     /** A string may be undefined or null: an array of them lacks one, or a type says so. A method of one may throw. */
     readonly nilStrings: boolean;
+    /** Values of one of several types. */
+    readonly mixes: boolean;
     /** Its types allow values that hold each other. */
     readonly cycles: boolean;
     /** Typed arrays held by reference. */
@@ -33,9 +35,12 @@ export interface RefParts {
 /** What `fns` hold, with the shapes held by reference, whose fields may be arrays. */
 export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): RefParts {
     const shown = JSON.stringify([fns, boxed]);
+    const mixes = shown.includes('"k":"mix"');
     const objectLists = shown.includes('"k":"list","elem":{"k":"obj"');
     return {
-        strings: shown.includes('"k":"string"'),
+        // One of several types is made a string by the runtime that says which it is.
+        strings: shown.includes('"k":"string"') || mixes,
+        mixes,
         lists: shown.includes('"k":"list","elem":{"k":"f64"}'),
         // A method's receiver that may be nothing throws, which the objects' runtime does.
         objects: objectLists || shown.includes('"k":"obj"') || shown.includes('"e":"needs"'),
@@ -80,6 +85,7 @@ export function refRuntimeOf(p: RefParts): string {
         p.bufs ? bufRuntime(p.lists) : '',
         p.collections.length > 0 ? collectionKeysRuntime() : '',
         ...p.collections.map((c) => collectionRuntime(c[0] as CollKey, (c[1] ?? null) as CollVal | null)),
+        p.mixes ? anyRuntime([...(p.lists ? ['LIST'] : []), ...(p.objectLists ? ['OLIST'] : []), ...(p.stringLists ? ['SLIST'] : []), ...(p.objects ? ['OBJ'] : []), ...(p.bufs ? ['BUF'] : [])]) : '',
         p.cycles ? cycleKinds(p.objectLists, p.collections.filter((c) => c[1] === 'o').map((c) => c[0] as CollKey)) : '',
     ].join('');
 }

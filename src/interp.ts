@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { CTOR_OF, START, STR_RECEIVER_OPS, type ArrayElem, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { CTOR_OF, START, STR_RECEIVER_OPS, type ArrayElem, type MixKind, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -158,6 +158,25 @@ export class EirColl {
     }
 }
 
+/** Whether `v` is of one of `kinds`; an array is of whichever of the arrays is asked for, as a type holds one of them. */
+export function isKind(v: unknown, kinds: readonly MixKind[]): boolean {
+    switch (typeof v) {
+        case 'number': return kinds.includes('num');
+        case 'boolean': return kinds.includes('bool');
+        case 'string': return kinds.includes('str');
+        case 'object':
+            if (v === null) return false;
+            if (ArrayBuffer.isView(v)) return kinds.includes('buf');
+            return Array.isArray(v) && kinds.some((k) => k === 'list' || k === 'olist' || k === 'slist') || (!Array.isArray(v) && kinds.includes('obj'));
+        default: return false;
+    }
+}
+
+/** An operation on a value of one of several types, as JS's own does it. */
+export function mixOp(op: 'eq' | 'truth' | 'text', a: readonly unknown[]): unknown {
+    return op === 'eq' ? a[0] === a[1] : op === 'truth' ? Boolean(a[0]) : String(a[0]);
+}
+
 /** A held typed array's operation, as JS's own does it. */
 export function bufOp(op: BufOp, a: readonly unknown[], type: EirType): unknown {
     const b = a[0] as Float64Array;
@@ -221,6 +240,10 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
         case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
         case 'bop': return bufOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type) as number;
+        case 'mix': case 'pick': return evalExpr(e.v, frame, fns, host, owners);
+        case 'is': return isKind(evalExpr(e.v, frame, fns, host, owners), e.kinds);
+        case 'mop': return mixOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as boolean;
+        case 'absent': return undefined as unknown as number;
         case 'cast': case 'view': return evalExpr(e.v, frame, fns, host, owners);
         case 'nil': return (e.which === 1 ? undefined : null) as unknown as number;
         case 'seq': evalExpr(e.first, frame, fns, host, owners); return evalExpr(e.body, frame, fns, host, owners);

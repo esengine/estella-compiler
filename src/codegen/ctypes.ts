@@ -65,6 +65,7 @@ export function cType(t: EirType): string {
         case 'list': return t.elem.k === 'obj' ? 'es_olist *' : t.elem.k === 'string' ? 'es_slist *' : 'es_list *';
         case 'set': case 'map': return `${collC(t)} *`;
         case 'buf': return 'es_buf *';
+        case 'mix': return 'es_any ';
         default: throw new Error(`codegen: a ${t.k} is not a C value`);
     }
 }
@@ -92,6 +93,7 @@ export function collC(t: EirType): string {
 export function refFns(t: EirType): { retain: string; release: string; made: string } {
     if (t.k === 'obj') return { retain: `(${cType(t)})es_obj_retain`, release: 'es_obj_release', made: 'es_obj_release_made' };
     if (t.k === 'set' || t.k === 'map') { const c = collC(t); return { retain: `${c}_retain`, release: `${c}_release`, made: `${c}_release_made` }; }
+    if (t.k === 'mix') return { retain: 'es_any_retain', release: 'es_any_release', made: 'es_any_release_made' };
     if (t.k === 'buf') return { retain: 'es_buf_retain', release: 'es_buf_release', made: 'es_buf_release_made' };
     if (t.k === 'list' && t.elem.k === 'obj') return { retain: 'es_olist_retain', release: 'es_olist_release', made: 'es_olist_release_made' };
     if (t.k === 'list' && t.elem.k === 'string') return { retain: 'es_slist_retain', release: 'es_slist_release', made: 'es_slist_release_made' };
@@ -154,6 +156,7 @@ export function structTypedefs(defs: readonly StructDef[]): string[] {
                     ...refs.map(([n, t]) => {
                         const release = `${refFns(t).release}(es_o->${cField(n)});`;
                         if (cyclic.size === 0) return `    ${release}`;
+                        if (t.k === 'mix') return `    es_any_contents(es_o->${cField(n)}, es_m);`;
                         return node(t) ? `    if (es_m == 0) ${release} else if (es_m == 1) es_seen(es_o->${cField(n)});` : `    if (es_m != 1) ${release}`;
                     }), '}');
             }
@@ -233,7 +236,11 @@ export const MATH_C: Record<MathFn, string> = {
     imul: 'es_imul', clz32: 'es_clz32', fround: 'es_fround',
 };
 
+/** What a local or a temporary of a counted type holds before it is given a value. */
+export const nothingYet = (t: EirType): string => (t.k === 'mix' ? '0' : 'NULL');
+
 export function zeroOf(t: EirType): string {
+    if (t.k === 'mix') return '0';
     if (t.k === 'string') return 'ES_STR_EMPTY';
     if (t.k === 'list' || t.k === 'set' || t.k === 'map' || t.k === 'buf') return 'NULL';
     switch (repr(t)) {

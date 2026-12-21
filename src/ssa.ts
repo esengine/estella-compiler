@@ -17,7 +17,7 @@
  *          The analyses read this; the C is still emitted from the EIR.
  */
 import { isRef, STR_RECEIVER_OPS, type ArrayElem, type BinOp, type EirFn, type EirType, type Expr, type MathFn, type Place, type Stmt,
-    type StrOp, type ListOp, type ObjOp, type BufOp, type CollOp, type Nil } from './eir';
+    type StrOp, type ListOp, type ObjOp, type BufOp, type MixKind, type CollOp, type Nil } from './eir';
 
 export type ValueId = number;
 
@@ -44,6 +44,9 @@ export type SsaOp =
     | { readonly op: 'bop'; readonly fn: BufOp; readonly args: readonly ValueId[] }
     /** args[0]'s elements, as an array a load and a store take. */
     | { readonly op: 'view'; readonly args: readonly ValueId[] }
+    | { readonly op: 'mix' | 'pick' | 'absent'; readonly args: readonly ValueId[] }
+    | { readonly op: 'is'; readonly kinds: readonly MixKind[]; readonly args: readonly ValueId[] }
+    | { readonly op: 'mop'; readonly fn: 'eq' | 'truth' | 'text'; readonly args: readonly ValueId[] }
     | { readonly op: 'cast'; readonly args: readonly ValueId[] }
     | { readonly op: 'nil'; readonly which: 1 | 2; readonly args: readonly ValueId[] }
     /** The module's variables' object (eir.ts `state`). */
@@ -51,7 +54,7 @@ export type SsaOp =
     | { readonly op: 'as'; readonly args: readonly ValueId[] }
     | { readonly op: 'isnil'; readonly which: Nil; readonly args: readonly ValueId[] }
     | { readonly op: 'nileq'; readonly args: readonly ValueId[] }
-    | { readonly op: 'oop'; readonly fn: ObjOp; readonly field: string; readonly args: readonly ValueId[] }
+    | { readonly op: 'oop'; readonly fn: ObjOp; readonly field: string; readonly lacks?: boolean; readonly args: readonly ValueId[] }
     /**
      * args[0], read as the receiver of a method or a field named `method`: undefined throws here (a method's before
      * its other arguments are taken, a field write's once its value is). The value is args[0], not undefined.
@@ -316,6 +319,14 @@ class Builder {
                 const args = e.args.map((a) => this.expr(a));
                 return this.emit({ op: 'bop', fn: e.op, args }, e.type);
             }
+            case 'mix': return this.emit({ op: 'mix', args: [this.expr(e.v)] }, e.type);
+            case 'pick': return this.emit({ op: 'pick', args: [this.expr(e.v)] }, e.type);
+            case 'is': return this.emit({ op: 'is', kinds: e.kinds, args: [this.expr(e.v)] }, e.type);
+            case 'mop': {
+                const args = e.args.map((a) => this.expr(a));
+                return this.emit({ op: 'mop', fn: e.op, args }, e.type);
+            }
+            case 'absent': return this.emit({ op: 'absent', args: [] }, e.type);
             case 'cast': return this.emit({ op: 'cast', args: [this.expr(e.v)] }, e.type);
             case 'view': return this.emit({ op: 'view', args: [this.expr(e.v)] }, e.type);
             case 'nil': return this.emit({ op: 'nil', which: e.which, args: [] }, e.type);
@@ -338,7 +349,7 @@ class Builder {
                 // order). Either way the object is not undefined after it.
                 if (e.op === 'get') {
                     const o = this.checked(e.args[0]!, this.expr(e.args[0]!), e.field);
-                    return this.emit({ op: 'oop', fn: e.op, field: e.field, args: [o] }, e.type);
+                    return this.emit({ op: 'oop', fn: e.op, field: e.field, ...(e.lacks ? { lacks: true } : {}), args: [o] }, e.type);
                 }
                 if (e.op === 'set') {
                     const o = this.expr(e.args[0]!);

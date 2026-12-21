@@ -13,11 +13,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     CFLAGS, compilerFlags, callFn, emitModuleC, findHostCC, openmpFlags,
-    type ArrayElem, type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
+    KIND, typeName, withNil, type ArrayElem, type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
 } from '../src/index';
 
 /** The element types by their number in the runtime (runtime/buf.h). */
 const KINDS: readonly ArrayElem[] = ['f64', 'f32', 'i32', 'u32', 'i16', 'u16', 'i8', 'u8', 'u8c'];
+
+type StructDef = NonNullable<ReturnType<ModuleLowering['structs']['get']>>;
 
 export type Answer = number | boolean | string | number[] | FnObject[] | FnObject | undefined;
 export type Native = Record<string, (...xs: FnArg[]) => Answer>;
@@ -52,7 +54,7 @@ export interface DifferentialResult {
 }
 
 /** What the harness's C needs of the runtime. */
-export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean; state: boolean; bufs: boolean; cycles: boolean }
+export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean; state: boolean; bufs: boolean; cycles: boolean; mixes: boolean }
 
 /** How a module's calls are drawn and shown: inputs from a seed, answers as text. */
 export interface Codec {
@@ -113,9 +115,21 @@ export function codec(
                 : t.nil === 3 ? (next() < 0.5 ? undefined : null) : t.nil === 1 ? undefined : null);
             /** `o` as JS has it: a tuple is an array. */
             const real = (t: EirType, o: object): FnObject => (lowered.structs.get((t as { name: string }).name)!.tuple ? Object.assign([], o) as unknown : o) as FnObject;
-            const object = (t: EirType): FnObject => real(t, Object.fromEntries(lowered.structs.get((t as { name: string }).name)!
+            /** One of a family's types: its own fields, and each tag what its type says. */
+            const ofFamily = (def: StructDef): FnObject => {
+                const m = def.family![Math.floor(next() * def.family!.length)]!;
+                return Object.fromEntries(m.fields.flatMap((n) => {
+                    if (n in m.tags) return [[n, m.tags[n]!]];
+                    if (m.optional.includes(n) && next() < 0.4) return [];
+                    return [[n, value(def.fields.find(([x]) => x === n)![1])]];
+                })) as FnObject;
+            };
+            const value = (ft: EirType): unknown => { const z = nothing(ft); return z !== NOTHING ? z : ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5
+                : ft.k === 'mix' ? value(ft.of[Math.floor(next() * ft.of.length)]!) : ft.k === 'buf' ? buf(ft.elem) : ft.k === 'obj' ? held(ft) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number(); };
+            const object = (t: EirType): FnObject => (lowered.structs.get((t as { name: string }).name)!.family ? ofFamily(lowered.structs.get((t as { name: string }).name)!) : plainObject(t));
+            const plainObject = (t: EirType): FnObject => real(t, Object.fromEntries(lowered.structs.get((t as { name: string }).name)!
                 .fields.map(([n, ft]) => { const z = nothing(ft); return [n, z !== NOTHING ? z : ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5
-                    : ft.k === 'buf' ? buf(ft.elem) : ft.k === 'obj' ? (next() < 0.1 ? undefined : held(ft)) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number()]; })));
+                    : ft.k === 'mix' ? value(ft) : ft.k === 'buf' ? buf(ft.elem) : ft.k === 'obj' ? (next() < 0.1 ? undefined : held(ft)) : ft.k === 'list' ? listOf(ft) : ft.k === 'string' ? text() : number()]; })));
             const buf = (elem: ArrayElem): FnObject => new CTORS[elem]!(Array.from({ length: Math.floor(next() * 9) }, number)) as unknown as FnObject;
             // Up to 8 numbers or objects, now and then a hole, or an element that is undefined, among them.
             const listOf = (t: EirType & { k: 'list' }): (number | string | FnObject | undefined)[] => {
@@ -158,6 +172,7 @@ export function codec(
                 }
                 if (t.k === 'struct') return object(t);
                 if (t.k === 'buf') return buf(t.elem) as unknown as FnArg;
+                if (t.k === 'mix') return value(t) as FnArg;
                 if (t.k === 'array') return new CTORS[t.elem]!(Array.from({ length: Math.floor(next() * 9) }, number));
                 return number();
             });
@@ -177,8 +192,21 @@ export function codec(
         return b.toString('hex');
     }
 
+    /** Which of a family's types `o` is: one the interpreter made says, and JS's own is known by its tags and fields. */
+    function kindOf(o: FnObject, def: StructDef): number {
+        if (KIND in o) return o[KIND] as number;
+        return Math.max(0, def.family!.findIndex((m) => Object.entries(m.tags).every(([n, v]) => o[n] === v)
+            && Object.keys(o).every((n) => m.fields.includes(n)) && m.fields.every((n) => n in o || m.optional.includes(n))));
+    }
+
+    /** The one of a mix's types `v` is of. */
+    function typeIn(v: unknown, t: EirType & { k: 'mix' }): EirType {
+        return t.of.find((x) => (typeof v === 'number' ? x.k === 'f64' : typeof v === 'boolean' ? x.k === 'bool' : typeof v === 'string' ? x.k === 'string'
+            : ArrayBuffer.isView(v) ? x.k === 'buf' : Array.isArray(v) ? (x.k === 'list' && v.every((y: unknown) => y === undefined || typeIn(y, { k: 'mix', of: [x.elem] }) !== undefined)) || (x.k === 'obj' && lowered.structs.get(x.name)!.tuple) : x.k === 'obj'))!;
+    }
+
     /** Whether `t` holds objects by reference: a call taking one carries its objects in a table. */
-    const holdsObjects = (t: EirType): boolean => t.k === 'obj' || (t.k === 'list' && t.elem.k === 'obj');
+    const holdsObjects = (t: EirType): boolean => t.k === 'obj' || t.k === 'mix' || (t.k === 'list' && t.elem.k === 'obj');
 
     /**
      * A call as the harness reads it: the values, an array as its length then its elements. Objects held
@@ -195,6 +223,18 @@ export function codec(
         const arrays = new Map<unknown[], number>();
         const arrayTypes: (EirType & { k: 'list' | 'buf' })[] = [];
         const kinds = [...lowered.structs.values()].filter((d) => d.boxed).map((d) => d.name);
+        const any = (v: unknown, t: EirType & { k: 'mix' }): string => {
+            if (v === undefined) return 'mU';
+            if (v === null) return 'mL';
+            const x = typeIn(v, t);
+            switch (x.k) {
+                case 'f64': return `mN${hexOf(v as number)}`;
+                case 'bool': return `mB${v ? 1 : 0}`;
+                case 'string': return `mT${unitsOf(v)}`;
+                case 'obj': return `mO${ref(v, x)}`;
+                default: return `mA${array(v as unknown[], x as EirType & { k: 'list' | 'buf' })}`;
+            }
+        };
         const ref = (o: unknown, t: EirType): string => {
             if (o === undefined) return 'u';
             if (o === null) return 'n';
@@ -206,6 +246,7 @@ export function codec(
                 for (const [n, ft] of lowered.structs.get((t as { name: string }).name)!.fields) {
                     const v = (o as FnObject)[n] as unknown;
                     if (ft.k === 'obj') ref(v, ft);
+                    if (ft.k === 'mix') any(v, ft);
                     if ((ft.k === 'list' || ft.k === 'buf') && v !== undefined && v !== null) array(v as unknown[], ft);
                 }
             }
@@ -223,6 +264,7 @@ export function codec(
         };
         const toks = args.map((a, i) => {
             const t = f.params[i]!.type;
+            if (t.k === 'mix') return any(a, t);
             if (t.k !== 'obj' && (a === undefined || a === null)) return nilToken(a, t);
             if (t.k === 'obj') return `p,${ref(a, t)}`;
             if (t.k === 'list' && t.elem.k === 'obj') {
@@ -237,6 +279,8 @@ export function codec(
             const def = lowered.structs.get(shapes[k]!)!;
             return [kinds.indexOf(def.name), def.fields.length, ...def.fields.map(([n, ft]) => {
                 const v = o[n] as unknown;
+                if (n === KIND) return hexOf(kindOf(o, def));
+                if (ft.k === 'mix') return any(v, ft);
                 if (ft.k === 'bool') return v === undefined ? 'U' : v === null ? 'L' : v ? 'Y' : 'N';
                 if (ft.k !== 'string' && ft.k !== 'f64' && v === null) return 'n';
                 if ((ft.k === 'list' || ft.k === 'buf') && v === undefined) return 'u';
@@ -318,6 +362,10 @@ export function codec(
         const seenLists = new Map<unknown, number>();
         const typed = (v: unknown, t: EirType): string => {
             if (t.k === 'struct') return `{${flat(v as FnObject, t).map((x) => (x === undefined || x === null ? bits(x) : bits(Number(x)))).join(',')}}`;
+            if (t.k === 'mix') return v === undefined ? 'U' : v === null ? 'L' : typed(v, typeIn(v, t));
+            // A field its own type has none of.
+            if (v === undefined && (t.k === 'list' || t.k === 'buf')) return 'u';
+            if (v === undefined && (t.k === 'f64' || t.k === 'bool')) return 'U';
             if (v === null) return t.k === 'f64' || t.k === 'bool' ? 'L' : 'n';
             if (v === undefined && t.nil) return t.k === 'f64' || t.k === 'bool' ? 'U' : 'u';
             if (t.k === 'obj') {
@@ -327,7 +375,7 @@ export function codec(
                 if (k !== undefined) return `#${k}`;
                 seen.set(o, seen.size);
                 const at = seen.size - 1;
-                return `#${at}{${lowered.structs.get(t.name)!.fields.map(([n, ft]) => (ft.k === 'obj' || ft.k === 'list' || ft.k === 'buf' ? typed(o[n], ft)
+                return `#${at}{${lowered.structs.get(t.name)!.fields.filter(([n]) => n !== KIND).map(([n, ft]) => (ft.k === 'mix' || ft.k === 'obj' || ft.k === 'list' || ft.k === 'buf' ? typed(o[n], ft)
                     : ft.k === 'string' || o[n] === undefined || (o[n] as unknown) === null ? typed(o[n], ft) : bits(Number(o[n])))).join(',')}}`;
             }
             if (t.k === 'list') {
@@ -354,7 +402,7 @@ export function codec(
             return shown(v as never);
         };
         const head = result === 'throw' ? 'throw' : typed(result, f.ret);
-        const after = f.params.flatMap((p, i) => (['list', 'struct', 'array', 'buf', 'obj'].includes(p.type.k) ? [typed(args[i], p.type)] : []));
+        const after = f.params.flatMap((p, i) => (['list', 'struct', 'array', 'buf', 'obj', 'mix'].includes(p.type.k) ? [typed(args[i], p.type)] : []));
         return [head, ...after].join(' ');
     }
 
@@ -373,8 +421,11 @@ export function codec(
         const boxed = [...lowered.structs.values()].filter((d) => d.boxed);
         // The shapes a call hands over or answers: the rest are the module's own, a class's among them.
         const crossing = new Set<string>();
+        const mixes = new Map<string, EirType & { k: 'mix' }>();
+        const mixName = (t: EirType): string => `showany_${[...mixes.keys()].indexOf(typeName(withNil(t, 0)))}`;
         const cross = (t: EirType): void => {
             if (t.k === 'list') cross(t.elem);
+            if (t.k === 'mix' && !mixes.has(typeName(withNil(t, 0)))) { mixes.set(typeName(withNil(t, 0)), t); t.of.forEach(cross); }
             if ((t.k !== 'obj' && t.k !== 'struct') || crossing.has(t.name)) return;
             crossing.add(t.name);
             for (const [, ft] of lowered.structs.get(t.name)!.fields) cross(ft);
@@ -393,6 +444,11 @@ export function codec(
                     after.push(`printf(" "); show_${p.type.name}(o${i});`);
                     setup.push(`es_s_${p.type.name} *o${i} = (es_s_${p.type.name} *)objarg(${tok});`);
                     return `o${i}`;
+                }
+                if (p.type.k === 'mix') {
+                    setup.push(`es_any v${i} = mkany(${tok} + 1);`);
+                    after.push(`printf(" "); ${mixName(p.type)}(v${i}); es_any_release(v${i});`);
+                    return `v${i}`;
                 }
                 if (p.type.k === 'buf') {
                     setup.push(`es_buf *l${i} = mkbuf(${KINDS.indexOf(p.type.elem)}, ${tok});`);
@@ -439,6 +495,7 @@ export function codec(
             const ret = f.ret;
             const [held, show] = ((): [string, string] => {
                 switch (ret.k) {
+                    case 'mix': return [`es_any r = ${call};`, `${mixName(ret)}(r); es_any_release(r);`];
                     case 'buf': return [`es_buf *r = ${call};`, `showbuf(${KINDS.indexOf(ret.elem)}, r); es_buf_drop(r);`];
                     case 'bool': return [`int r = ${call};`, ret.nil ? 'printf("%s", r == 2 ? "U" : r == 3 ? "L" : r ? "1" : "0");' : 'printf("%d", r ? 1 : 0);'];
                     case 'void': return [`${call};`, 'printf("void");'];
@@ -590,6 +647,7 @@ export function codec(
     }` : ''}
     ${objects ? `/* The objects a call holds, from "T,count,(kind,k,v0,...)*": k fields each of the kind-th shape,
        Y/N a boolean, oK the table's object K, u undefined, lK the arrays table's array K. */
+    ${refs.mixes ? 'static __attribute__((unused)) es_any mkany(char *q);\n    static es_any *pend_any[1024]; static char *pend_text[1024]; static int npendany;' : ''}
     static __attribute__((unused)) int strfield(int kind, int j) { return ${boxed.flatMap((x, i) => x.fields.flatMap(([, ft], j) => (ft.k === 'string' ? [`(kind == ${i} && j == ${j})`] : []))).join(' || ') || '(void)kind, (void)j, 0'}; }
     static void *ob[256];
     static int nob;
@@ -601,7 +659,7 @@ export function codec(
         int count = atoi(p + 1), i, j;
         nob = 0;
         npend = 0;
-        p = strchr(p + 1, ',');
+${refs.mixes ? '        npendany = 0;\n' : ''}        p = strchr(p + 1, ',');
         for (i = 0; i < count && p; i++) {
             int kind = atoi(p + 1), k;
             unsigned char *o;
@@ -611,7 +669,8 @@ export function codec(
             p = strchr(p + 1, ',');
             for (j = 0; j < k && p; j++) {
                 if (p[1] == 'Y' || p[1] == 'N' || p[1] == 'U' || p[1] == 'L') { int64_t b = p[1] == 'Y' ? 1 : p[1] == 'U' ? 2 : p[1] == 'L' ? 3 : 0; memcpy(o + 16 + 8 * j, &b, 8); }
-${refs.strings ? `                else if (p[1] == 't' || ((p[1] == 'u' || p[1] == 'n') && strfield(kind, j))) {
+${refs.mixes ? `                else if (p[1] == 'm') { pend_any[npendany] = (es_any *)(void *)(o + 16 + 8 * j); pend_text[npendany++] = p + 2; }
+` : ''}${refs.strings ? `                else if (p[1] == 't' || ((p[1] == 'u' || p[1] == 'n') && strfield(kind, j))) {
                     /* t41.42: the code units in hex, put in the field (which counts it), then let go of here. */
                     es_str *str = units_of(p + 1);
                     es_obj_put_str(o, (uint32_t)j, str);
@@ -640,6 +699,7 @@ ${refs.strings ? `                else if (p[1] == 't' || ((p[1] == 'u' || p[1] 
         for (i = 0; i < count && p; i++) {
             char kind = p[1];
             uint32_t n, k;
+            (void)n;
             p = strchr(p + 1, ',');
             n = (uint32_t)strtoul(p + 1, NULL, 10);
             arrkind[narr] = kind;
@@ -681,7 +741,19 @@ ${refs.bufs ? `            else if (arrkind[pend_to[i]] >= '0' && arrkind[pend_t
 ` : ''}${refs.objectLists ? `            else if (arrkind[pend_to[i]] == 'o') es_obj_put_olist(o, (uint32_t)pend_field[i], (es_olist *)arr[pend_to[i]]);
 ` : ''}${refs.stringLists ? `            else if (arrkind[pend_to[i]] == 's') es_obj_put_slist(o, (uint32_t)pend_field[i], (es_slist *)arr[pend_to[i]]);
 ` : ''}        }
-    }
+${refs.mixes ? '        for (i = 0; i < npendany; i++) *pend_any[i] = mkany(pend_text[i]);\n' : ''}    }
+    ${refs.mixes ? `/* "N3ff0...", "B1", "U", "L", "Tt41.42", "O3" the table's object, "A2" the arrays table's: one more count of what it holds. */
+    static es_any mkany(char *q) {
+        switch (*q) {
+            case 'N': return es_any_num(d(q + 1));
+            case 'B': return es_any_bool(q[1] == '1');
+            case 'L': return ES_ANY_NULL;
+            case 'T': return es_any_str(units_of(q + 1));
+            case 'O': return es_any_retain(es_any_ref(ES_ANY_T_OBJ, ob[atoi(q + 1)]));
+            case 'A': { char k = arrkind[atoi(q + 1)]; return es_any_retain(es_any_ref(k == 'n' ? ES_ANY_T_LIST : k == 'o' ? ES_ANY_T_OLIST : k == 's' ? ES_ANY_T_SLIST : ES_ANY_T_BUF, arr[atoi(q + 1)])); }
+            default: return ES_ANY_UNDEF;
+        }
+    }` : ''}
     static __attribute__((unused)) void droptables(void) {
         int j;
         for (j = 0; j < narr; j++) {
@@ -710,18 +782,31 @@ ${refs.objectLists ? `    /* "L,n,e0,h,u,..." as an array of the table's objects
     }
 ` : ''}${shownShapes.map((def) => `    static __attribute__((unused)) void show_${def.name}(es_s_${def.name} *o);
 ${refs.objectLists ? `    static __attribute__((unused)) void showl_${def.name}(es_olist *l);
-` : ''}`).join('')}${shownShapes.map((def) => `    static void show_${def.name}(es_s_${def.name} *o) {
+` : ''}`).join('')}${[...mixes.values()].map((t) => `    static __attribute__((unused)) void ${mixName(t)}(es_any v) {
+        switch (ES_ANY_TAG(v)) {
+            case ES_ANY_T_UNDEF: printf("U"); return;
+            case ES_ANY_T_NULL: printf("L"); return;
+            case ES_ANY_T_BOOL: printf("%d", (int)(v & 1u)); return;
+${t.of.map((x) => (x.k === 'string' ? '            case ES_ANY_T_STR: showstr((es_str *)ES_ANY_PTR(v)); return;'
+        : x.k === 'obj' ? `            case ES_ANY_T_OBJ: show_${x.name}((es_s_${x.name} *)ES_ANY_PTR(v)); return;`
+            : x.k === 'buf' ? `            case ES_ANY_T_BUF: showbuf(${KINDS.indexOf(x.elem)}, (es_buf *)ES_ANY_PTR(v)); return;`
+                : x.k === 'list' ? (x.elem.k === 'obj' ? `            case ES_ANY_T_OLIST: showl_${x.elem.name}((es_olist *)ES_ANY_PTR(v)); return;`
+                    : x.elem.k === 'string' ? '            case ES_ANY_T_SLIST: showslist((es_slist *)ES_ANY_PTR(v)); return;' : '            case ES_ANY_T_LIST: showlist((es_list *)ES_ANY_PTR(v)); return;') : '')).filter((x) => x).join('\n')}
+            default: hex(es_any_as_num(v));
+        }
+    }
+`).join('')}${shownShapes.map((def) => `    static void show_${def.name}(es_s_${def.name} *o) {
         int k;
         if (shownil(o)) return;
         if (((es_obj *)o)->rc == 0xDEADDEADu) { printf("dead"); return; }
         k = seen_in(seen, &nseen, o);
         if (k >= 0) { printf("#%d", k); return; }
         printf("#%d{", -1 - k);
-        ${def.fields.map(([n, ft], j) => `${j ? 'printf(","); ' : ''}${ft.k === 'obj' ? `show_${ft.name}(o->${cField(n)});`
+        ${def.fields.filter(([n]) => n !== KIND).map(([n, ft], j) => `${j ? 'printf(","); ' : ''}${ft.k === 'mix' ? `${mixName(ft)}(o->${cField(n)});` : ft.k === 'obj' ? `show_${ft.name}(o->${cField(n)});`
             : ft.k === 'string' ? `showstr(o->${cField(n)});`
             : ft.k === 'buf' ? `showbuf(${KINDS.indexOf(ft.elem)}, o->${cField(n)});`
             : ft.k === 'list' ? (ft.elem.k === 'obj' ? `showl_${(ft.elem as { name: string }).name}(o->${cField(n)});` : ft.elem.k === 'string' ? `showslist(o->${cField(n)});` : `showlist(o->${cField(n)});`)
-                : ft.k === 'bool' && ft.nil ? `showflag(o->${cField(n)});` : `hex((double)o->${cField(n)});`}`).join(' ')}
+                : ft.k === 'bool' && (ft.nil || def.family) ? `showflag(o->${cField(n)});` : `hex((double)o->${cField(n)});`}`).join(' ')}
         printf("}");
     }
 ${refs.objectLists ? `    static void showl_${def.name}(es_olist *l) {
@@ -792,7 +877,7 @@ export function differential(
     writeFileSync(join(dir, 'module.c'), c.source);
     const refs: Refs = {
         strings: c.decls.includes('es_str_make'), lists: c.decls.includes('es_list_alloc'),
-        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'), state: c.decls.includes('es_module_end'), bufs: c.decls.includes('es_buf_make'), cycles: c.decls.includes('es_module_collect'),
+        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'), state: c.decls.includes('es_module_end'), bufs: c.decls.includes('es_buf_make'), cycles: c.decls.includes('es_module_collect'), mixes: c.header.includes('typedef uint64_t es_any;'),
     };
     const counted = refs.bufs || refs.strings || refs.lists || refs.objects;
     writeFileSync(join(dir, 'main.c'), harness(fns, refs));

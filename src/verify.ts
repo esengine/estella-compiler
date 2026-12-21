@@ -180,6 +180,28 @@ class Verifier {
                 if (!sameType(e.type, gives) && !absent) this.fail(`list.${e.op} declared ${typeName(e.type)}`);
                 return e.type;
             }
+            case 'absent': return e.type;
+            case 'mix': {
+                const t = this.exprType(e.v);
+                // Of one of fewer types where a test told it so: held alike, it need only have some of them.
+                const from = t?.k === 'mix' ? t.of.filter((x) => (e.type as { of: readonly EirType[] }).of.some((y) => sameType(x, y))) : t ? [withNil(t, 0)] : [];
+                if (e.type.k !== 'mix' || from.length === 0 || from.some((x) => !(e.type as { of: readonly EirType[] }).of.some((y) => sameType(x, y)))) this.fail(`a ${t ? typeName(t) : '?'} as a ${typeName(e.type)}`);
+                return e.type;
+            }
+            case 'pick': {
+                const t = this.exprType(e.v);
+                if (t && (t.k !== 'mix' || !t.of.some((x) => sameType(x, withNil(e.type, 0))))) this.fail(`a ${typeName(t)} picked as a ${typeName(e.type)}`);
+                return e.type;
+            }
+            case 'is': {
+                const t = this.exprType(e.v);
+                if (t && t.k !== 'mix') this.fail(`the kind of a ${typeName(t)} asked`);
+                return e.type;
+            }
+            case 'mop': {
+                for (const t of e.args.map((a) => this.exprType(a))) if (t && t.k !== 'mix') this.fail(`mix.${e.op} of a ${typeName(t)}`);
+                return e.type;
+            }
             case 'cast': {
                 const t = this.exprType(e.v);
                 if (t && (t.k !== 'obj' || e.type.k !== 'obj' || t.nil || e.type.nil)) this.fail(`a ${typeName(t)} cast to ${typeName(e.type)}`);
@@ -574,7 +596,7 @@ export function verifyFn(
     const v = new Verifier({ name: fn.name, params: fn.params, locals: fn.locals, body: fn.body }, new Map(), fns, fn.ret, structs);
     for (const p of fn.params) {
         if (p.type.k !== 'f64' && p.type.k !== 'bool' && p.type.k !== 'array' && p.type.k !== 'struct' && p.type.k !== 'string' && p.type.k !== 'list' && p.type.k !== 'obj'
-            && p.type.k !== 'set' && p.type.k !== 'map' && p.type.k !== 'buf') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
+            && p.type.k !== 'set' && p.type.k !== 'map' && p.type.k !== 'buf' && p.type.k !== 'mix') v.errors.push({ system: fn.name, message: `parameter '${p.name}' is a ${typeName(p.type)}` });
     }
     for (const s of fn.body) v.stmt(s);
     return v.errors;

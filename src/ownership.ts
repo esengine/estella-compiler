@@ -27,8 +27,8 @@ import type { SsaFn, SsaInst, ValueId } from './ssa';
 function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<number>): boolean {
     const local = (x: Expr): boolean => x.e === 'read' && x.place.p === 'local';
     switch (e.e) {
-        case 'text': case 'nil': return true;
-        case 'as': case 'needs': case 'cast': return source(e.v, params, borrowing);
+        case 'text': case 'nil': case 'absent': return true;
+        case 'as': case 'needs': case 'cast': case 'mix': case 'pick': return source(e.v, params, borrowing);
         case 'read': return e.place.p === 'local' && (params.has(e.place.id) || borrowing.has(e.place.id));
         case 'lop': return (e.op === 'get' || e.op === 'at') && local(e.args[0]!);
         case 'cop': return (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt') && local(e.args[0]!);
@@ -56,6 +56,7 @@ const REPLACES: ReadonlySet<string> = new Set(['set', 'pop', 'setLength', 'fill'
 function keyOf(t: EirType): string {
     if (t.k === 'list') return `list(${keyOf(t.elem)})`;
     if (t.k === 'obj') return `obj:${t.name}`;
+    if (t.k === 'mix') return `mix(${t.of.map(keyOf).join(',')})`;
     if (t.k === 'set') return `set(${keyOf(t.key)})`;
     if (t.k === 'map') return `map(${keyOf(t.key)},${keyOf(t.value)})`;
     return t.k;

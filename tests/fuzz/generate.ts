@@ -58,7 +58,12 @@ export const SHAPE = 'interface Pt { x: number; y: number; on: boolean }\nfuncti
     get value(): number { return this.n; }
     set value(v: number) { this.n = v; this.k = -this.k; this.tag = this.tag.length > 3 ? 'b' : this.tag + 'c'; }
     hold(p: Pt): number { const was = this.last; this.last = p; return was ? was.x : this.tag.length; }
-}`;
+}
+type Fig = { kind: 'c'; r: number; tag?: string } | { kind: 'b'; r: string; xs: number[] } | { kind: 'n'; w: Mix; next: Fig | null };
+type Mix = number | string | boolean | null | undefined | number[] | Fig;
+function figNum(f: Fig): number { switch (f.kind) { case 'c': return f.r + (f.tag?.length ?? 1); case 'b': return f.r.length + f.xs.length; case 'n': return f.next === null ? mixNum(f.w) : 9; } }
+function mixNum(m: Mix): number { if (typeof m === 'number') return m; if (m === null) return -1; if (typeof m === 'string') return m.length; if (Array.isArray(m)) return m.length * 2; return typeof m === 'object' ? m.kind.length + 4 : m ? 1 : m === undefined ? 3 : 0; }
+function mixText(m: Mix): string { switch (typeof m) { case 'number': case 'string': return ('' + m).slice(0, 20); case 'boolean': return m ? 'T' : 'F'; default: return typeof m; } }`;
 
 interface Fn {
     readonly name: string;
@@ -99,6 +104,9 @@ interface Scope {
     /** Numbers that may be undefined or null, and objects that may be, in scope: only asked of, or asserted. */
     readonly nils: string[];
     readonly nilPts: string[];
+    /** Values of several types, and objects of several, whose fields only a test tells. */
+    readonly mixes: string[];
+    readonly figs: string[];
     /** 'for' where a `continue` takes the step; 'while' where it would skip it; null outside loops. */
     readonly loop: 'for' | 'while' | null;
     readonly depth: number;
@@ -340,7 +348,7 @@ class Generator {
      */
     constructor(private readonly r: () => number, private readonly collections = false, private readonly nothing = false,
         /** What the program's module variables are named after, or null where it has none and uses no class. */
-        private readonly module: string | null = null) {
+        private readonly module: string | null = null, private readonly several = false) {
         this.strings = r() < 0.5;
         this.arrays = r() < 0.4;
         this.objects = r() < 0.35;
@@ -387,6 +395,7 @@ class Generator {
         if (roll < 0.68) return `Math.${this.pick(MATH2)}(${this.expr(sc, depth + 1)}, ${this.expr(sc, depth + 1)})`;
         if (roll < 0.72) return `(${this.cond(sc, depth + 1)} ? ${this.expr(sc, depth + 1)} : ${this.expr(sc, depth + 1)})`;
         if (roll < 0.75) return `(${this.pick(['-', '~'])}(${this.expr(sc, depth + 1)}))`;
+        if (this.several && this.chance(0.2)) return this.mixNumber(sc, depth);
         if (this.module && depth < 3 && this.chance(0.1)) return this.viaFunction(sc, depth);
         if (this.module && this.chance(0.15)) return this.stateNumber(sc, depth);
         if (this.nothing && this.chance(0.2)) return this.nilNumber(sc, depth);
@@ -454,12 +463,13 @@ class Generator {
         const inner: Scope = { ...sc, arrays: [...sc.arrays], reads: [...sc.reads], writes: [...sc.writes], texts: [...sc.texts], textWrites: [...sc.textWrites],
             lists: [...sc.lists], listWrites: [...sc.listWrites],
             objs: [...sc.objs], objWrites: [...sc.objWrites], items: [...sc.items], itemWrites: [...sc.itemWrites],
-            bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words], sets: [...sc.sets], maps: [...sc.maps], nils: [...sc.nils], nilPts: [...sc.nilPts] };
+            bags: [...sc.bags], bagWrites: [...sc.bagWrites], words: [...sc.words], sets: [...sc.sets], maps: [...sc.maps], nils: [...sc.nils], nilPts: [...sc.nilPts], mixes: [...sc.mixes], figs: [...sc.figs] };
         for (let k = 0; k < n; k++) out.push(...this.stmt(inner));
         return out;
     }
 
     private stmt(sc: Scope): string[] {
+        if (this.several && this.chance(0.3)) return this.mixStmt(sc);
         if (this.module && this.chance(0.2)) return this.functionStmt(sc);
         if (this.module && this.chance(0.3)) return this.stateStmt(sc);
         if (this.nothing && this.chance(0.3)) return this.nilStmt(sc);
@@ -507,6 +517,80 @@ class Generator {
             case 'Pt[]': return this.objList(sc, 0);
             case 'Pt': return this.item(sc, 0);
             default: return this.expr(sc, 0);
+        }
+    }
+
+    /** Of any of several types. */
+    private mix(sc: Scope, depth: number): string {
+        if (sc.mixes.length > 0 && this.chance(0.25)) return this.pick(sc.mixes);
+        switch (this.pick(['num', 'num', 'text', 'bool', 'none', 'list', 'fig', 'either'])) {
+            case 'text': return this.strings ? `${this.text(sc, depth + 1)}.slice(0, 9)` : this.lit();
+            case 'bool': return this.cond(sc, depth + 1);
+            case 'none': return this.pick(['null', 'undefined']);
+            case 'list': return sc.lists.length > 0 ? this.pick(sc.lists) : `[${this.known(sc, depth + 1)}, 1]`;
+            case 'fig': return this.fig(sc, depth + 1);
+            case 'either': return `(${this.cond(sc, depth + 1)} ? ${this.known(sc, depth + 1)} : ${this.lit()})`;
+            default: return this.known(sc, depth);
+        }
+    }
+
+    private fig(sc: Scope, depth: number): string {
+        if (sc.figs.length > 0 && (depth > 1 || this.chance(0.4))) return this.pick(sc.figs);
+        switch (this.pick(['c', 'c', 'b', 'n'])) {
+            case 'c': return `({ kind: 'c', r: ${this.known(sc, depth + 1)}${this.chance(0.4) ? `, tag: ${this.lit()}` : ''} } as Fig)`;
+            case 'b': return `({ kind: 'b', xs: [${this.known(sc, depth + 1)}], r: ${this.lit()} } as Fig)`;
+            default: return `({ kind: 'n', w: ${depth > 1 ? this.known(sc, depth) : this.mix(sc, depth + 1)}, next: ${sc.figs.length > 0 && this.chance(0.6) ? this.pick(sc.figs) : 'null'} } as Fig)`;
+        }
+    }
+
+    /** A number out of a value of several types. */
+    private mixNumber(sc: Scope, depth: number): string {
+        if (sc.figs.length > 0 && this.chance(0.4)) {
+            const g = this.pick(sc.figs);
+            return this.pick([`figNum(${g})`, `('xs' in ${g} ? ${g}.xs.length : 2)`, `(${g}.kind === 'c' ? ${g}.r : 5)`, `(${g}.kind === 'n' ? mixNum(${g}.w) : ${g}.kind.length)`,
+                `(${g} === ${this.pick(sc.figs)} ? 1 : 0)`, `figNum({ ...${g} })`]);
+        }
+        if (sc.mixes.length === 0) return `mixNum(${this.mix(sc, depth + 1)})`;
+        const m = this.pick(sc.mixes);
+        return this.pick([`mixNum(${m})`, `(typeof ${m} === 'number' ? ${m} : 4)`, `(typeof ${m} === 'string' ? ${m}.length : ${this.known(sc, depth + 1)})`, `(${m} ? 1 : 0)`,
+            `(Array.isArray(${m}) ? ${m}.length : 0)`, `(${m} === ${this.pick(sc.mixes)} ? 1 : 0)`, `(${m} == null ? 1 : 0)`, `(typeof ${m}).length`, `mixText(${m}).length`, `mixNum(${m} ?? 6)`]);
+    }
+
+    private mixStmt(sc: Scope): string[] {
+        const indent = (lines: readonly string[]): string[] => lines.map((l) => `    ${l}`);
+        // Declared through a cast, and given through one: what it is given narrows nothing.
+        if (sc.mixes.length === 0 || this.chance(0.2)) {
+            const m = this.fresh('U');
+            const line = `let ${m} = (${this.mix(sc, 0)}) as Mix;`;
+            sc.mixes.push(m);
+            return [line];
+        }
+        if (sc.figs.length === 0 || this.chance(0.15)) {
+            const g = this.fresh('G');
+            const line = `let ${g} = ${this.fig(sc, 1)};`;
+            sc.figs.push(g);
+            return [line];
+        }
+        const m = this.pick(sc.mixes), g = this.pick(sc.figs);
+        const kind = this.pick(['give', 'give', 'test', 'test', 'switch', 'switch', 'field', 'grow', 'cases', 'into']);
+        if (kind === 'give' || sc.depth >= 3) return [this.chance(0.7) ? `${m} = (${this.mix(sc, 0)}) as Mix;` : `${g} = ${this.fig(sc, 0)};`];
+        // Where a test stands the one tested is not given another, nor asked again which it is.
+        const inner: Scope = { ...sc, depth: sc.depth + 1, mixes: sc.mixes.filter((x) => x !== m), figs: sc.figs.filter((x) => x !== g), loop: sc.loop && 'while' };
+        const body = (more: Partial<Scope>): string[] => indent(this.block({ ...inner, ...more }, 1 + Math.floor(this.r() * 2)));
+        switch (kind) {
+            case 'test': return m.startsWith('U') && this.chance(0.5)
+                ? [`if (typeof ${m} === 'number') {`, ...body({ reads: [...sc.reads, m] }), `} else if (typeof ${m} === 'string') {`, ...body({ texts: [...sc.texts, m] }), '}']
+                : [`if (${g}.kind === 'b') {`, ...body({ lists: [...sc.lists, `${g}.xs`], texts: [...sc.texts, `${g}.r`] }), '}'];
+            case 'switch': {
+                const end = (): string[] => (this.chance(0.75) ? ['    break;'] : []);
+                const early = (): string[] => (this.chance(0.3) ? [`    if (${this.cond(inner, 1)}) break;`] : []);
+                return [`switch (${g}.kind) {`, `case 'c': {`, ...body({ reads: [...sc.reads, `${g}.r`] }), `    ${g}.r += 1;`, '    break;', '}',
+                    `case 'n':`, ...early(), `    ${g}.w = ${this.known(inner, 1)};`, ...(this.chance(0.4) ? [`    ${g}.next = ${g};`] : []), ...end(), ...(this.chance(0.5) ? ['default: {', ...body({}), '}'] : []), '}'];
+            }
+            case 'cases': return [`switch ((${this.expr(sc, 1)} | 0) & 3) {`, 'case 0:', 'case 2: {', ...body({}), '}', ...(this.chance(0.5) ? ['    break;'] : []), 'case 1:', `    ${m} = (${this.mix(inner, 1)}) as Mix;`, '}'];
+            case 'field': return [`if (${g}.kind === 'c') ${g}.tag = ${this.lit()};`];
+            case 'grow': return [`if (typeof ${m} === 'number') ${m} ${this.pick(['+=', '-=', '*='])} ${this.known(sc, 1)}; else if (Array.isArray(${m}) && ${m}.length < 12) ${m}.push(${this.known(sc, 1)});`];
+            default: { const v = this.fresh('v'); const line = `let ${v} = ${this.mixNumber(sc, 0)};`; sc.reads.push(v); sc.writes.push(v); return [line]; }
         }
     }
 
@@ -565,7 +649,7 @@ class Generator {
 
     /** The declarations of the program's module variables, and their names by what they hold. */
     readonly declared: string[] = [];
-    private readonly held = { fns: [] as string[], bufs: [] as string[], trios: [] as string[], nums: [] as string[], nils: [] as string[], lists: [] as string[], pts: [] as string[], accs: [] as string[] };
+    private readonly held = { fns: [] as string[], bufs: [] as string[], trios: [] as string[], nums: [] as string[], nils: [] as string[], lists: [] as string[], pts: [] as string[], mixes: [] as string[], accs: [] as string[] };
 
     /** The module's variables, some of each kind; written first, so every function may use them. */
     private declare(): void {
@@ -579,6 +663,7 @@ class Generator {
         add(this.held.bufs, (n) => `let ${n} = new ${type}(${Math.floor(this.r() * 7)});`);
         this.arrayTypes.set(this.held.bufs[0]!, type);
         add(this.held.trios, (n) => `let ${n}: [number, number, boolean] = [${this.pick(LITERALS)}, ${this.pick(LITERALS)}, false];`);
+        if (this.several) add(this.held.mixes, (n) => `let ${n} = ${this.pick(['1', '"q"', 'null', 'true'])} as Mix;`);
         if (this.nothing) add(this.held.nils, (n) => `let ${n} = null as number | null | undefined;`);
         if (this.arrays) add(this.held.lists, (n) => `let ${n}: number[] = [1, ${this.pick(LITERALS)}];`);
         if (this.objects) add(this.held.pts, (n) => `let ${n}: Pt | null | undefined = ${this.chance(0.5) ? 'null' : '{ x: 1, y: 2, on: false }'};`);
@@ -880,13 +965,14 @@ class Generator {
         this.hasLoop = false;
         const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays: [...arrays], texts: [...texts], textWrites: [], lists: [...lists], listWrites: [],
             objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], words: [...words],
-            sets: [], maps: [], walking: [], nils: [], nilPts: [], loop: null, depth: 0 };
+            sets: [], maps: [], walking: [], nils: [], nilPts: [], mixes: [], figs: [], loop: null, depth: 0 };
         for (const b of bags) this.holdBag(sc, b);
         this.declare();
         this.fnsIn = [];
         sc.reads.push(...this.held.nums);
         sc.writes.push(...this.held.nums);
         sc.nils.push(...this.held.nils);
+        sc.mixes.push(...this.held.mixes);
         sc.lists.push(...this.held.lists);
         sc.listWrites.push(...this.held.lists);
         sc.nilPts.push(...this.held.pts);
@@ -916,7 +1002,7 @@ export function generateModule(seed: number, programs: number): { source: string
     for (let p = 0; p < programs; p++) {
         const at = Math.floor(r() * 2 ** 31);
         const g = new Generator(stream(at), stream(at ^ 0x2545f491)() < 0.35, stream(at ^ 0x6c078965)() < 0.4,
-            stream(at ^ 0x1b873593)() < 0.4 ? `M${p}_` : null);
+            stream(at ^ 0x1b873593)() < 0.4 ? `M${p}_` : null, stream(at ^ 0x5bd1e995)() < 0.4);
         const count = 1 + Math.floor(r() * 3);
         for (let k = 0; k < count; k++) {
             const f = g.fn(`f${p}_`);

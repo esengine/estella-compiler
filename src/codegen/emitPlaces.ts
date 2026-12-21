@@ -10,7 +10,7 @@ import { C_TYPE, wholeConst, type Repr as NumRepr } from '../reprs';
 import type { FieldOffsets, Leaf } from '../abi';
 import { num } from '../runtime';
 import { bindsIn, BOOL, F64, readsLocal, type ArrayElem, type BitOp, type EirType, type Expr, type Place } from '../eir';
-import { BIT_C, cField, cFn, cName, coerce, cType, decl, isRef, LOAD, MATH_C, offsetMacro } from './ctypes';
+import { nothingYet, BIT_C, cField, cFn, cName, coerce, cType, decl, isRef, LOAD, MATH_C, offsetMacro } from './ctypes';
 import { EmitterState, seq } from './emitState';
 
 export abstract class PlaceEmitter extends EmitterState {
@@ -123,7 +123,7 @@ export abstract class PlaceEmitter extends EmitterState {
         const vals = parts.map((p, k) => {
             if (!force.has(p) && ((k === parts.length - 1 && force.size === 0) || kept(p, k) || p.type.k === 'array' || p.type.k === 'struct')) return show(this.expr(p), p, k);
             const h = this.temp('h');
-            this.decls.push(isRef(p.type) ? `${cType(p.type)}${h} = NULL;` : `${decl(cType(p.type), h)} = 0;`);
+            this.decls.push(isRef(p.type) ? `${cType(p.type)}${h} = ${nothingYet(p.type)};` : `${decl(cType(p.type), h)} = 0;`);
             pre.push(`${h} = ${this.expr(p)}`);
             return show(h, p, k);
         });

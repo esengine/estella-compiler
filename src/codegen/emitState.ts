@@ -24,7 +24,7 @@ import type { FnFacts, Region } from '../facts';
 import type { Range } from '../ranges';
 import type { AbiLayout } from '../abi';
 import { BUF_THROWS, BUF_WRITES, COLL_WRITES, type ArrayElem, type BufOp, type CollOp, type EirType, type Expr, type ListOp, type Local, type Place, type Stmt, type StructDef } from '../eir';
-import { ARRAY_C, cName, cType, decl, MUTATES, refFns, zeroOf } from './ctypes';
+import { nothingYet, ARRAY_C, cName, cType, decl, MUTATES, refFns, zeroOf } from './ctypes';
 
 /** What the emitters of one translation unit share: its layout, its offsets and literals, its module's facts. */
 export interface Unit {
@@ -199,7 +199,7 @@ export abstract class EmitterState {
      */
     protected tempOwned(owned: string, type: EirType): string {
         const t = this.temp('s');
-        this.decls.push(`${cType(type)}${t} = NULL;`);
+        this.decls.push(`${cType(type)}${t} = ${nothingYet(type)};`);
         this.temps.push([t, refFns(type).made]);
         this.scopeTemps.push([t, refFns(type).made]);
         return `(${t} = ${owned})`;
@@ -232,7 +232,8 @@ export abstract class EmitterState {
     /** `o`, an object of type `t`, tested first: undefined throws (`kind` 1 a read, 2 a write of `field`). */
     protected defined(o: string, t: EirType, kind: 1 | 2, field: string): string {
         const v = this.temp('o');
-        return `({ ${cType(t)}${v} = ${o}; ${this.throwNil(v, kind, field)}${v}; })`;
+        const test = t.k === 'string' ? `if (es_str_nil(${v})) { es_throw(${v} == ES_STR_UNDEF ? ${kind} : ${kind + 2}, ${this.throwName(field)}u); goto ${this.throwTo()}; } ` : this.throwNil(v, kind, field);
+        return `({ ${cType(t)}${v} = ${o}; ${test}${v}; })`;
     }
 
     /** The test of `v`, an object's address, for nothing: it throws JS's TypeError, naming which nothing it was. */
@@ -272,7 +273,9 @@ export abstract class EmitterState {
             case 'const': case 'text': case 'str': case 'len': return true;
             case 'read': return e.place.p === 'local' && e.type.k !== 'struct';
             case 'nil': case 'state': return true;
-            case 'neg': case 'not': case 'as': case 'isnil': case 'cast': return this.stable(e.v);
+            case 'neg': case 'not': case 'as': case 'isnil': case 'cast': case 'mix': case 'pick': case 'is': return this.stable(e.v);
+            case 'absent': return true;
+            case 'mop': return e.args.every((a) => this.stable(a));
             // Thrown before what follows is evaluated, where it may be.
             case 'needs': return !this.mayBeUndefined(e.v) && this.stable(e.v);
             case 'nileq': return this.stable(e.l) && this.stable(e.r);

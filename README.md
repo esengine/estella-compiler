@@ -143,6 +143,19 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   accessors and `#private` names. An instance is one object, counted. A
   constructor may use `this` whole once every field has its value. An
   instance does not cross to JS;
+- **Unions**: objects of several types (`Circle | Box`), told apart by a field
+  (`s.kind === 'box'`, `switch`), by `in`, or by any test TypeScript narrows by;
+  and values of several kinds (`number | string | Point | null`), told apart by
+  `typeof`, `Array.isArray`, `instanceof`, `===` and truth. All the object types of
+  one union are one struct holding every field and which type it is, so a value is
+  the same object however narrowly it is typed. A value of several kinds is eight
+  bytes, a number held as itself (`runtime/any.h`). TypeScript is trusted about
+  which one a value is: where a call has since put another there, reading it as an
+  array, a string or an object throws a TypeError, and as a number is NaN. Not yet:
+  arrays of values of several kinds (`(number | string)[]`), two kinds of array in
+  one value that only their elements tell apart, `x as Box` with no test before it;
+- **`switch`**, falling through included, of numbers, strings and `typeof`;
+- **Spread in an object literal**: `{ ...o, x: 1 }`;
 - **Assignments as values**: `i++`, `x = y = 0`, `(o.f += v)`;
 - **`undefined` and `null`**: any number, boolean, string, array, object, `Set`
   or `Map` may be typed `| undefined`, `| null` or both, a field or a parameter
@@ -176,8 +189,7 @@ open, so where an operand calls a function that may write an array, an object
 or the module's state, the operands before it are held in temps first; a
 string is made only where JS makes it, never in a branch not taken.
 
-Not yet: arrays of arrays, a shape that holds itself,
-closures, classes, allocation (`new`).
+Not yet: arrays of arrays.
 
 What the range analysis proves (`src/facts.ts`) the C uses first, and how each
 number is computed is one decision (`src/reprs.ts`): a bitwise result is an
@@ -293,6 +305,7 @@ pnpm typecheck
 - `closures.test.ts`, `cycles.test.ts` — functions as values, and values that hold each other with nothing left alive, the three ways;
 - `tuples.test.ts`, `bufs.test.ts` — tuples and patterns, and typed arrays held by reference, the three ways;
 - `classes.test.ts` — module variables and classes through a sequence of calls, the three ways;
+- `unions.test.ts` — unions, `switch` and spreads, the three ways;
 - `nil.test.ts` — undefined and null in every kind of value, the three ways;
 - `words.test.ts` — `string[]`, the three ways with undefined joined, compared, searched for and its methods throwing;
 - `objects.test.ts` — arrays of objects and objects holding arrays, the three ways with each call's objects and arrays numbered where first seen (so an alias and a copy differ), throws compared, no object left alive (one let go is kept and marked dead, so a count one short shows), and the refusals;

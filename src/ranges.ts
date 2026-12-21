@@ -442,6 +442,11 @@ export function analyzeRanges(
                 return NONE;
             case 'view': return NONE;
             case 'cast': return a[0]!;
+            // What it holds of nothing is its own to say, and goes with it.
+            case 'mix': return i.type.nil ? { ...NONE, undef: a[0]!.undef, nul: a[0]!.nul === true } : NONE;
+            // Of another type than it was said to be, it is nothing.
+            case 'pick': return i.type.k === 'f64' ? TOP : { ...NONE, undef: i.type.k !== 'bool' };
+            case 'is': case 'mop': case 'absent': return NONE;
             case 'bop': {
                 if (i.fn === 'length') return { ...NONE, lo: 0, hi: 4294967295 };
                 const elem = (f.values[i.args[0]!]?.type as { elem?: ArrayElem } | undefined)?.elem;
@@ -455,7 +460,7 @@ export function analyzeRanges(
             case 'field': return i.type.k === 'f64' ? { ...TOP, undef: fieldsUndef } : NONE;
             // A field of an object kept in arrays is a number or a boolean: undefined is never stored in one (undefinedList).
             // An object in a field may be one an array did not have: a field is not followed from where it was set.
-            case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : i.fn === 'get' && i.type.k === 'string' ? { ...NONE, undef: strings.has(`${(f.values[i.args[0]!]!.type as { name: string }).name}.${i.field}`) }
+            case 'oop': return i.fn === 'get' && i.type.k === 'f64' ? TOP : i.fn === 'get' && i.lacks && i.type.k !== 'bool' ? { ...NONE, undef: true } : i.fn === 'get' && i.type.k === 'string' ? { ...NONE, undef: strings.has(`${(f.values[i.args[0]!]!.type as { name: string }).name}.${i.field}`) }
                 : i.fn === 'get' && i.type.k === 'obj' ? { ...NONE, undef: true } : NONE;
             case 'store': case 'setField': return NONE;
             // The receiver, once read without throwing: whatever it is, it is not undefined.
@@ -758,6 +763,7 @@ export function mistakenPlain(f: SsaFn, r: Ranges): string | null {
                     return 'reads an array, a Set or a Map that may be undefined or null where it is read';
                 }
                 break;
+            case 'mix': if (number(v(0)) && gone(r.of(inst.args[0]!))) return 'holds a value that may be undefined, though its type says not, among those of other types'; break;
             case 'isnil': if (number(v(0)) && gone(r.of(inst.args[0]!))) return 'asks whether a value is undefined that may be, though its type says not'; break;
             case 'nileq': if (inst.args.some((a, k) => number(v(k)) && gone(r.of(a)))) return 'compares a value that may be undefined, though its type says not'; break;
             // A key or an index made from null is 0 here and "null" in JS.

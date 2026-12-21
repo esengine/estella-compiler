@@ -10,7 +10,7 @@
  *          read (JS's undefined), which only an observer looks at.
  */
 import { listOpRaw, START, textOp, type FnArg, type FnObject, type SsaFn, type SsaInst } from '../src/index';
-import { bufOp, collOp, EirColl } from '../src/interp';
+import { bufOp, isKind, mixOp, collOp, EirColl } from '../src/interp';
 
 type Value = number | boolean | FnObject | ArrayLike<number> | undefined;
 
@@ -127,6 +127,10 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                     set(inst, { value: bufOp(inst.fn, args, inst.type) as Value, undef: miss });
                     break;
                 }
+                case 'mix': case 'pick': set(inst, get(a[0]!)); break;
+                case 'is': set(inst, { value: isKind(get(a[0]!).value, inst.kinds), undef: false }); break;
+                case 'mop': set(inst, { value: mixOp(inst.fn, a.map((x) => get(x).value)) as Value, undef: false }); break;
+                case 'absent': set(inst, { value: undefined, undef: true }); break;
                 case 'cast': case 'view': set(inst, get(a[0]!)); break;
                 case 'cop': {
                     const args = a.map((x) => get(x).value as unknown);

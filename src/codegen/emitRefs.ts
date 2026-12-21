@@ -4,10 +4,15 @@
  * @file    codegen/emitRefs.ts
  * @brief   Strings, arrays and objects: each borrowed for the statement, or owned by what receives it.
  */
-import { BOOL, F64, STR_RECEIVER_OPS, type ArrayElem, type Expr, type Local } from '../eir';
+import { mixKind, withNil, BOOL, F64, STR_RECEIVER_OPS, type MixKind, type ArrayElem, type Expr, type Local } from '../eir';
 import { STATE_C, cField, cName, collC, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
 import { seq } from './emitState';
 import { PlaceEmitter } from './emitPlaces';
+
+/** What the runtime calls each kind of value among several (any.h). */
+const MIX_TAG: Readonly<Record<MixKind, string>> = {
+    num: 'ES_ANY_T_NUM', bool: 'ES_ANY_T_BOOL', str: 'ES_ANY_T_STR', list: 'ES_ANY_T_LIST', olist: 'ES_ANY_T_OLIST', slist: 'ES_ANY_T_SLIST', obj: 'ES_ANY_T_OBJ', buf: 'ES_ANY_T_BUF',
+};
 
 /** Each element type's number in the runtime (buf.h). */
 const BUF_KIND: Readonly<Record<ArrayElem, number>> = { f64: 0, f32: 1, i32: 2, u32: 3, i16: 4, u16: 5, i8: 6, u8: 7, u8c: 8 };
@@ -25,6 +30,8 @@ export abstract class RefEmitter extends PlaceEmitter {
         if (e.e === 'as') return this.borrowed(e.v);
         if (e.e === 'needs') return this.needed(e, this.borrowed(e.v));
         if (e.e === 'cast') return `((${cType(e.type)})${this.borrowed(e.v)})`;
+        if (e.e === 'pick') return this.picked(e, this.borrowed(e.v));
+        if (e.e === 'mix') return this.mixed(e, isRef(e.v.type) ? this.borrowed(e.v) : this.expr(e.v));
         if (e.e === 'lop' && (e.op === 'get' || e.op === 'at')) return `((${cType(e.type)})${this.listValue(e)})`;
         if (e.e === 'oop' && e.op === 'get') return this.objValue(e);
         if (e.e === 'cop' && (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt')) return `((${cType(e.type)})${this.collValue(e)})`;
@@ -38,6 +45,9 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'nil': return this.nothing(e);
             case 'as': return this.strBorrow(e.v);
             case 'cast': return `((${cType(e.type)})${this.strBorrow(e.v)})`;
+            case 'pick': return this.picked(e, this.strBorrow(e.v));
+            case 'mix': return this.mixed(e, this.expr(e.v));
+            case 'absent': return this.nothing({ e: 'nil', which: 1, type: e.type });
             case 'state': return `(&${STATE_C})`;
             case 'needs': return this.needed(e, this.strBorrow(e.v));
             case 'bind': return this.bound(e, () => this.strBorrow(e.body));
@@ -57,6 +67,10 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'nil': return this.nothing(e);
             case 'as': return this.strOwned(e.v);
             case 'cast': return `((${cType(e.type)})${this.strOwned(e.v)})`;
+            case 'pick': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
+            case 'mix': return isRef(e.v.type) ? this.mixed(e, this.strOwned(e.v)) : this.mixed(e, this.expr(e.v));
+            case 'absent': return this.nothing({ e: 'nil', which: 1, type: e.type });
+            case 'mop': return this.mixText(e);
             case 'state': return `${refFns(e.type).retain}(&${STATE_C})`;
             case 'needs': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'bind': return this.bound(e, () => this.strOwned(e.body));
@@ -94,6 +108,44 @@ export abstract class RefEmitter extends PlaceEmitter {
         throw new Error(`codegen: ${e.e} does not make a string`);
     }
 
+    /** `v`, the C of what `e` says to be one of several types, as that. */
+    private mixed(e: Expr & { e: 'mix' }, v: string): string {
+        const t = e.v.type;
+        switch (t.k) {
+            case 'mix': return v;
+            case 'f64': return t.nil ? `es_any_nilnum(${v})` : `es_any_num(${v})`;
+            case 'bool': return `es_any_bool(${v})`;
+            case 'string': return `es_any_str(${v})`;
+            default: return `es_any_ref(${MIX_TAG[mixKind(withNil(t, 0))!]}, ${v})`;
+        }
+    }
+
+    /** `v`, the C of one of several types, as the one `e` says it is. */
+    protected picked(e: Expr & { e: 'pick' }, v: string): string {
+        switch (e.type.k) {
+            case 'f64': return `es_any_as_num(${v})`;
+            case 'bool': return `es_any_as_bool(${v})`;
+            case 'string': return `es_any_as_str(${v})`;
+            default: return `((${cType(e.type)})es_any_as_ref(${v}, ${MIX_TAG[mixKind(withNil(e.type, 0))!]}))`;
+        }
+    }
+
+    protected kindOf(e: Expr & { e: 'is' }): string {
+        const k = this.temp('k');
+        this.decls.push(`es_any ${k} = 0;`);
+        const is = e.kinds.map((x) => (x === 'num' ? `ES_ANY_IS_NUM(${k})` : `ES_ANY_TAG(${k}) == ${MIX_TAG[x]}`));
+        return `(${k} = ${this.borrowed(e.v)}, ${is.length > 0 ? is.join(' || ') : '0'})`;
+    }
+
+    protected mixValue(e: Expr & { e: 'mop' }): string {
+        const { pre, vals } = this.ordered(e.args, (c) => c, true);
+        return seq(pre, `es_any_${e.op}(${vals.join(', ')})`);
+    }
+
+    private mixText(e: Expr & { e: 'mop' }): string {
+        return `es_any_text(${this.borrowed(e.args[0]!)})`;
+    }
+
     /** `v`, what `e` reads, thrown for where it is nothing, unless the analysis knows it is something. */
     protected needed(e: Expr & { e: 'needs' }, v: string): string {
         return this.mayBeUndefined(e.v) ? this.defined(v, e.type, e.write ? 2 : 1, e.name) : v;
@@ -106,6 +158,7 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'f64': return undef ? 'ES_NUM_UNDEF' : 'ES_NUM_NULL';
             case 'bool': return undef ? '2' : '3';
             case 'string': return undef ? 'ES_STR_UNDEF' : 'ES_STR_NULL';
+            case 'mix': return undef ? 'ES_ANY_UNDEF' : 'ES_ANY_NULL';
             default: return `((${cType(e.type)})(uintptr_t)${undef ? 'ES_NIL_MAX' : 'ES_NIL_NULL'})`;
         }
     }
@@ -128,6 +181,7 @@ export abstract class RefEmitter extends PlaceEmitter {
         if (this.view && !this.mayBeUndefined(e.v)) return `((void)${v}, 0)`;
         if (t.k === 'f64') return `es_num_nil(${v}, ${e.which})`;
         if (t.k === 'bool') return `es_bool_nil(${v}, ${e.which})`;
+        if (t.k === 'mix') return `es_any_nil(${v}, ${e.which})`;
         const s = this.temp('q');
         this.decls.push(`${cType(t)}${s} = NULL;`);
         const is = t.k === 'string' ? { 1: `${s} == ES_STR_UNDEF`, 2: `${s} == ES_STR_NULL`, 3: `es_str_nil(${s})` }[e.which]

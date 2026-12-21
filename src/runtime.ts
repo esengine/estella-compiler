@@ -154,6 +154,9 @@ export function collectionRuntime(key: CollKey, value: CollVal | null): string {
     ].join('\n');
 }
 
+/** Values of one of several types, `has` the kinds held by reference the module has. */
+export const anyRuntime = (has: readonly string[]): string => `${has.map((k) => `#define ES_ANY_HAS_${k} 1\n`).join('')}${RUNTIME['any.h']}`;
+
 /** Typed arrays held by reference, and what fills one from an array of numbers where the module has those. */
 export const bufRuntime = (lists: boolean): string => RUNTIME['buf.h'] + (lists ? RUNTIME['buf_list.h'] : '');
 export const BUF_EXPORTS = RUNTIME['buf_exports.h'];

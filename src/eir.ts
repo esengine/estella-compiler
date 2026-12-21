@@ -83,6 +83,11 @@ export type EirType = (
      * these is read and written through a `view` of it, which is an `array` too.
      */
     | { readonly k: 'buf'; readonly elem: ArrayElem }
+    /**
+     * A value of one of several types (`string | number`), which says which it is: `of` at least two, each held another
+     * way. Undefined and null are said by `nil`, as of any type.
+     */
+    | { readonly k: 'mix'; readonly of: readonly EirType[] }
     /** A JS `Map` of number or string keys to numbers, strings or objects held by reference. */
     | { readonly k: 'map'; readonly key: EirType; readonly value: EirType }
     /**
@@ -127,6 +132,48 @@ export function usesState(body: unknown): boolean {
     return JSON.stringify(body).includes('"e":"state"');
 }
 
+/** How a value of type `t` says what it is among others: a kind of its own, or null for one that has none. */
+export type MixKind = 'num' | 'bool' | 'str' | 'list' | 'olist' | 'slist' | 'obj' | 'buf';
+export function mixKind(t: EirType): MixKind | null {
+    switch (t.k) {
+        case 'f64': return 'num';
+        case 'bool': return 'bool';
+        case 'string': return 'str';
+        case 'list': return t.elem.k === 'obj' ? 'olist' : t.elem.k === 'string' ? 'slist' : t.elem.k === 'f64' ? 'list' : null;
+        case 'obj': return 'obj';
+        case 'buf': return 'buf';
+        default: return null;
+    }
+}
+const MIX_ORDER: readonly MixKind[] = ['num', 'bool', 'str', 'list', 'olist', 'slist', 'obj', 'buf'];
+
+/** One type for a value of any of `types`, or null where two of them could not be told apart. */
+export function mixOf(types: readonly EirType[]): EirType | null {
+    let nil = 0;
+    const kinds = new Map<MixKind, EirType>();
+    for (const x of types.flatMap((t) => (t.k === 'mix' ? t.of.map((u) => withNil(u, t.nil ?? 0)) : [t]))) {
+        nil |= x.nil ?? 0;
+        const t = withNil(x, 0);
+        const kind = mixKind(t);
+        if (!kind) return null;
+        const was = kinds.get(kind);
+        if (was && !sameType(was, t)) return null;
+        kinds.set(kind, t);
+    }
+    const of = MIX_ORDER.flatMap((k) => (kinds.has(k) ? [kinds.get(k)!] : []));
+    return of.length === 0 ? null : withNil(of.length === 1 ? of[0]! : { k: 'mix', of }, nil);
+}
+
+/** The field of a family's shape that says which of its types an object is. */
+export const KIND = '%kind';
+
+export interface FamilyMember {
+    readonly fields: readonly string[];
+    readonly optional: readonly string[];
+    /** The fields whose type is one value: what tells the types apart. */
+    readonly tags: Readonly<Record<string, string | number | boolean>>;
+}
+
 /** What a call of a function held as a value goes through, before the name of its shape. */
 export const CALL = '%call ';
 
@@ -152,6 +199,12 @@ export interface StructDef {
     readonly fn?: { readonly params: readonly EirType[]; readonly ret: EirType; readonly envs: readonly FnEnv[] };
     /** Made for the module's own ends, and no type of the program's: a function's environment, a shared local. */
     readonly own?: boolean;
+    /**
+     * Of several object types some union names (`Circle | Box`): all one shape, with every field any has, so an object
+     * is of a type and of its union without being changed, and `x.kind` is one read. `KIND`, the first field, is which
+     * of these it was made as: the fields it has, and what TypeScript says some of them are.
+     */
+    readonly family?: readonly FamilyMember[];
     /** Of a tuple: an array to JS, its fields its elements, `0`, `1`, ... */
     readonly tuple?: boolean;
     /** Of a class: only its constructor makes one, and one handed to JS would lack its methods. */
@@ -183,7 +236,7 @@ export const NUMBERS: EirType = { k: 'list', elem: { k: 'f64' } };
  * so a kind added here is owned, let go of and kept off threads everywhere at once.
  */
 export function isRef(t: EirType): boolean {
-    return t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map' || t.k === 'buf';
+    return t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map' || t.k === 'buf' || t.k === 'mix';
 }
 
 /** The shapes held by reference an object of which may come to hold itself, through whatever it holds. */
@@ -221,6 +274,7 @@ export function cyclicShapes(structs: ReadonlyMap<string, StructDef>): Set<strin
 export function heldBy(t: EirType, structs: ReadonlyMap<string, StructDef>): readonly EirType[] {
     switch (t.k) {
         case 'list': return [t.elem];
+        case 'mix': return t.of;
         case 'set': return [t.key];
         case 'map': return [t.key, t.value];
         case 'obj': {
@@ -237,6 +291,7 @@ export function sameType(a: EirType, b: EirType): boolean {
     if ((a.k === 'struct' || a.k === 'obj') && (b.k === 'struct' || b.k === 'obj')) return a.name === b.name;
     if ((a.k === 'array' && b.k === 'array') || (a.k === 'buf' && b.k === 'buf')) return a.elem === b.elem;
     if (a.k === 'list' && b.k === 'list') return sameType(a.elem, b.elem);
+    if (a.k === 'mix' && b.k === 'mix') return a.of.length === b.of.length && a.of.every((t, i) => sameType(t, b.of[i]!));
     if (a.k === 'set' && b.k === 'set') return sameType(a.key, b.key);
     if (a.k === 'map' && b.k === 'map') return sameType(a.key, b.key) && sameType(a.value, b.value);
     return true;
@@ -482,6 +537,16 @@ export type Expr =
     | { readonly e: 'as'; readonly v: Expr; readonly type: EirType }
     /** `v`, an object, as one of another shape: a function value as its environment, and back. */
     | { readonly e: 'cast'; readonly v: Expr; readonly type: EirType }
+    /** `v` as one of several types: a value of one of them said to be it, or one of fewer of them. */
+    | { readonly e: 'mix'; readonly v: Expr; readonly type: EirType }
+    /** `v`, one of several types, as the one it is known to be. */
+    | { readonly e: 'pick'; readonly v: Expr; readonly type: EirType }
+    /** Whether `v`, one of several types, is of one of `kinds`. */
+    | { readonly e: 'is'; readonly kinds: readonly MixKind[]; readonly v: Expr; readonly type: EirType }
+    /** (mix, mix) -> boolean `===`; (mix) -> boolean, whether it is true; (mix) -> string, of one that is no object. */
+    | { readonly e: 'mop'; readonly op: 'eq' | 'truth' | 'text'; readonly args: readonly Expr[]; readonly type: EirType }
+    /** A field an object of its kind does not have (`StructDef.family`): never read where TypeScript is right, and undefined where it is not. */
+    | { readonly e: 'absent'; readonly type: EirType }
     /** Whether `v` is undefined (1), null (2) or either (3). */
     | { readonly e: 'isnil'; readonly which: Nil; readonly v: Expr; readonly type: EirType }
     /** `l === r` of two numbers or two booleans, either of which may be nothing: each nil is itself only. */
@@ -501,7 +566,8 @@ export type Expr =
     /** A Set's or a Map's operation; the collection is the first argument but for `make`. */
     | { readonly e: 'cop'; readonly op: CollOp; readonly args: readonly Expr[]; readonly type: EirType }
     /** `field` is the one `get` reads and `set` writes; `same` has none. */
-    | { readonly e: 'oop'; readonly op: ObjOp; readonly args: readonly Expr[]; readonly field: string; readonly type: EirType };
+    /** `lacks`: read of one of several types that not all have the field, for what a test said of it. */
+    | { readonly e: 'oop'; readonly op: ObjOp; readonly args: readonly Expr[]; readonly field: string; readonly lacks?: boolean; readonly type: EirType };
 
 export type CallTarget =
     /** Only the Math operations ECMAScript specifies exactly. */
@@ -721,6 +787,7 @@ export function typeName(t: EirType): string {
         case 'channel': return `channel<${t.name}>`;
         case 'array': return `array<${t.elem}>`;
         case 'buf': return CTOR_OF[t.elem];
+        case 'mix': return `(${t.of.map(typeName).join(' | ')})`;
         case 'struct': return `struct<${t.name}>`;
         case 'string': return 'string';
         case 'list': return `${typeName(t.elem)}[]`;
@@ -758,7 +825,11 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'nil': return e.which === 1 ? 'undefined' : 'null';
         case 'state': return 'module';
         case 'seq': return `(${exprText(e.first, locals)}, ${exprText(e.body, locals)})`;
-        case 'cast': return exprText(e.v, locals);
+        case 'cast': case 'mix': return exprText(e.v, locals);
+        case 'pick': return `(${exprText(e.v, locals)} as ${typeName(e.type)})`;
+        case 'is': return `(${exprText(e.v, locals)} is ${e.kinds.join('|')})`;
+        case 'mop': return `mix.${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
+        case 'absent': return 'absent';
         case 'needs': return `${exprText(e.v, locals)}!`;
         case 'as': return `(${exprText(e.v, locals)} as ${typeName(e.type)})`;
         case 'isnil': return `isnil${e.which}(${exprText(e.v, locals)})`;
@@ -865,14 +936,14 @@ export function eachExpr(e: Expr, visit: (x: Expr) => void): void {
 export function partsOf(e: Expr): readonly Expr[] {
     switch (e.e) {
         case 'bin': case 'logic': case 'nileq': return [e.l, e.r];
-        case 'neg': case 'not': case 'as': case 'isnil': case 'needs': case 'view': case 'cast': return [e.v];
+        case 'neg': case 'not': case 'as': case 'isnil': case 'needs': case 'view': case 'cast': case 'mix': case 'pick': case 'is': return [e.v];
         case 'bind': return [e.v, e.body];
         case 'seq': return [e.first, e.body];
         case 'select': return [e.cond, e.then, e.otherwise];
         case 'index': return [e.index];
         case 'object': return e.fields.map(([, v]) => v);
-        case 'call': case 'strop': case 'lop': case 'cop': case 'oop': case 'bop': return e.args;
-        case 'const': case 'str': case 'read': case 'len': case 'text': case 'svc': case 'nil': case 'state': return [];
+        case 'call': case 'strop': case 'lop': case 'cop': case 'oop': case 'bop': case 'mop': return e.args;
+        case 'const': case 'str': case 'read': case 'len': case 'text': case 'svc': case 'nil': case 'state': case 'absent': return [];
     }
 }
 

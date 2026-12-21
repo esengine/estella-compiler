@@ -222,6 +222,30 @@ describe('build', () => {
         const heldNative = bufNative as unknown as Record<string, (...a: unknown[]) => unknown>;
         expect(held['put']!(parts.subarray(1, 5), new Float64Array([1, 2]), 1)).toEqual(heldNative['put']!(new Float32Array(4), new Float64Array([1, 2]), 1));
         expect(() => held['put']!(parts, new Float64Array(9), 0)).toThrow(RangeError);
+        // One of several types crosses as what it is; an object of a union as the type it is of, with that one's fields.
+        const unionFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/unions.ts');
+        const unionOut = mkdtempSync(join(tmpdir(), 'estella-build-unions-'));
+        const unionReport = build({ files: [unionFile], out: unionOut, target: 'wasm' });
+        const unionLowered = lowerModule([unionFile]);
+        const unions = (await import(pathToFileURL(join(unionOut, 'unions.js')).href)) as Native;
+        const unionNative = (await import(pathToFileURL(unionFile).href)) as Native;
+        expect(unionReport.kept.map((k) => k.name)).toEqual([]);
+        const uc = codec(unionLowered, { calls: 60, seed: 14 });
+        const unionWrong: string[] = [];
+        for (const name of unionLowered.exports) {
+            const f = unionLowered.fns.get(name)!;
+            for (const args of uc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args), b = copyArgs(args);
+                const want = uc.decode(answerOf(() => unionNative[name]!(...a)), a, f);
+                const got = uc.decode(answerOf(() => unions[name]!(...b)), b, f);
+                if (got !== want) unionWrong.push(`${name}(${uc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(unionWrong.slice(0, 5)).toEqual([]);
+        const several = unions as unknown as Record<string, (...a: unknown[]) => unknown>;
+        expect(several['answered']!({ kind: 'circle', r: 4 })).toEqual({ kind: 'box', w: 4, h: 1, tags: [] });
+        const own2 = { kind: 'box', w: 1, h: 1, tags: ['x'] };
+        expect(several['answered']!(own2)).toBe(own2);
         // A module's variables and classes, call after call, each seeing what the ones before it left.
         const classFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/classes.ts');
         const classOut = mkdtempSync(join(tmpdir(), 'estella-build-classes-'));
