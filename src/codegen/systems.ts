@@ -146,7 +146,7 @@ export function emitC(
     const literals = new Map<string, string>();
     const unit: Unit = {
         layout, offsets, literals, structDefs: module.structs ?? new Map(), pure: effects.pure, throwers: effects.throws,
-        undefStrings: parts.nilStrings, throwNames: new Map(),
+        undefStrings: parts.nilStrings, throwNames: new Map(), catches: false,
     };
     const helpers: string[] = [];
     for (const name of called) {

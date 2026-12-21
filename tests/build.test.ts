@@ -294,6 +294,31 @@ describe('build', () => {
         expect(rows).toEqual([[1, 1], [1, 1], [1]]);
         expect(rows[0]).toBe(row);
         expect(rows[1]).toBe(row);
+        // What the module throws of its own reaches JS as what it is.
+        const errorsFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/errors.ts');
+        const errorsOut = mkdtempSync(join(tmpdir(), 'estella-build-errors-'));
+        const errorsReport = build({ files: [errorsFile], out: errorsOut, target: 'wasm' });
+        const errorsLowered = lowerModule([errorsFile]);
+        const errors = (await import(pathToFileURL(join(errorsOut, 'errors.js')).href)) as Native;
+        const errorsNative = (await import(pathToFileURL(errorsFile).href)) as Native;
+        expect(errorsReport.kept.map((k) => k.name)).toEqual([]);
+        const errc = codec(errorsLowered, { calls: 60, seed: 17 });
+        const errorsWrong: string[] = [];
+        for (const name of errorsLowered.exports) {
+            const f = errorsLowered.fns.get(name)!;
+            for (const args of errc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args), b = copyArgs(args);
+                const want = errc.decode(answerOf(() => errorsNative[name]!(...a)), a, f);
+                const got = errc.decode(answerOf(() => errors[name]!(...b)), b, f);
+                if (got !== want) errorsWrong.push(`${name}(${errc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(errorsWrong.slice(0, 5)).toEqual([]);
+        const throwing = (n: number): unknown => { try { return (errors as unknown as Record<string, (n: number) => unknown>)['plain']!(n); } catch (e) { return e; } };
+        expect(throwing(-3)).toBeInstanceOf(RangeError);
+        expect((throwing(-3) as Error).message).toBe('negative: -3');
+        expect([throwing(200), throwing(7), throwing(4)]).toEqual(['too big', 7, 3]);
+        expect(() => (errors as unknown as Record<string, (n: number) => unknown>)['custom']!(5)).toThrow(expect.objectContaining({ name: 'Coded', message: 'code 5' }));
         // A module's variables and classes, call after call, each seeing what the ones before it left.
         const classFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/classes.ts');
         const classOut = mkdtempSync(join(tmpdir(), 'estella-build-classes-'));

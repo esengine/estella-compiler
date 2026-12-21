@@ -45,6 +45,14 @@ export type SsaOp =
     /** args[0]'s elements, as an array a load and a store take. */
     | { readonly op: 'view'; readonly args: readonly ValueId[] }
     | { readonly op: 'mix' | 'pick' | 'absent'; readonly args: readonly ValueId[] }
+    /**
+     * Whether something from here to the next of these throws, for a `try` to take: a branch on it goes to the
+     * handler, with every local as it is here. `scope` 0 where nothing takes a throw.
+     */
+    | { readonly op: 'raised'; readonly scope: number; readonly args: readonly ValueId[] }
+    /** What the handler is given. */
+    | { readonly op: 'caught'; readonly args: readonly ValueId[] }
+    | { readonly op: 'raise'; readonly args: readonly ValueId[] }
     | { readonly op: 'is'; readonly kinds: readonly MixKind[]; readonly args: readonly ValueId[] }
     | { readonly op: 'mop'; readonly fn: 'eq' | 'truth' | 'text'; readonly args: readonly ValueId[] }
     | { readonly op: 'cast'; readonly args: readonly ValueId[] }
@@ -122,6 +130,9 @@ class Builder {
     /** Innermost last: where `break` and `continue` go. */
     private readonly loops: { header: number; exit: number }[] = [];
     private cur: number;
+    /** The handlers of the tries being built, innermost last; and past the end of each block a `leave` names. */
+    private readonly handlers: number[] = [];
+    private readonly ends = new Map<number, number>();
 
     constructor(private readonly fn: EirFn) {
         for (const l of [...fn.params, ...fn.locals]) this.types.set(l.id, l.type);
@@ -172,6 +183,23 @@ class Builder {
         let m = this.defs.get(v);
         if (!m) this.defs.set(v, (m = new Map()));
         m.set(b, value);
+    }
+
+    /** `v` given `value` by the program: from here on a throw finds it so. */
+    private assign(v: number, value: ValueId): void {
+        this.write(v, this.cur, value);
+        if (this.handlers.length > 0) this.point();
+    }
+
+    /** Where a throw may happen from here on: an edge to the handler from a block that ends here. */
+    private point(): void {
+        const handler = this.handlers[this.handlers.length - 1];
+        const cond = this.emit({ op: 'raised', scope: this.handlers.length, args: [] }, BOOL);
+        if (handler === undefined) return;
+        const next = this.block();
+        this.end({ k: 'branch', cond, then: handler, otherwise: next });
+        this.seal(next);
+        this.enter(next);
     }
 
     private read(v: number, b: number): ValueId {
@@ -341,7 +369,7 @@ class Builder {
             }
             case 'bind': {
                 const v = this.held(e.id, this.expr(e.v));
-                this.write(e.id, this.cur, v);
+                this.assign(e.id, v);
                 return this.expr(e.body);
             }
             case 'oop': {
@@ -469,12 +497,12 @@ class Builder {
             // The value first: evaluating it may move on to another block.
             case 'let': {
                 const v = this.held(s.id, this.expr(s.value));
-                if (this.values[v]!.type.k === 'array') this.arrays.set(s.id, v); this.settle(); this.write(s.id, this.cur, v); note(this.writeValues, s, v); break; }
+                if (this.values[v]!.type.k === 'array') this.arrays.set(s.id, v); this.settle(); this.assign(s.id, v); note(this.writeValues, s, v); break; }
             case 'assign':
                 if (s.target.p === 'local') {
                     const v = this.held(s.target.id, this.expr(s.value));
                     this.settle();
-                    this.write(s.target.id, this.cur, v);
+                    this.assign(s.target.id, v);
                     note(this.writeValues, s, v);
                 } else {
                     const base = this.place(s.target.base);
@@ -539,6 +567,49 @@ class Builder {
                 this.enter(exit);
                 break;
             }
+            case 'throw': {
+                const v = this.expr(s.value);
+                this.emit({ op: 'raise', args: [v] }, { k: 'void' });
+                const handler = this.handlers[this.handlers.length - 1];
+                this.end(handler === undefined ? { k: 'return', value: null } : { k: 'jump', to: handler });
+                this.afterExit();
+                break;
+            }
+            case 'try': {
+                const handler = this.block();
+                const after = this.block();
+                this.handlers.push(handler);
+                this.point();
+                this.stmts(s.body);
+                this.handlers.pop();
+                this.end({ k: 'jump', to: after });
+                this.seal(handler);
+                this.enter(handler);
+                const v = this.emit({ op: 'caught', args: [] }, this.types.get(s.caught ?? -1) ?? F64);
+                if (s.caught !== null) this.write(s.caught, this.cur, this.held(s.caught, v));
+                this.point();
+                this.stmts(s.handler);
+                this.end({ k: 'jump', to: after });
+                this.seal(after);
+                this.enter(after);
+                this.point();
+                break;
+            }
+            case 'block': {
+                const after = this.block();
+                this.ends.set(s.id, after);
+                this.stmts(s.body);
+                this.end({ k: 'jump', to: after });
+                this.seal(after);
+                this.enter(after);
+                // Out of a try inside it, too.
+                this.point();
+                break;
+            }
+            case 'leave':
+                this.end({ k: 'jump', to: this.ends.get(s.block)! });
+                this.afterExit();
+                break;
             case 'random': case 'emit': case 'rowLoop':
                 throw new Error(`ssa: '${s.s}' is not in the language layer`);
         }

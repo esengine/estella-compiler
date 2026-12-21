@@ -13,7 +13,7 @@
  *          accesses skip the per-access test; when it fails, the loop as
  *          written runs. Both give the same numbers.
  */
-import { bindsIn, exprsOf, partsOf, type Expr, type Place, type Stmt } from './eir';
+import { bodiesOf, bindsIn, exprsOf, partsOf, type Expr, type Place, type Stmt } from './eir';
 
 /** What a counted loop's entry test needs, and which accesses it frees. */
 export interface CountedLoop {
@@ -61,7 +61,7 @@ function onlySteps(list: readonly Stmt[], v: number, top: boolean, nested: boole
             return (top && k === list.length - 1) || list[k + 1]?.s === 'continue';
         }
         if (s.s === 'let' || s.s === 'random') return s.id !== v;
-        if (s.s === 'if') return onlySteps(s.then, v, false, nested) && onlySteps(s.otherwise, v, false, nested);
+        if (s.s === 'if' || s.s === 'try' || s.s === 'block') return (s.s !== 'try' || s.caught !== v) && bodiesOf(s).every((b) => onlySteps(b, v, false, nested));
         if (s.s === 'while' || s.s === 'rowLoop') return onlySteps(s.body, v, false, true);
         return true;
     });
@@ -73,8 +73,10 @@ export function written(list: readonly Stmt[], out = new Set<number>()): Set<num
         for (const e of exprsOf(s)) for (const b of bindsIn(e)) out.add(b.id);
         if (s.s === 'assign' && s.target.p === 'local') out.add(s.target.id);
         else if (s.s === 'let' || s.s === 'random') out.add(s.id);
-        else if (s.s === 'if') { written(s.then, out); written(s.otherwise, out); }
-        else if (s.s === 'while') written(s.body, out);
+        else if (s.s === 'if' || s.s === 'while' || s.s === 'try' || s.s === 'block') {
+            for (const b of bodiesOf(s)) written(b, out);
+            if (s.s === 'try' && s.caught !== null) out.add(s.caught);
+        }
         else if (s.s === 'rowLoop') {
             written(s.body, out);
             if (s.entity !== null) out.add(s.entity);
@@ -130,6 +132,8 @@ function uses(list: readonly Stmt[], v: number, ignore: (index: Expr) => boolean
                 case 'emit': s.args.forEach(expr); break;
                 case 'if': expr(s.cond); stmts(s.then); stmts(s.otherwise); break;
                 case 'while': expr(s.cond); stmts(s.body); break;
+                case 'throw': expr(s.value); break;
+                case 'try': case 'block': bodiesOf(s).forEach(stmts); break;
                 case 'rowLoop': stmts(s.body); break;
                 default: break;
             }

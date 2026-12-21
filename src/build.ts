@@ -85,7 +85,7 @@ function crossable(f: EirFn, structs: ReadonlyMap<string, StructDef>): boolean {
             case 'mix': return t.of.every((x) => value(x, seen));
             case 'obj': {
                 const def = structs.get(t.name)!;
-                return !def.cls && !def.fn && (seen.includes(t.name) || def.fields.every(([, ft]) => value(ft, [...seen, t.name])));
+                return !def.cls && !def.error && !def.fn && (seen.includes(t.name) || def.fields.every(([, ft]) => value(ft, [...seen, t.name])));
             }
             default: return false;
         }
@@ -174,7 +174,7 @@ function writeJs(files: readonly string[], out: string, written: string[]): stri
 /** Whether `t` is an array of boxed elements. */
 const anyList = (t: EirType): boolean => t.k === 'list' && !nativeElem(t.elem);
 
-function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean, stateful: ReadonlySet<string>): string {
+function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean, throwsValues: boolean, stateful: ReadonlySet<string>): string {
     const boxed = [...structs.values()].filter((d) => d.boxed);
     const shapeOf = (t: EirType): string | null => {
         const o = t.k === 'obj' ? t : t.k === 'list' && t.elem.k === 'obj' ? t.elem : null;
@@ -185,7 +185,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
     const shapeCrosses = (name: string, seen: readonly string[] = []): boolean => {
         const d = structs.get(name)!;
         const may = (t: EirType): boolean => (t.k === 'obj' ? seen.includes(t.name) || shapeCrosses(t.name, [...seen, name]) : heldBy(t, structs).every(may));
-        return !d.cls && !d.fn && !d.own && d.fields.every(([, t]) => may(t));
+        return !d.cls && !d.error && !d.fn && !d.own && d.fields.every(([, t]) => may(t));
     };
     const boxedKind = (t: EirType): unknown => (t.k === 'mix' ? fieldKind(t) : { m: [fieldKind(t)] });
     const fieldKind = (t: EirType): unknown => (t.k === 'list' && !nativeElem(t.elem) ? { A: boxedKind(t.elem), nil: t.elem.nil ?? 0 }
@@ -259,7 +259,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
                     : f.ret.k === 'list' ? (holding ? '__estella_nlist_out(r, holding)' : '__estella_list_out(r, held)')
                         : f.ret.k === 'obj' ? `(holding.owned.push(r >>> 0), __estella_obj_of(r >>> 0, ${retShape}, holding))` : 'r';
         const body = throws
-            ? ['const r = ' + call + ';', 'thrown = __estella_wasm.es_take_thrown();', `if (!thrown) answer = ${answer};`]
+            ? ['const r = ' + call + ';', 'thrown = __estella_thrown();', `if (!thrown) answer = ${answer};`]
             : [`const r = ${call};`, `answer = ${answer};`];
         lines.push('    let answer;', ...(throws ? ['    let thrown = 0;'] : []));
         if (arrays.length === 0 && texts.length === 0 && lists.length === 0 && !holding) {
@@ -273,7 +273,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
             lines.push('    }');
         }
         // A throw in the C is JS's TypeError, after what the call wrote is back in the caller's objects.
-        if (throws) lines.push('    if (thrown) throw __estella_type_error(thrown);');
+        if (throws) lines.push('    if (thrown) throw thrown.value;');
         lines.push('    return answer;', '}');
         return lines.join('\n');
     });
@@ -437,11 +437,36 @@ ${boxed.length > 0 || throws || hasBufs || hasTables || hasMix ? OBJECT_HELPERS 
 ${hasBufs ? bufHelpers(name) : ''}
 ${hasMix ? MIX_HELPERS : ''}
 ${hasTables ? TABLE_HELPERS : ''}
+${throwsValues ? ERROR_HELPERS : throws ? 'const __estella_error_taken = () => undefined;' : ''}
 ${boxed.length > 0 ? `const __estella_shapes = ${JSON.stringify(shapes)};` : ''}
 
 ${functions.join('\n\n')}
 `;
 }
+
+/** The wrapper's half of what the module throws of its own. */
+const ERROR_HELPERS = `const __estella_thrown_at = __estella_wasm.malloc(8) >>> 0;
+
+/** What the module threw, as JS has it: an Error of its class, or the value. */
+function __estella_error_taken() {
+    __estella_wasm.es_thrown_take(__estella_thrown_at);
+    const [lo, hi] = new Uint32Array(__estella_wasm.memory.buffer, __estella_thrown_at, 2);
+    const tag = hi >>> 16;
+    let out;
+    if (tag === 0xfff9) {
+        // Its class, its name and its message, eight bytes each after the head.
+        const [cls, , name, , message] = new Uint32Array(__estella_wasm.memory.buffer, lo + 16, 5);
+        out = new globalThis[__estella_text_read(cls)](__estella_text_read(message));
+        const named = __estella_text_read(name);
+        if (out.name !== named) out.name = named;
+    } else {
+        out = tag === 0x7ff9 ? undefined : tag === 0x7ffa ? null : tag === 0x7ffb ? lo === 1 : tag === 0x7ffc ? __estella_text_read(lo)
+            : new Float64Array(__estella_wasm.memory.buffer, __estella_thrown_at, 1)[0];
+    }
+    __estella_wasm.es_any_drop(__estella_thrown_at);
+    return out;
+}
+`;
 
 /** The wrapper's half of Sets, Maps and tables: `T` its C, `c` which of them, `k` and `v` its keys' and values' kinds, `kn` and `nil` their nothing. */
 const TABLE_HELPERS = `/** An entry on its way: its key, and its value eight bytes on. */
@@ -1002,6 +1027,11 @@ function __estella_objects_back(held) {
 }
 
 /** JS's TypeError for what the C threw: 1 a field of undefined read, 2 written, 3 and 4 of null; 5 and 6 its RangeErrors of a typed array. */
+function __estella_thrown() {
+    const kind = __estella_wasm.es_take_thrown();
+    return kind === 0 ? null : { value: kind === 7 ? __estella_error_taken() : __estella_type_error(kind) };
+}
+
 function __estella_type_error(kind) {
     if (kind > 4) return new RangeError(kind === 5 ? 'Invalid typed array length' : 'offset is out of bounds');
     const at = __estella_wasm.es_thrown_name() >>> 0;
@@ -1075,6 +1105,7 @@ export function build(options: BuildOptions): BuildReport {
         ...(objects && objectLists ? ['_es_obj_put_olist'] : []),
         ...tables.flatMap((T) => ['make', 'put', 'read', 'give', 'drop'].map((op) => `_${T}_${op}`)),
         ...(c.decls.includes('es_alist_alloc') ? ['_es_alist_alloc', '_es_alist_data', '_es_alist_size', '_es_alist_props', '_es_alist_prop_key', '_es_alist_prop_at', '_es_alist_drop', '_es_obj_put_alist'] : []),
+        ...(c.decls.includes('es_thrown_take') ? ['_es_thrown_take', '_es_any_drop', '_es_take_thrown', '_es_thrown_name'] : []),
         ...(mixes ? ['_es_any_hold', '_es_any_drop', '_es_obj_drop', '_es_str_drop'] : []),
         ...(bufs ? ['_es_buf_make', '_es_buf_data', '_es_buf_length', '_es_buf_owner', '_es_buf_drop', '_es_obj_put_buf', '_es_take_thrown', '_es_thrown_name'] : []),
         ...(objectLists ? ['_es_olist_alloc', '_es_olist_put', '_es_olist_data', '_es_olist_size', '_es_olist_props', '_es_olist_prop_key',
@@ -1091,7 +1122,7 @@ export function build(options: BuildOptions): BuildReport {
     if (built.status !== 0) throw new Error(`build: emcc failed:\n${built.stderr}`);
     written.push(wasmFile);
     const entry = writeJs(files, out, written);
-    write(`${name}.js`, wrapper(name, entry, wasmFns, lowered.structs, c.decls.includes('es_take_thrown'),
+    write(`${name}.js`, wrapper(name, entry, wasmFns, lowered.structs, c.decls.includes('es_take_thrown'), c.decls.includes('es_thrown_take'),
         new Set(wasmFns.filter((f) => lowered.variables.some((v) => v.changes && v.reach.has(f.name))).map((f) => f.name))));
     write(`${name}.d.ts`, `// GENERATED by @estella/compiler — do not edit.\nexport * from '${entry}';\n`);
     return { name, target: 'wasm', compiled: wasmFns.map((f) => f.name), kept, written };

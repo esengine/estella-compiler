@@ -11,7 +11,7 @@
  *          An object that is not there throws where it is first read, which may be never: the loop is kept as it was
  *          for that, beside the one that reads the view.
  */
-import {
+import { bodiesOf,
     BOOL, eachExpr, exprsOf, STATE, type EirFn, type EirType, type Expr, type Local, type Place, type Stmt,
 } from './eir';
 import { written } from './loops';
@@ -43,8 +43,7 @@ function note(e: Expr, at: { readonly fields: Set<string>; readonly calls: Set<s
 function walk(list: readonly Stmt[], visit: (e: Expr) => void): void {
     for (const s of list) {
         for (const e of exprsOf(s)) eachExpr(e, visit);
-        if (s.s === 'if') { walk(s.then, visit); walk(s.otherwise, visit); }
-        else if (s.s === 'while' || s.s === 'rowLoop') walk(s.body, visit);
+        for (const b of bodiesOf(s)) walk(b, visit);
     }
 }
 
@@ -81,6 +80,8 @@ class Hoister {
     private list(list: readonly Stmt[]): Stmt[] {
         return list.flatMap((s): Stmt[] => {
             if (s.s === 'if') return [{ ...s, then: this.list(s.then), otherwise: this.list(s.otherwise) }];
+            if (s.s === 'try') return [{ ...s, body: this.list(s.body), handler: this.list(s.handler) }];
+            if (s.s === 'block') return [{ ...s, body: this.list(s.body) }];
             if (s.s !== 'while') return [s];
             const out = this.loop(s);
             return out ?? [{ ...s, body: this.list(s.body) }];
@@ -161,6 +162,9 @@ class Views {
                 case 'store': return { ...s, index: this.expr(s.index), value: this.expr(s.value) };
                 case 'if': return { ...s, cond: this.expr(s.cond), then: this.stmts(s.then), otherwise: this.stmts(s.otherwise) };
                 case 'while': return { ...s, cond: this.expr(s.cond), body: this.stmts(s.body) };
+                case 'throw': return { ...s, value: this.expr(s.value) };
+                case 'try': return { ...s, body: this.stmts(s.body), handler: this.stmts(s.handler) };
+                case 'block': return { ...s, body: this.stmts(s.body) };
                 default: return structuredClone(s);
             }
         });

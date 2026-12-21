@@ -50,7 +50,7 @@ describe('a module of plain functions, with no engine installed', () => {
         writeFileSync(file, 'export function open(x: number): number {\n'
             + '    if (x > 0) { return 1; }\n    return x > 0 ? 2 : 3;\n}\n'
             + 'export function gap(x: number): number {\n    let y = x;\n    if (y > 0) { return y; }\n'
-            + '    y = 2;\n    if (y > x) { return y; }\n    throw new Error();\n}\n');
+            + '    y = 2;\n    if (y > x) { return y; }\n}\n');
         const r = lowerModule([file]);
         expect(r.exports).toEqual(['open']);
         expect(r.diagnostics[0]!.message).toMatch(/^gap: /);
@@ -109,11 +109,11 @@ describe('a module of plain functions, with no engine installed', () => {
             'export function checked(a: Float64Array, i: number): boolean { const v = a[i]; return v < 10 ? v === a[0] : false; }',
         ].join('\n'));
         const r = lowerModule([file]);
-        expect(r.exports).toEqual(['self', 'viaField', 'oneSide', 'numbers', 'checked']);
-        // Put in a field that holds numbers, one that is not there throws.
-        expect([...r.guarded]).toEqual(['viaField']);
+        expect(r.exports).toEqual(['self', 'viaField', 'viaChoice', 'oneSide', 'passes', 'numbers', 'checked']);
+        // Put in a field that holds numbers, or handed to a function that takes them, one that is not there throws.
+        expect([...r.guarded].sort()).toEqual(['passes', 'viaField']);
         expect(r.diagnostics.map((d) => d.message.split(':')[0]).sort())
-            .toEqual(['passes', 'viaCall', 'viaChoice']);
+            .toEqual(['viaCall']);
     });
 
     it('writes an element back through its own conversion', () => {

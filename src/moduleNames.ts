@@ -14,6 +14,7 @@
  *          and what a wrapper leaves to JS decides which may be compiled at all (build.ts).
  */
 import ts from 'typescript';
+import type { Binding } from './bound';
 import { ARRAY_CTORS, START } from './eir';
 
 /** One function the language layer compiles: a function, or a class's method, accessor or constructor. */
@@ -31,6 +32,8 @@ export interface Entry {
     /** Callable by code outside the module: exported, or a member of an exported class. */
     readonly open: boolean;
     readonly sf: ts.SourceFile;
+    /** What its type parameters are here, of a generic function or class used so (uses.ts). */
+    readonly binding?: Binding;
 }
 
 /** A variable declared at the top of a file. */
@@ -51,7 +54,6 @@ export function classRefusal(decl: ts.ClassDeclaration, extended: boolean): stri
     const name = decl.name?.text ?? 'a class';
     if (decl.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) return `class ${name} extends another`;
     if (extended) return `class ${name} is extended by another`;
-    if (decl.typeParameters) return `class ${name} is generic`;
     if (ts.canHaveDecorators(decl) && ts.getDecorators(decl)) return `class ${name} is decorated`;
     for (const m of decl.members) {
         if (ts.isIndexSignatureDeclaration(m)) return `class ${name} has an index signature`;

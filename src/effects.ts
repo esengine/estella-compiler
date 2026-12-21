@@ -90,6 +90,9 @@ function ownEffects(f: EirFn, strings: boolean): Own {
                 case 'return': if (s.value) expr(s.value); break;
                 case 'if': expr(s.cond); stmts(s.then); stmts(s.otherwise); break;
                 case 'while': expr(s.cond); stmts(s.body); break;
+                case 'throw': o.throws = true; expr(s.value); break;
+                case 'try': stmts(s.body); stmts(s.handler); break;
+                case 'block': stmts(s.body); break;
                 case 'rowLoop': stmts(s.body); break;
                 case 'emit': o.writes = true; s.args.forEach(expr); break;
                 case 'random': o.writes = true; break;

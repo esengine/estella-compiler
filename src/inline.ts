@@ -20,7 +20,7 @@
  *          that is safe here (subset expressions are pure), it is work the C
  *          compiler would then have to undo.
  */
-import { bindsIn, BOOL, partsOf, type EirFn, type EirModule, type EirSystem, type Expr, type Local, type Place, type Stmt } from './eir';
+import { bodiesOf, bindsIn, BOOL, partsOf, type EirFn, type EirModule, type EirSystem, type Expr, type Local, type Place, type Stmt } from './eir';
 
 function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
     const expr = (e: Expr): void => {
@@ -48,6 +48,9 @@ function walkExprs(stmts: readonly Stmt[], visit: (e: Expr) => void): void {
             case 'if': expr(s.cond); walkExprs(s.then, visit); walkExprs(s.otherwise, visit); break;
             case 'rowLoop': walkExprs(s.body, visit); break;
             case 'while': expr(s.cond); walkExprs(s.body, visit); break;
+            case 'throw': expr(s.value); break;
+            case 'try': case 'block': for (const b of bodiesOf(s)) walkExprs(b, visit); break;
+            case 'leave': break;
         }
     }
 }
@@ -103,7 +106,10 @@ class Inliner {
                 then: this.stmts(s.then),
                 otherwise: this.stmts(s.otherwise),
             };
-            case 'rowLoop': return { ...s, body: this.stmts(s.body) };
+            case 'throw': return { ...s, value: this.expr(s.value) };
+            case 'try': return { ...s, body: this.stmts(s.body), handler: this.stmts(s.handler) };
+            case 'leave': return s;
+            case 'rowLoop': case 'block': return { ...s, body: this.stmts(s.body) };
             case 'while': {
                 // A call in the condition runs once per test, so its temps are
                 // taken inside the loop, before a test that breaks out of it.

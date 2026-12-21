@@ -50,13 +50,15 @@ export function copyArgs(args: readonly FnArg[]): FnArg[] {
     return structuredClone([...args]);
 }
 
-/** What a call answers, or 'throw' for JS's TypeError (a field of undefined); any other error is a bug, and thrown. */
-export function answerOf(run: () => Answer): Answer | 'throw' {
+/** What a call answers, or 'throw' for JS's TypeError (a field of undefined), or an Error whose `said` is what the program threw. */
+export function answerOf(run: () => Answer): Answer | 'throw' | Error {
     try {
         return run();
     } catch (e) {
         if (e instanceof TypeError || e instanceof RangeError) return 'throw';
-        throw e;
+        // One of the program's own, shown by what it says; a fault of the interpreter's is a bug.
+        if (e instanceof Error && (e.message.startsWith('EIR') || e instanceof ReferenceError)) throw e;
+        return Object.assign(new Error('thrown'), { said: e instanceof Error ? `${e.name}: ${e.message}` : typeof e === 'string' ? `'${e}` : String(e) });
     }
 }
 
@@ -75,12 +77,12 @@ export interface DifferentialResult {
 }
 
 /** What the harness's C needs of the runtime. */
-export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean; state: boolean; bufs: boolean; cycles: boolean; mixes: boolean; anyLists: boolean }
+export interface Refs { strings: boolean; lists: boolean; objects: boolean; objectLists: boolean; stringLists: boolean; nilStrings: boolean; state: boolean; bufs: boolean; cycles: boolean; mixes: boolean; anyLists: boolean; errors: boolean }
 
 /** How a module's calls are drawn and shown: inputs from a seed, answers as text. */
 export interface Codec {
     tuples(types: readonly EirType[]): Generator<FnArg[]>;
-    decode(result: Answer | 'throw', args: readonly FnArg[], f?: EirFn): string;
+    decode(result: Answer | 'throw' | Error, args: readonly FnArg[], f?: EirFn): string;
     encode(args: readonly FnArg[], f?: EirFn): string;
 }
 
@@ -418,7 +420,7 @@ export function codec(
     }
 
     /** What a call answered, and every array and object it was given, after it. */
-    function decode(result: Answer | 'throw', args: readonly FnArg[], f?: EirFn): string {
+    function decode(result: Answer | 'throw' | Error, args: readonly FnArg[], f?: EirFn): string {
         if (!f) {
             return [result === 'throw' ? 'throw' : shown(result as never), ...args.filter((a) => typeof a === 'object')
                 .map((a) => (isArray(a) ? `[${Array.from(a as ArrayLike<number>, bits).join(',')}]` : shown(a as FnObject | number[])))].join(' ');
@@ -475,7 +477,7 @@ export function codec(
             if (t.k === 'string' && v === undefined) return 'u';
             return shown(v as never);
         };
-        const head = result === 'throw' ? 'throw' : typed(result, f.ret);
+        const head = result === 'throw' ? 'throw' : result instanceof Error ? `throw:${shown((result as Error & { said: string }).said)}` : typed(result, f.ret);
         const after = f.params.flatMap((p, i) => (['list', 'struct', 'array', 'buf', 'obj', 'mix', 'map', 'set'].includes(p.type.k) ? [typed(args[i], p.type)] : []));
         return [head, ...after].join(' ');
     }
@@ -614,7 +616,7 @@ export function codec(
                     default: return [`double r = ${call};`, 'hex(r);'];
                 }
             })();
-            const print = throws ? `{ ${held} if (es_take_thrown()) printf("throw"); else { ${show} } }` : `{ ${held} ${show} }`;
+            const print = throws ? `{ ${held} { int es_t = es_take_thrown(); ${refs.errors ? 'if (es_t == 7) showthrown(); else ' : ''}if (es_t) printf("throw"); else { ${show} } } }` : `{ ${held} ${show} }`;
             const drop = table ? ' droptables();' : '';
             return `        case ${k}: { nseen = 0; nlseen = 0; ${setup.join(' ')} ${print} ${after.join(' ')}${drop} printf("\\n"); break; }`;
         });
@@ -1004,7 +1006,31 @@ ${refs.objectLists ? `    static void showl_${def.name}(es_olist *l) {
         return calloc(*n > 0 ? *n : 1, size);
     }
 
-    int main(void) {
+${refs.errors ? `    /* What the program threw: an Error as its name and message, a string after a quote, a number as JS writes it. */
+    static __attribute__((unused)) void showthrown(void) {
+        double at;
+        es_any v;
+        es_str *s;
+        uint32_t j;
+        es_thrown_take(&at);
+        v = es_any_in(&at);
+        /* Of JS's own classes, as a fault of the language's own is shown. */
+        if (ES_ANY_TAG(v) == ES_ANY_T_OBJ && (es_str_data(((es_str **)(void *)((unsigned char *)ES_ANY_PTR(v) + 16))[0])[0] == 'T' || es_str_data(((es_str **)(void *)((unsigned char *)ES_ANY_PTR(v) + 16))[0])[0] == 'R')) { printf("throw"); es_any_drop(&at); return; }
+        printf("throw:s:");
+        if (ES_ANY_TAG(v) == ES_ANY_T_OBJ) {
+            es_str **f = (es_str **)(void *)((unsigned char *)ES_ANY_PTR(v) + 16);
+            for (j = 0; j < es_str_length(f[1]); j++) printf("%04x", (unsigned)es_str_data(f[1])[j]);
+            printf("003a0020");
+            for (j = 0; j < es_str_length(f[2]); j++) printf("%04x", (unsigned)es_str_data(f[2])[j]);
+        } else {
+            if (ES_ANY_TAG(v) == ES_ANY_T_STR) printf("0027");
+            s = es_any_text(v);
+            for (j = 0; j < es_str_length(s); j++) printf("%04x", (unsigned)es_str_data(s)[j]);
+            es_str_drop(s);
+        }
+        es_any_drop(&at);
+    }
+` : ''}    int main(void) {
         static char line[1 << 16];
         while (fgets(line, sizeof line, stdin)) {
             char *tok[32];
@@ -1050,7 +1076,7 @@ export function differential(
     writeFileSync(join(dir, 'module.c'), c.source);
     const refs: Refs = {
         strings: c.decls.includes('es_str_make'), lists: c.decls.includes('es_list_alloc'),
-        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'), state: c.decls.includes('es_module_end'), bufs: c.decls.includes('es_buf_make'), cycles: c.decls.includes('es_module_collect'), mixes: c.header.includes('typedef uint64_t es_any;'), anyLists: c.decls.includes('es_alist_alloc'),
+        objects: c.decls.includes('es_obj_new'), objectLists: c.decls.includes('es_olist_alloc'), stringLists: c.decls.includes('es_slist_alloc'), nilStrings: c.decls.includes('es_take_thrown'), state: c.decls.includes('es_module_end'), bufs: c.decls.includes('es_buf_make'), cycles: c.decls.includes('es_module_collect'), mixes: c.header.includes('typedef uint64_t es_any;'), anyLists: c.decls.includes('es_alist_alloc'), errors: c.decls.includes('es_thrown_take'),
     };
     const counted = refs.bufs || refs.strings || refs.lists || refs.objects;
     writeFileSync(join(dir, 'main.c'), harness(fns, refs));

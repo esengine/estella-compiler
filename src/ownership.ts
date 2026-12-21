@@ -20,7 +20,7 @@
  *          Liveness is over the SSA (ssa.ts, whose `hold` marks each write to such a local), found to a fixpoint:
  *          a local that cannot borrow owns, and its writes then may let go of what others borrowed.
  */
-import { bindsIn, eachExpr, exprsOf, heldBy, isRef, type EirFn, type EirType, type Expr, type Stmt, type StructDef } from './eir';
+import { bodiesOf, bindsIn, eachExpr, exprsOf, heldBy, isRef, type EirFn, type EirType, type Expr, type Stmt, type StructDef } from './eir';
 import type { SsaFn, SsaInst, ValueId } from './ssa';
 
 /** What a borrowing local may take: what something else holds while it is read. */
@@ -43,8 +43,7 @@ function writes(body: readonly Stmt[], out = new Map<number, Expr[]>()): Map<num
         for (const e of exprsOf(s)) for (const b of bindsIn(e)) out.set(b.id, [...(out.get(b.id) ?? []), b.v]);
         if (s.s === 'let') out.set(s.id, [...(out.get(s.id) ?? []), s.value]);
         else if (s.s === 'assign' && s.target.p === 'local') out.set(s.target.id, [...(out.get(s.target.id) ?? []), s.value]);
-        else if (s.s === 'if') { writes(s.then, out); writes(s.otherwise, out); }
-        else if (s.s === 'while' || s.s === 'rowLoop') writes(s.body, out);
+        else for (const b of bodiesOf(s)) writes(b, out);
     }
     return out;
 }
@@ -133,10 +132,13 @@ export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolea
     const views = (body: readonly Stmt[]): void => {
         for (const s of body) {
             for (const e of exprsOf(s)) eachExpr(e, (x) => { if (x.e === 'view' && x.v.e === 'read' && x.v.place.p === 'local') viewed.add(x.v.place.id); });
-            if (s.s === 'if') { views(s.then); views(s.otherwise); } else if (s.s === 'while' || s.s === 'rowLoop') views(s.body);
+            bodiesOf(s).forEach(views);
         }
     };
     views(fn.body);
+    // What a `catch` is given, it is given to keep.
+    const caught = (body: readonly Stmt[]): void => { for (const s of body) { if (s.s === 'try' && s.caught !== null) viewed.add(s.caught); bodiesOf(s).forEach(caught); } };
+    caught(fn.body);
     let borrowing = new Set(refs.filter((id) => (written.get(id) ?? []).length > 0 && !viewed.has(id)));
     const localOf = new Map<ValueId, number>();
     for (const id of refs) for (const v of f.locals.get(id) ?? []) localOf.set(v, id);

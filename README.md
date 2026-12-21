@@ -121,7 +121,7 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   loop's variable one a pass. `forEach`, `map`, `filter`, `some`, `every`, `find`,
   `findIndex`, `reduce` (with an initial value) and `sort`: stable, and where a
   comparison contradicts itself in an order of its own, as ECMAScript allows. Not
-  yet: rest parameters, generic or overloaded functions, a method taken as a value;
+  yet: rest parameters, overloaded functions, a generic one or a method taken as a value;
   one does not cross to JS;
 - **Types that hold themselves**, and values that hold each other: counted, and what
   only holds itself is found and let go of now and then (`runtime/cycle.h`), in a
@@ -143,7 +143,17 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   too is refused, unless nothing anywhere writes it or anything it holds
   (`moduleNames.ts` unchanging): a table of constants. In a wasm build they are apart from the JS module's, so the
   functions reaching a variable are compiled all together or not at all;
-- **Classes** without `extends` or type parameters: fields, initializers, a
+- **Exceptions**: `throw`, `try`, `catch` and `finally`, with a `return` or a jump out
+  of any of them. What is thrown is a number, a string, a boolean or an `Error`
+  (`TypeError`, `RangeError`, ...) with its `name` and `message`; what the language
+  itself throws is caught as JS's error is, its message in words of its own. One
+  that leaves the module reaches JS as JS would have it. Not yet: a class that
+  extends `Error`, an error's `stack` and `cause`;
+- **Generic functions and classes**: compiled once for each set of types they are
+  used with (`uses.ts`), each as if written for those (`bound.ts`). Not from JS,
+  which says no types, and not one that uses itself with an ever larger type;
+- **Labels**: `break outer`, `continue outer`, and `break` out of a block by name;
+- **Classes** without `extends`: fields, initializers, a
   constructor (its parameters that are fields too), methods, static methods,
   accessors and `#private` names. An instance is one object, counted. A
   constructor may use `this` whole once every field has its value. An
@@ -275,6 +285,7 @@ interpreter and C emitter.
 |---|---|
 | `eir.ts`, `verify.ts`, `interp.ts`, `inline.ts` | the IR and its checks; systems use the same statements and expressions |
 | `frontend.ts` | `lowerModule` (language) and `lowerProgram` (ECS) share one lowerer |
+| `uses.ts`, `bound.ts` | each set of types a generic function or class is used with, and the checker answering with its type parameters bound to them |
 | `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare, and `defined` ones where a field or a method has checked its object or string |
 | `ranges.ts` | range analysis over the SSA: each value's interval, whether it may be a fraction, NaN, -0 or a read from outside an array, and bounds against array lengths |
 | `facts.ts` | what the analysis proves, as the emitter asks it: locals held as integers, accesses that need no test, and the loops worth speculating in (a fast copy holding numbers that come in whole as int64, guarded, the loop as written behind it) |
@@ -331,6 +342,7 @@ pnpm typecheck
 - `classes.test.ts` — module variables and classes through a sequence of calls, the three ways;
 - `nested.test.ts` — collections of anything, the three ways; `constants.test.ts` — which module constants code run as the module loads may read too;
 - `tables.test.ts`, `lib.test.ts` — objects used as tables, spreads, and the methods written in the language, the three ways and beside JS's own;
+- `errors.test.ts` — `throw`, `try`, `finally` and labels, what leaves the module compared; `generics.test.ts` — generic functions and classes, the three ways;
 - `unions.test.ts` — unions, `switch` and spreads, the three ways;
 - `nil.test.ts` — undefined and null in every kind of value, the three ways;
 - `words.test.ts` — `string[]`, the three ways with undefined joined, compared, searched for and its methods throwing;

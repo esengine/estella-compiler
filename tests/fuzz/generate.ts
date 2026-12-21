@@ -16,6 +16,9 @@
  *          seed that reproduces it.
  */
 
+/** Whether a `try` has a `finally`. */
+const kindLast = (r: number): boolean => r < 0.45;
+
 /** mulberry32: the stream every choice draws from. */
 function stream(seed: number): () => number {
     let s = seed | 0;
@@ -63,6 +66,11 @@ type Fig = { kind: 'c'; r: number; tag?: string } | { kind: 'b'; r: string; xs: 
 type Mix = number | string | boolean | null | undefined | number[] | Fig;
 function figNum(f: Fig): number { switch (f.kind) { case 'c': return f.r + (f.tag?.length ?? 1); case 'b': return f.r.length + f.xs.length; case 'n': return f.next === null ? mixNum(f.w) : 9; } }
 function mixNum(m: Mix): number { if (typeof m === 'number') return m; if (m === null) return -1; if (typeof m === 'string') return m.length; if (Array.isArray(m)) return m.length * 2; return typeof m === 'object' ? m.kind.length + 4 : m ? 1 : m === undefined ? 3 : 0; }
+function firstOf<T>(xs: T[], is: (x: T) => boolean, d: T): T { for (const x of xs) if (is(x)) return x; return d; }
+function mapOf<T, U>(xs: T[], f: (x: T) => U): U[] { const out: U[] = []; for (const x of xs) out.push(f(x)); return out; }
+class Box<T> { was: T | null = null; seen = 0; constructor(public value: T) {} swap(v: T): this { this.was = this.value; this.value = v; this.seen++; return this; } }
+function checked(n: number): number { if (n > 1e6) throw new Error('big ' + (n > 1e9 ? 'very' : '')); if (n < -1e6) throw n; return n; }
+function safe<T>(f: () => T, d: T): T { try { return f(); } catch { return d; } }
 function mixText(m: Mix): string { switch (typeof m) { case 'number': case 'string': return ('' + m).slice(0, 20); case 'boolean': return m ? 'T' : 'F'; default: return typeof m; } }`;
 
 interface Fn {
@@ -356,7 +364,7 @@ class Generator {
      */
     constructor(private readonly r: () => number, private readonly collections = false, private readonly nothing = false,
         /** What the program's module variables are named after, or null where it has none and uses no class. */
-        private readonly module: string | null = null, private readonly several = false, private readonly keyed = false, private readonly deep = false) {
+        private readonly module: string | null = null, private readonly several = false, private readonly keyed = false, private readonly deep = false, private readonly risky = false) {
         this.strings = r() < 0.5;
         this.arrays = r() < 0.4;
         this.objects = r() < 0.35;
@@ -406,6 +414,7 @@ class Generator {
         if (this.several && this.chance(0.2)) return this.mixNumber(sc, depth);
         if (this.keyed && this.chance(0.2)) return this.tableNumber(sc, depth);
         if (this.deep && this.chance(0.2)) return this.deepNumber(sc, depth);
+        if (this.risky && this.chance(0.12)) return this.genericNumber(sc, depth);
         if (this.module && depth < 3 && this.chance(0.1)) return this.viaFunction(sc, depth);
         if (this.module && this.chance(0.15)) return this.stateNumber(sc, depth);
         if (this.nothing && this.chance(0.2)) return this.nilNumber(sc, depth);
@@ -482,6 +491,7 @@ class Generator {
         if (this.several && this.chance(0.3)) return this.mixStmt(sc);
         if (this.keyed && this.chance(0.3)) return this.tableStmt(sc);
         if (this.deep && this.chance(0.3)) return this.deepStmt(sc);
+        if (this.risky && this.chance(0.25)) return this.riskyStmt(sc);
         if (this.module && this.chance(0.2)) return this.functionStmt(sc);
         if (this.module && this.chance(0.3)) return this.stateStmt(sc);
         if (this.nothing && this.chance(0.3)) return this.nilStmt(sc);
@@ -532,6 +542,38 @@ class Generator {
         }
     }
 
+    /** A number a generic function or class answers, used with one type or another. */
+    private genericNumber(sc: Scope, depth: number): string {
+        const x = this.known(sc, depth + 1);
+        return this.pick([`firstOf([${x}, 1], (v) => v > 0, 2)`, `firstOf(['a', ${this.lit()}], (v) => v.length > 0, 'zz').length`, `mapOf([${x}, 2], (v) => \`\${v}\`).join('').length`, `mapOf(['q', ${this.lit()}], (s) => s.length).length`,
+            `new Box(${x}).swap(3).value`, `(new Box(${this.lit()}).swap('b').was ?? '').length`, `new Box<number | null>(null).swap(${x}).seen`, `safe(() => checked(${x}), -1)`, `safe(() => checked(${x}) > 0 ? 'y' : 'no', 'none').length`]);
+    }
+
+    /** A `try`, what it catches and does last, a throw, or a jump past a loop by its name. */
+    private riskyStmt(sc: Scope): string[] {
+        const indent = (lines: readonly string[]): string[] => lines.map((l) => `    ${l}`);
+        if (sc.depth >= 2) return sc.writes.length > 0 ? [`${this.pick(sc.writes)} = checked(${this.known(sc, 1)});`] : [];
+        const inner: Scope = { ...sc, depth: sc.depth + 1 };
+        const some = (): string[] => indent(this.block(inner, 1 + Math.floor(this.r() * 2)));
+        switch (this.pick(['try', 'try', 'try', 'last', 'last', 'throw', 'named'])) {
+            case 'throw': return [`if (${this.cond(sc, 1)} && ${this.known(sc, 1)} > ${this.pick(['0', '100', '1e9'])}) throw ${this.pick([`new Error(${this.lit()})`, `'thrown'`, this.known(sc, 2), `new RangeError('r')`])};`];
+            case 'named': {
+                const l = this.fresh('L'), i = this.fresh('i'), j = this.fresh('j');
+                this.hasLoop = true;
+                const loop: Scope = { ...inner, depth: 3, loop: 'for', reads: [...sc.reads, i, j], counters: [...sc.counters, i, j] };
+                return [`${l}: for (let ${i} = 0; ${i} < 3; ${i}++) {`, `    for (let ${j} = 0; ${j} < 3; ${j}++) {`, ...indent(indent(this.block(loop, 1))),
+                    `        if (${this.cond(loop, 1)}) ${this.pick(['continue', 'break'])} ${l};`, ...indent(indent(this.block(loop, 1))), '    }', '}'];
+            }
+            default: {
+                const e = this.fresh('E');
+                const caught = this.pick([[`} catch (${e}) {`, ...(sc.writes.length > 0 ? [`    ${this.pick(sc.writes)} += ${e} instanceof Error ? ${e}.message.length : typeof ${e} === 'number' ? ${e} : 3;`] : []), ...some()], ['} catch {', ...some()]]);
+                const last = kindLast(this.r()) ? ['} finally {', ...indent(this.block({ ...inner, loop: null, depth: 3 }, 1))] : [];
+                const risky = sc.writes.length > 0 && this.chance(0.7) ? [`    ${this.pick(sc.writes)} = checked(${this.known(sc, 1)});`] : [];
+                return ['try {', ...some(), ...risky, ...(this.chance(0.5) ? some() : []), ...(last.length === 0 || this.chance(0.5) ? caught : []), ...last, '}'];
+            }
+        }
+    }
+
     /** A small whole number: an index that is sometimes past the end. */
     private small(sc: Scope): string {
         return this.chance(0.5) ? this.pick(['0', '1', '2', '3']) : `((${this.expr(sc, 2)}) & 3)`;
@@ -556,7 +598,7 @@ class Generator {
         if (sc.nests.length === 0 && this.chance(0.3)) return made(sc.nests, 'Y', (n) => `const ${n} = new Map<number, Set<string>>();`);
         const r = this.pick(sc.rows), i = this.small(sc);
         const row = `${r}[${i}]`;
-        const out = [[`if (${r}.length < 9) ${r}.push([${this.known(sc, 1)}]);`], [`${row}?.push(${this.known(sc, 1)});`], [`${r}[${i}] = ${r}[0] ?? [];`], [`${r}.reverse();`], [`${r}.splice(${i}, 1);`],
+        const out = [[`if (${r}.length < 9) ${r}.push([${this.known(sc, 1)}]);`], [`${row}?.push(${this.known(sc, 1)});`], [`if (${r}.length > ${i}) ${r}[${i}] = ${r}[0] ?? [];`], [`${r}.reverse();`], [`${r}.splice(${i}, 1);`],
             [`if (${r}.length > 0 && ${r}[0]!.length > 0) ${r}[0]![0]! += ${this.known(sc, 1)};`], [`${r} = [...${r}.slice(0, 3), [1]];`],
             ...sc.marks.map((m) => [`${m}[${i}] = ${this.cond(sc, 1)};`]), ...sc.gaps.map((g) => [this.chance(0.5) ? `${g}[${i}] = null;` : `if (${g}.length < 9) ${g}.push(${this.known(sc, 1)});`]),
             ...sc.nests.map((n) => [`{ const s = ${n}.get(${i}) ?? new Set<string>(); s.add(${JSON.stringify(this.pick(['a', 'b', 'c']))}); ${n}.set(${i}, s); }`])];
@@ -688,7 +730,7 @@ class Generator {
             }
             case 'cases': return [`switch ((${this.expr(sc, 1)} | 0) & 3) {`, 'case 0:', 'case 2: {', ...body({}), '}', ...(this.chance(0.5) ? ['    break;'] : []), 'case 1:', `    ${m} = (${this.mix(inner, 1)}) as Mix;`, '}'];
             case 'field': return [`if (${g}.kind === 'c') ${g}.tag = ${this.lit()};`];
-            case 'grow': return [`if (typeof ${m} === 'number') ${m} ${this.pick(['+=', '-=', '*='])} ${this.known(sc, 1)}; else if (Array.isArray(${m}) && ${m}.length < 12) ${m}.push(${this.known(sc, 1)});`];
+            case 'grow': return [`if (typeof ${m} === 'number') ${m} ${this.pick(['+=', '-=', '*='])} ${this.known(inner, 1)}; else if (Array.isArray(${m}) && ${m}.length < 12) ${m}.push(${this.known(inner, 1)});`];
             default: { const v = this.fresh('v'); const line = `let ${v} = ${this.mixNumber(sc, 0)};`; sc.reads.push(v); sc.writes.push(v); return [line]; }
         }
     }
@@ -1101,7 +1143,7 @@ export function generateModule(seed: number, programs: number): { source: string
     for (let p = 0; p < programs; p++) {
         const at = Math.floor(r() * 2 ** 31);
         const g = new Generator(stream(at), stream(at ^ 0x2545f491)() < 0.35, stream(at ^ 0x6c078965)() < 0.4,
-            stream(at ^ 0x1b873593)() < 0.4 ? `M${p}_` : null, stream(at ^ 0x5bd1e995)() < 0.4, stream(at ^ 0x27d4eb2f)() < 0.4, stream(at ^ 0x165667b1)() < 0.4);
+            stream(at ^ 0x1b873593)() < 0.4 ? `M${p}_` : null, stream(at ^ 0x5bd1e995)() < 0.4, stream(at ^ 0x27d4eb2f)() < 0.4, stream(at ^ 0x165667b1)() < 0.4, stream(at ^ 0x38b34ae5)() < 0.4);
         const count = 1 + Math.floor(r() * 3);
         for (let k = 0; k < count; k++) {
             const f = g.fn(`f${p}_`);

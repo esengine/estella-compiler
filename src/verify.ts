@@ -14,7 +14,7 @@
  *          wrong, not a source file that was outside the subset.
  */
 import { engine } from './engine';
-import {
+import { bodiesOf,
     MATH_FNS, F64, sameType,
     type CompShape, type EirFn, type EirSystem, type EirType, type Expr, type Local, type Place, type Stmt,
     typeName, withNil, mayHold,
@@ -505,6 +505,23 @@ class Verifier {
                 this.loopDepth--;
                 break;
             }
+            case 'throw': {
+                const t = this.exprType(s.value);
+                if (t && (t.k !== 'mix' || t.nil !== 3)) this.fail(`a ${typeName(t)} thrown`);
+                break;
+            }
+            case 'try': {
+                const l = s.caught === null ? null : this.local(s.caught);
+                if (l && (l.type.k !== 'mix' || l.type.nil !== 3)) this.fail(`'${l.name}', a ${typeName(l.type)}, given what was thrown`);
+                for (const b of [...s.body, ...s.handler]) this.stmt(b);
+                break;
+            }
+            case 'block':
+                this.blocks.push(s.id);
+                for (const b of s.body) this.stmt(b);
+                this.blocks.pop();
+                break;
+            case 'leave': if (!this.blocks.includes(s.block)) this.fail(`leaves block ${s.block}, which it is not in`); break;
             case 'rowLoop': {
                 const q = this.placeType(s.query);
                 if (!q) break;
@@ -554,12 +571,13 @@ class Verifier {
         }
     }
 
+    private readonly blocks: number[] = [];
+
     private writesTo(body: readonly Stmt[], id: number): boolean {
         const rootOf = (p: Place): number => (p.p === 'local' ? p.id : rootOf(p.base));
         for (const s of body) {
             if (s.s === 'assign' && rootOf(s.target) === id) return true;
-            if ((s.s === 'rowLoop' || s.s === 'while') && this.writesTo(s.body, id)) return true;
-            if (s.s === 'if' && (this.writesTo(s.then, id) || this.writesTo(s.otherwise, id))) return true;
+            if (bodiesOf(s).some((b) => this.writesTo(b, id))) return true;
         }
         return false;
     }

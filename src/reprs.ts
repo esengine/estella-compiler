@@ -26,7 +26,7 @@
  *          the emitter holds each local, which is the emitter's to say (an int64 local, a double, a float an
  *          array element is moved in as).
  */
-import { partsOf, type ArrayElem, type EirFn, type Expr, type Place, type Stmt } from './eir';
+import { bodiesOf, partsOf, type ArrayElem, type EirFn, type Expr, type Place, type Stmt } from './eir';
 import { gone, type Range } from './ranges';
 
 export type Repr = 'f64' | 'i64' | 'i32' | 'u32';
@@ -228,8 +228,7 @@ export function planLocals(fn: EirFn, inputs: HeldInputs): Map<number, Held> {
             if (inputs.guarded?.has(s)) continue;
             if (s.s === 'let') written.set(s.id, [...(written.get(s.id) ?? []), s.value]);
             else if (s.s === 'assign' && s.target.p === 'local') written.set(s.target.id, [...(written.get(s.target.id) ?? []), s.value]);
-            else if (s.s === 'if') { scan(s.then); scan(s.otherwise); }
-            else if (s.s === 'while' || s.s === 'rowLoop') scan(s.body);
+            else bodiesOf(s).forEach(scan);
         }
     };
     scan(fn.body);
@@ -313,6 +312,8 @@ function carriers(
                 case 'emit': s.args.forEach(expr); break;
                 case 'if': expr(s.cond); stmts(s.then); stmts(s.otherwise); break;
                 case 'while': expr(s.cond); stmts(s.body); break;
+                case 'throw': expr(s.value); break;
+                case 'try': case 'block': bodiesOf(s).forEach(stmts); break;
                 case 'rowLoop': stmts(s.body); break;
                 default: break;
             }

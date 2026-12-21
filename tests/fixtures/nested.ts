@@ -32,3 +32,4 @@ export function givenSets(s: Set<string>, m: Map<number, Pt>, k: number): number
 export function givenNested(m: Map<string, Set<number>>, o: Set<Pt>): Set<Pt> { for (const [k, s] of m) { s.add(k.length); if (s.size > 2) m.delete(k); } for (const p of o) if (p) p.y += 1; return o; }
 export function madeMaps(n: number, s: string): Map<number | string, boolean[]> { return new Map<number | string, boolean[]>([[n, [true]], [s, []]]); }
 export function twoSets(n: number, s: string): string { const a = [...new Set([n, 1])], b = [...new Set([s, 'a'])]; return `${a.length}${b.join()}`; }
+export function emptied(ps: Pt[], n: number): string { let p: Pt | null = ps[0]!; const was = p ? 'some' : 'none'; p = null; if (n > 1) p = { x: n, y: 1 }; return `${was}${p === null}`; }

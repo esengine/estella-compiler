@@ -298,6 +298,42 @@ export class FnEmitter extends LoopEmitter {
             case 'emit':
                 this.emitCommand(s, indent);
                 break;
+            case 'throw':
+                this.line(indent, `es_throw_any(${this.strOwned(s.value)});`);
+                this.line(indent, `goto ${this.throwTo()};`);
+                break;
+            case 'try': {
+                const outer = this.handler;
+                const at = this.temp('catch'), after = this.temp('tried');
+                const mark = this.lines.length;
+                this.handler = at;
+                this.stmts(s.body, indent);
+                this.handler = outer;
+                // Where nothing in it throws the handler is dead, and there for C to see what it names used.
+                const dead = !this.lines.slice(mark).some((l) => l.includes(`goto ${at};`));
+                this.line(indent, dead ? 'if (0) {' : `goto ${after};`);
+                if (!dead) this.line(indent, `${at}:;`);
+                if (s.caught === null) this.line(indent, 'es_any_release(es_caught());');
+                else {
+                    const l = this.local(s.caught);
+                    this.line(indent, `{ es_any es_v = es_caught(); es_any_release(${cName(l)}); ${cName(l)} = es_v; }`);
+                }
+                this.stmts(s.handler, indent);
+                this.line(indent, dead ? '}' : `${after}:;`);
+                break;
+            }
+            case 'block': {
+                const end = this.temp('end');
+                const mark = this.lines.length;
+                this.ends.set(s.id, end);
+                this.stmts(s.body, indent);
+                if (this.lines.slice(mark).some((l) => l.includes(`goto ${end};`))) this.line(indent, `${end}:;`);
+                break;
+            }
+            case 'leave':
+                this.releaseTemps(indent);
+                this.line(indent, `goto ${this.ends.get(s.block)!};`);
+                break;
             case 'rowLoop':
                 this.rowLoop(s, indent);
                 break;

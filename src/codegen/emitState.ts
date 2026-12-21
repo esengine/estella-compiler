@@ -23,7 +23,7 @@ import { C_TYPE, isInt, Reprs, type Held, type Repr as NumRepr } from '../reprs'
 import type { FnFacts, Region } from '../facts';
 import type { Range } from '../ranges';
 import type { AbiLayout } from '../abi';
-import { BUF_THROWS, BUF_WRITES, COLL_WRITES, type ArrayElem, type BufOp, type CollOp, type EirType, type Expr, type ListOp, type Local, type Place, type Stmt, type StructDef } from '../eir';
+import { STR_RECEIVER_OPS, BUF_THROWS, BUF_WRITES, COLL_WRITES, type ArrayElem, type BufOp, type CollOp, type EirType, type Expr, type ListOp, type Local, type Place, type Stmt, type StructDef } from '../eir';
 import { nothingYet, ARRAY_C, cName, cType, decl, MUTATES, refFns, zeroOf } from './ctypes';
 
 /** What the emitters of one translation unit share: its layout, its offsets and literals, its module's facts. */
@@ -44,6 +44,8 @@ export interface Unit {
     /** The names a throw may name (a field, a string method), each by the number es_throw records: the table is
      *  beside the module, which may hold no string of its own (thrown_exports.h). */
     readonly throwNames: Map<string, number>;
+    /** Whether the module catches what is thrown. */
+    readonly catches: boolean;
 }
 
 /** `pre` evaluated in order by C's comma, then `body`. */
@@ -103,6 +105,10 @@ export abstract class EmitterState {
     protected borrows: ReadonlySet<number> = new Set();
     /** Where a throw in the current lines goes: their handler, which releases their temps; named when first used. */
     protected throwLabel: string | null = null;
+    /** Where a throw ends up: past everything the function holds, or at the handler of the try it is in. */
+    protected handler = 'es_unwind';
+    /** The end of each block a `leave` names, as these lines have it. */
+    protected readonly ends = new Map<number, string>();
     /** Every temp the current lines made, released or not: what their handler releases. */
     protected scopeTemps: [string, string][] = [];
     protected scopes = 0;
@@ -215,7 +221,7 @@ export abstract class EmitterState {
     /** Where a throw goes from here: the current lines' handler. */
     protected throwTo(): string {
         // Outside any statement's lines nothing is made to let go of.
-        if (this.scopes === 0) return 'es_unwind';
+        if (this.scopes === 0) return this.handler;
         if (!this.throwLabel) this.throwLabel = `es_throw${this.counters++}`;
         return this.throwLabel;
     }
@@ -264,9 +270,17 @@ export abstract class EmitterState {
             if (c && c.e === 'oop' && (c as { op: string }).op === 'set') found = true;
             // One that throws does so before what follows it, too.
             if (c && c.e === 'bop' && (BUF_WRITES.has((c as { op: BufOp }).op) || BUF_THROWS.has((c as { op: BufOp }).op))) found = true;
+            // Which of two throws is the first is seen where the module catches what is thrown.
+            if (c && this.unit.catches && this.throwsAt(c as unknown as Expr)) found = true;
             return found ? undefined : v;
         });
         return found;
+    }
+
+    /** Whether `e` itself, its parts aside, may throw for something that is not there. */
+    private throwsAt(e: Expr): boolean {
+        return (e.e === 'needs' && this.mayBeUndefined(e.v)) || (e.e === 'oop' && e.op === 'get' && this.mayBeUndefined(e.args[0]!))
+            || (e.e === 'strop' && this.unit.undefStrings && STR_RECEIVER_OPS.has(e.op) && this.mayBeUndefined(e.args[0]!));
     }
 
     /** Whether nothing a call does can change `e`'s value: it reads only locals, which no callee reaches. */
@@ -315,7 +329,7 @@ export abstract class EmitterState {
         // A throw in the lines lets go of what they made, then of what the function holds.
         if (this.throwLabel && body.includes(`goto ${this.throwLabel};`)) {
             const release = this.scopeTemps.filter(([t]) => uses(t)).map(([t, made]) => `${made}(${t});`);
-            this.line(indent, `if (0) { ${this.throwLabel}: ${[...release, 'goto es_unwind;'].join(' ')} }`);
+            this.line(indent, `if (0) { ${this.throwLabel}: ${[...release, `goto ${this.handler};`].join(' ')} }`);
         }
         if (used.length > 0) this.lines.splice(mark, 0, ...used.map((d) => `${'    '.repeat(indent)}${d}`));
         [this.temps, this.decls, this.throwLabel, this.scopeTemps] = outer;

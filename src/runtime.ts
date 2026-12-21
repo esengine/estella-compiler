@@ -201,6 +201,19 @@ ES_EXPORT void ${T}_drop(${T} *c);`;
 /** Values of one of several types, `has` the kinds held by reference the module has. */
 export const anyRuntime = (has: readonly string[]): string => `${has.map((k) => `#define ES_ANY_HAS_${k} 1\n`).join('')}${RUNTIME['any.h']}`;
 
+/** Values the program throws, after any.h and the objects one of them may be. */
+export const errorRuntime = (): string => RUNTIME['error.h'];
+/** What a `catch` is given, `made` the C that makes an Error of its class, name and message. */
+export const caughtRuntime = (type: string, range: string, made: (cls: string, message: string) => string): string => `static es_any es_caught(void) {
+    int k = es_thrown;
+    es_thrown = 0;
+    if (k == 7) { es_any v = es_thrown_any; es_thrown_any = ES_ANY_UNDEF; return v; }
+    { es_str *m = es_fault_text(k, es_throw_names[es_thrown_field]); es_any v = es_any_ref(ES_ANY_T_OBJ, ${made(`(k > 4 ? ${range} : ${type})`, 'm')}); es_release(m); return v; }
+}`;
+/** For a caller: what was thrown where es_take_thrown says 7, its count the caller's. */
+export const ERROR_EXPORTS = 'ES_EXPORT void es_thrown_take(double *at) { es_any_out(at, es_thrown_any); es_thrown_any = ES_ANY_UNDEF; }';
+export const ERROR_DECLS = 'ES_EXPORT void es_thrown_take(double *at);';
+
 /** Typed arrays held by reference, and what fills one from an array of numbers where the module has those. */
 export const bufRuntime = (lists: boolean): string => RUNTIME['buf.h'] + (lists ? RUNTIME['buf_list.h'] : '');
 export const BUF_EXPORTS = RUNTIME['buf_exports.h'];

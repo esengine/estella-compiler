@@ -167,6 +167,11 @@ export function mixOf(types: readonly EirType[]): EirType | null {
     return of.length === 0 ? null : withNil(of.length === 1 ? of[0]! : { k: 'mix', of }, nil);
 }
 
+/** What `throw` throws and `catch` is given, `error` the module's shape of an Error: a value of any type that is no other object. */
+export const thrownType = (error: string): EirType => ({ k: 'mix', of: [{ k: 'f64' }, { k: 'bool' }, { k: 'string' }, { k: 'obj', name: error }], nil: 3 });
+/** The field of an Error's shape that says of which class it was made: what `instanceof` asks. */
+export const ERROR_CLASS = '%class';
+
 /** The field of a family's shape that says which of its types an object is. */
 export const KIND = '%kind';
 
@@ -202,6 +207,8 @@ export interface StructDef {
      * apart by the id. A call of one is a call of CALL + the shape's name, which calls the function the id says.
      */
     readonly fn?: { readonly params: readonly EirType[]; readonly ret: EirType; readonly envs: readonly FnEnv[] };
+    /** JS's Error, of whichever of its classes `%class` says: only a throw hands one to JS. */
+    readonly error?: boolean;
     /** Made for the module's own ends, and no type of the program's: a function's environment, a shared local. */
     readonly own?: boolean;
     /**
@@ -688,7 +695,24 @@ export type Stmt =
         readonly cond: Expr;
         readonly then: readonly Stmt[];
         readonly otherwise: readonly Stmt[];
-    };
+    }
+    /** Leaves for the innermost `try` it is in, with `value` thrown: of type THROWN. */
+    | { readonly s: 'throw'; readonly value: Expr }
+    /** `body`, and if anything in it or in what it calls throws, `handler`, what was thrown in local `caught` (null: dropped). */
+    | { readonly s: 'try'; readonly body: readonly Stmt[]; readonly caught: number | null; readonly handler: readonly Stmt[] }
+    /** `body`, which a `leave` of its number goes on past, from inside any loop or try in it. */
+    | { readonly s: 'block'; readonly id: number; readonly body: readonly Stmt[] }
+    | { readonly s: 'leave'; readonly block: number };
+
+/** The statements directly inside `s`, in each list it holds. */
+export function bodiesOf(s: Stmt): readonly (readonly Stmt[])[] {
+    switch (s.s) {
+        case 'if': return [s.then, s.otherwise];
+        case 'while': case 'rowLoop': case 'block': return [s.body];
+        case 'try': return [s.body, s.handler];
+        default: return [];
+    }
+}
 
 /** A local's name and type; the name is for diagnostics and printing only. */
 export interface Local {
@@ -885,7 +909,12 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
 }
 
 function stmtText(s: Stmt, locals: ReadonlyMap<number, Local>, indent: string): string[] {
+    const inside = (body: readonly Stmt[]): string[] => body.flatMap((b) => stmtText(b, locals, `${indent}  `));
     switch (s.s) {
+        case 'throw': return [`${indent}throw ${exprText(s.value, locals)}`];
+        case 'try': return [`${indent}try {`, ...inside(s.body), `${indent}} catch (${s.caught === null ? '' : locals.get(s.caught)?.name ?? `%${s.caught}`}) {`, ...inside(s.handler), `${indent}}`];
+        case 'block': return [`${indent}block ${s.id} {`, ...inside(s.body), `${indent}}`];
+        case 'leave': return [`${indent}leave ${s.block}`];
         case 'rowLoop': {
             const names = s.binds.map((b) => locals.get(b)?.name ?? `%${b}`);
             const ent = s.entity === null ? '_' : (locals.get(s.entity)?.name ?? `%${s.entity}`);
@@ -991,6 +1020,7 @@ export function exprsOf(s: Stmt): readonly Expr[] {
         case 'store': return [s.index, s.value];
         case 'emit': return s.args;
         case 'if': case 'while': return [s.cond];
-        case 'random': case 'rowLoop': case 'break': case 'continue': return [];
+        case 'throw': return [s.value];
+        case 'random': case 'rowLoop': case 'break': case 'continue': case 'try': case 'block': case 'leave': return [];
     }
 }

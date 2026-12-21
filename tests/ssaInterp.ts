@@ -10,7 +10,7 @@
  *          read (JS's undefined), which only an observer looks at.
  */
 import { listOpRaw, START, textOp, type FnArg, type FnObject, type SsaFn, type SsaInst } from '../src/index';
-import { bufOp, isKind, mixOp, collOp } from '../src/interp';
+import { bufOp, caughtOf, errorOf, isKind, mixOp, collOp, Thrown } from '../src/interp';
 
 type Value = number | boolean | FnObject | ArrayLike<number> | undefined;
 
@@ -29,7 +29,11 @@ function walk(o: FnObject, path: readonly string[]): { owner: FnObject; key: str
 }
 
 export function runSsa(fns: ReadonlyMap<string, SsaFn>, name: string, args: readonly FnArg[], observe?: Observer): Value {
-    return run(fns, fns.get(name)!, args.map((a) => ({ value: a as Value, undef: false })), observe).value;
+    try {
+        return run(fns, fns.get(name)!, args.map((a) => ({ value: a as Value, undef: false })), observe).value;
+    } catch (e) {
+        throw e instanceof Thrown ? errorOf(e.value) : e;
+    }
 }
 
 /** Each module's variables, given their first values the first time one is asked for. */
@@ -58,6 +62,8 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
     };
     const num = (id: number): number => get(id).value as number;
     let prev = -1;
+    let scope: { from: number; to: number } | null = null;
+    let taken: unknown;
     let at = 0;
     for (let steps = 0; ; steps++) {
         if (steps > 50_000_000) throw new Error(`ssa interp: ${f.name} does not end`);
@@ -66,9 +72,13 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
         const k = block.preds.indexOf(prev);
         const incoming = block.phis.map((p) => get(p.args[k]!));
         block.phis.forEach((p, i) => set(p, incoming[i]!));
+        try {
         for (const inst of block.insts) {
             const a = inst.args;
             switch (inst.op) {
+                case 'raised': scope = inst.scope > 0 ? { from: at, to: (block.term as { then: number }).then } : null; set(inst, { value: false, undef: false }); break;
+                case 'caught': set(inst, { value: taken as Value, undef: taken === undefined }); break;
+                case 'raise': throw new Thrown(get(a[0]!).value);
                 case 'param': set(inst, args[inst.index]!); break;
                 case 'const': set(inst, { value: inst.value, undef: false }); break;
                 case 'dead': throw new Error(`ssa interp: a dead value ran in ${f.name}`);
@@ -206,6 +216,15 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                 }
                 case 'phi': throw new Error('ssa interp: a phi among instructions');
             }
+        }
+        } catch (e) {
+            // To the handler, as from the last place that said a throw goes there.
+            if (!scope) throw e;
+            taken = caughtOf(e);
+            prev = scope.from;
+            at = scope.to;
+            scope = null;
+            continue;
         }
         const t = block.term!;
         if (t.k === 'return') return t.value === null ? { value: undefined, undef: false } : get(t.value);

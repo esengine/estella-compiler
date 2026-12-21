@@ -19,7 +19,7 @@
  *          loop as written (codegen/emitLoops.ts). The region's facts come from the function analysed again taking those
  *          values to be whole (ranges.ts analyzeRegion): an assumption reaches no other function.
  */
-import { partsOf, type EirFn, type Expr, type Stmt } from './eir';
+import { bodiesOf, partsOf, type EirFn, type Expr, type Stmt } from './eir';
 import { analyzeModule, analyzeRegion, insideArray, INT32_BOUNDS as INT32, join, WHOLE, type Bounds, type Range, type Ranges } from './ranges';
 import { wholeRange } from './reprs';
 import { buildSsa, type SsaFn, type ValueId } from './ssa';
@@ -149,6 +149,9 @@ function regionUses(loop: Stmt & { s: 'while' }): RegionUses {
                 case 'emit': st.args.forEach(expr); break;
                 case 'if': expr(st.cond); stmts(st.then); stmts(st.otherwise); break;
                 case 'while': expr(st.cond); stmts(st.body); break;
+                case 'throw': expr(st.value); break;
+                case 'try': stmts(st.body); stmts(st.handler); break;
+                case 'block': stmts(st.body); break;
                 case 'rowLoop': stmts(st.body); break;
                 default: break;
             }
@@ -198,7 +201,7 @@ function localsIn(e: Expr, out: Set<number> = new Set()): Set<number> {
 function outerLoops(body: readonly Stmt[], out: (Stmt & { s: 'while' })[] = []): (Stmt & { s: 'while' })[] {
     for (const s of body) {
         if (s.s === 'while') out.push(s);
-        else if (s.s === 'if') { outerLoops(s.then, out); outerLoops(s.otherwise, out); }
+        else for (const b of bodiesOf(s)) outerLoops(b, out);
     }
     return out;
 }

@@ -6,7 +6,7 @@
  */
 
 import type { SysPlan } from '../abi';
-import { partsOf, type EirFn, type EirModule, type EirSystem, type Expr, type Place, type Stmt } from '../eir';
+import { bodiesOf, partsOf, type EirFn, type EirModule, type EirSystem, type Expr, type Place, type Stmt } from '../eir';
 
 /** Every local `stmts` reads, into `out`: what the output declares, so it has no variable the compiler warns about. */
 export function readsOf(stmts: readonly Stmt[], out: Set<number>): void {
@@ -49,6 +49,9 @@ export function readsOf(stmts: readonly Stmt[], out: Set<number>): void {
             case 'if': expr(s.cond); readsOf(s.then, out); readsOf(s.otherwise, out); break;
             case 'rowLoop': place(s.query); readsOf(s.body, out); break;
             case 'while': expr(s.cond); readsOf(s.body, out); break;
+            case 'throw': expr(s.value); break;
+            case 'try': case 'block': for (const b of bodiesOf(s)) readsOf(b, out); break;
+            case 'leave': break;
         }
     }
 }
@@ -60,19 +63,13 @@ export function loopBound(stmts: readonly Stmt[], out: Set<number>): void {
             if (s.entity !== null) out.add(s.entity);
             for (const b of s.binds) out.add(b);
             loopBound(s.body, out);
-        } else if (s.s === 'if') {
-            loopBound(s.then, out);
-            loopBound(s.otherwise, out);
-        } else if (s.s === 'while') {
-            loopBound(s.body, out);
-        }
+        } else for (const b of bodiesOf(s)) loopBound(b, out);
     }
 }
 
 export function hasEmit(stmts: readonly Stmt[], only?: (s: Extract<Stmt, { s: 'emit' }>) => boolean): boolean {
     return stmts.some((s) => (s.s === 'emit' && (!only || only(s)))
-        || ((s.s === 'rowLoop' || s.s === 'while') && hasEmit(s.body, only))
-        || (s.s === 'if' && (hasEmit(s.then, only) || hasEmit(s.otherwise, only))));
+        || bodiesOf(s).some((b) => hasEmit(b, only)));
 }
 
 /** The string literals the emitted code holds, sorted and once each. */
@@ -139,6 +136,8 @@ export function calledFns(module: EirModule, systems: readonly EirSystem[]): str
                 case 'if': visitExpr(s.cond); visit(s.then); visit(s.otherwise); break;
                 case 'rowLoop': visit(s.body); break;
                 case 'while': visitExpr(s.cond); visit(s.body); break;
+                case 'throw': visitExpr(s.value); break;
+                case 'try': case 'block': bodiesOf(s).forEach(visit); break;
             }
         }
     };
@@ -172,17 +171,14 @@ export function writesCommands(sys: EirSystem, plan: SysPlan): boolean {
 
 /** Whether any statement in `list`, at any depth, is one of `set`. */
 export function holdsAny(list: readonly Stmt[], set: { has(s: Stmt): boolean }): boolean {
-    return list.some((st) => set.has(st)
-        || (st.s === 'if' && (holdsAny(st.then, set) || holdsAny(st.otherwise, set)))
-        || ((st.s === 'while' || st.s === 'rowLoop') && holdsAny(st.body, set)));
+    return list.some((st) => set.has(st) || bodiesOf(st).some((b) => holdsAny(b, set)));
 }
 
 /** The object locals a body makes a new object for, each needing storage of its own. */
 export function storedObjects(stmts: readonly Stmt[], out: number[] = []): number[] {
     for (const s of stmts) {
         if (s.s === 'let' && s.value.type.k === 'struct' && (s.value.e === 'object' || s.value.e === 'call')) out.push(s.id);
-        else if (s.s === 'if') { storedObjects(s.then, out); storedObjects(s.otherwise, out); }
-        else if (s.s === 'while' || s.s === 'rowLoop') storedObjects(s.body, out);
+        else for (const b of bodiesOf(s)) storedObjects(b, out);
     }
     return out;
 }

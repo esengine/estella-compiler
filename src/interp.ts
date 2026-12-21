@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { CTOR_OF, START, STR_RECEIVER_OPS, type ArrayElem, type MixKind, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { ERROR_CLASS, CTOR_OF, START, STR_RECEIVER_OPS, type ArrayElem, type MixKind, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -394,6 +394,32 @@ function returned(out: Exit): Exit {
     return out === RETURNED_UNDEFINED ? undefined : out;
 }
 
+/** A `leave` on its way to the end of its block. */
+class Left {
+    constructor(readonly block: number) {}
+}
+
+/** A value the program threw, apart from what the interpreter itself throws. */
+export class Thrown {
+    constructor(readonly value: unknown) {}
+}
+
+/** What a `catch` is given for `e`: a value thrown, or an Error of the module's for one JS throws; a fault of the interpreter's goes on. */
+export function caughtOf(e: unknown): unknown {
+    if (e instanceof Thrown) return e.value;
+    if (e instanceof TypeError || e instanceof RangeError) return { [ERROR_CLASS]: e.name, name: e.name, message: e.message };
+    throw e;
+}
+
+/** `v`, thrown out of the module, as JS is given it: an Error of its class, or the value. */
+export function errorOf(v: unknown): unknown {
+    if (typeof v !== 'object' || v === null) return v;
+    const { name, message, [ERROR_CLASS]: cls } = v as Record<string, string>;
+    const made = new ((globalThis as unknown as Record<string, ErrorConstructor>)[cls!]!)(message);
+    if (made.name !== name) made.name = name!;
+    return made;
+}
+
 function exec(
     stmts: readonly Stmt[], frame: Frame, fns: Fns, host: EirHost, owners: Owners,
 ): Exit {
@@ -408,6 +434,26 @@ function exec(
                 }
             case 'continue': return NEXT_ROW;
             case 'break': return NO_MORE_ROWS;
+            case 'throw': throw new Thrown(evalExpr(s.value, frame, fns, host, owners));
+            case 'try': {
+                let out: Exit;
+                try {
+                    out = exec(s.body, frame, fns, host, owners);
+                } catch (e) {
+                    const v = caughtOf(e);
+                    if (s.caught !== null) frame.set(s.caught, v);
+                    out = exec(s.handler, frame, fns, host, owners);
+                }
+                if (out !== undefined) return out;
+                break;
+            }
+            case 'block': {
+                const out = exec(s.body, frame, fns, host, owners);
+                if ((out as unknown) instanceof Left && (out as unknown as Left).block === s.id) break;
+                if (out !== undefined) return out;
+                break;
+            }
+            case 'leave': return new Left(s.block) as unknown as Exit;
             case 'let':
                 frame.set(s.id, evalExpr(s.value, frame, fns, host, owners));
                 break;
@@ -627,7 +673,12 @@ export function callFn(fns: Fns, name: string, args: readonly FnArg[]): number |
     return withAnyEngine(() => {
         const frame = new Frame();
         def.params.forEach((p, i) => frame.set(p.id, args[i]));
-        const out = returned(exec(def.body, frame, fns, NO_WORLD, new Map()));
+        let out: ReturnType<typeof returned>;
+        try {
+            out = returned(exec(def.body, frame, fns, NO_WORLD, new Map()));
+        } catch (e) {
+            throw e instanceof Thrown ? errorOf(e.value) : e;
+        }
         if (def.ret.k === 'void') return undefined;
         if (def.ret.nil || def.ret.k === 'obj' || def.ret.k === 'string') return out as unknown as FnObject;
         if (typeof out !== 'number' && typeof out !== 'boolean' && typeof out !== 'string' && (typeof out !== 'object' || out === null)) {

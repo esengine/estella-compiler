@@ -446,7 +446,9 @@ export function analyzeRanges(
             case 'mix': return i.type.nil ? { ...NONE, undef: a[0]!.undef, nul: a[0]!.nul === true } : NONE;
             // Of another type than it was said to be, it is nothing.
             case 'pick': return i.type.k === 'f64' ? TOP : { ...NONE, undef: i.type.k !== 'bool' };
-            case 'is': case 'mop': case 'absent': return NONE;
+            case 'is': case 'mop': case 'absent': case 'raised': case 'raise': return NONE;
+            // One nothing names is anything at all.
+            case 'caught': return i.type.k === 'f64' ? TOP : NONE;
             case 'bop': {
                 if (i.fn === 'length') return { ...NONE, lo: 0, hi: 4294967295 };
                 const elem = (f.values[i.args[0]!]?.type as { elem?: ArrayElem } | undefined)?.elem;

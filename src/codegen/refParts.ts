@@ -8,7 +8,7 @@
  *          their runtime from one answer, so a value one of them can hold the other can too.
  */
 import {
-    allocRuntime, anyListRuntime, anyRuntime, collRuntime, bufRuntime, cycleKinds, cycleRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
+    allocRuntime, anyListRuntime, anyRuntime, collRuntime, errorRuntime, bufRuntime, cycleKinds, cycleRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
     stringListRuntime, stringRuntime, type CollKey, type CollVal,
 } from '../runtime';
 import { collKind, heldBy, nativeElem, cyclicShapes, type EirFn, type EirType, type StructDef } from '../eir';
@@ -24,6 +24,8 @@ export interface RefParts {
     readonly nilStrings: boolean;
     /** Values of one of several types. */
     readonly mixes: boolean;
+    /** It throws values of its own, or catches. */
+    readonly errors: boolean;
     /** Arrays of what no other array holds. */
     readonly anyLists: boolean;
     /** Its types allow values that hold each other. */
@@ -46,6 +48,7 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
         // One of several types is made a string by the runtime that says which it is.
         strings: shown.includes('"k":"string"') || mixes,
         mixes,
+        errors: shown.includes('"s":"throw"') || shown.includes('"s":"try"'),
         anyLists,
         lists: shown.includes('"k":"list","elem":{"k":"f64"}'),
         // A method's receiver that may be nothing throws, which the objects' runtime does.
@@ -124,6 +127,7 @@ export function refRuntimeOf(p: RefParts): string {
         p.mixes ? anyRuntime([...(p.lists ? ['LIST'] : []), ...(p.objectLists ? ['OLIST'] : []), ...(p.stringLists ? ['SLIST'] : []), ...(p.objects ? ['OBJ'] : []), ...(p.bufs ? ['BUF'] : []),
             ...(p.anyLists ? ['ALIST'] : []), ...(p.collections.length > 0 ? ['COLL'] : [])]) : '',
         p.anyLists ? anyListRuntime() : '',
+        p.errors ? errorRuntime() : '',
         p.collections.length > 0 ? collectionKeysRuntime(p.collections.some((c) => c[0] === 'm')) : '',
         ...p.collections.map((c) => collectionRuntime(c[0] as CollKey, (c[1] ?? null) as CollVal | null)),
         p.cycles ? cycleKinds(p.objectLists, p.anyLists, p.collections.length > 0) : '',
