@@ -14,7 +14,7 @@
  *          wrong, not a source file that was outside the subset.
  */
 import { engine } from './engine';
-import { bodiesOf,
+import { holds, isRef, bodiesOf,
     MATH_FNS, F64, sameType,
     type CompShape, type EirFn, type EirSystem, type EirType, type Expr, type Local, type Place, type Stmt,
     typeName, withNil, mayHold,
@@ -184,13 +184,13 @@ class Verifier {
             case 'mix': {
                 const t = this.exprType(e.v);
                 // Of one of fewer types where a test told it so: held alike, it need only have some of them.
-                const from = t?.k === 'mix' ? t.of.filter((x) => (e.type as { of: readonly EirType[] }).of.some((y) => sameType(x, y))) : t ? [withNil(t, 0)] : [];
-                if (e.type.k !== 'mix' || from.length === 0 || from.some((x) => !(e.type as { of: readonly EirType[] }).of.some((y) => sameType(x, y)))) this.fail(`a ${t ? typeName(t) : '?'} as a ${typeName(e.type)}`);
+                const from = t?.k === 'mix' ? t.of.filter((x) => e.type.k === 'mix' && holds(e.type, x)) : t ? [withNil(t, 0)] : [];
+                if (e.type.k !== 'mix' || from.length === 0 || from.some((x) => !holds(e.type as EirType & { k: 'mix' }, x)) || (t?.k === 'mix' && t.open && !e.type.open && e.type.of.some((x) => isRef(x) && x.k !== 'string'))) this.fail(`a ${t ? typeName(t) : '?'} as a ${typeName(e.type)}`);
                 return e.type;
             }
             case 'pick': {
                 const t = this.exprType(e.v);
-                if (t && (t.k !== 'mix' || !t.of.some((x) => sameType(x, withNil(e.type, 0))))) this.fail(`a ${typeName(t)} picked as a ${typeName(e.type)}`);
+                if (t && (t.k !== 'mix' || !holds(t, withNil(e.type, 0)))) this.fail(`a ${typeName(t)} picked as a ${typeName(e.type)}`);
                 return e.type;
             }
             case 'is': {

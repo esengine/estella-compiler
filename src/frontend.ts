@@ -63,7 +63,7 @@ import {
     EXACT_FNS, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type LeafEnc, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
-    type MathFn, type ArrayElem, typeName, mayHold, heldElem, bodiesOf, ERROR_CLASS, thrownType, KIND, mixKind, mixOf, type FamilyMember, type MixKind, CALL, START, STATE, usesState, ARRAY_CTORS, type FnEnv, type StructDef, isRef, heldBy, sameType, withNil, type Nil,
+    type MathFn, type ArrayElem, typeName, mayHold, heldElem, bodiesOf, ERROR_CLASS, thrownType, KIND, mixKind, mixOf, OPEN, holds, type FamilyMember, slotOf, keptIn, type MixKind, CALL, START, STATE, usesState, ARRAY_CTORS, type FnEnv, type StructDef, isRef, heldBy, sameType, withNil, type Nil,
 } from './eir';
 
 /** How a module function's types are read: through the checker, objects included. */
@@ -96,6 +96,8 @@ export interface ModuleTypes {
     thrown(): EirType;
     /** Which of the types of family `name` an object literal of type `t` makes. */
     memberOf(name: string, t: ts.Type): number;
+    /** Whether JS would read a `from` as the `to` a program says it is, though each is held as something else. */
+    mayRead(from: EirType, to: EirType): boolean;
     /** What in a type that has no EIR type is not compiled, as a refusal says it: `Hit.owner is a function`. */
     blame(t: ts.Type): string;
 }
@@ -319,9 +321,10 @@ function concat(a: Expr, b: Expr): Expr {
 
 /** An object shape or an array of numbers: what a parameter's checker type may lower to beyond the annotations. */
 /** JS's `a + b` where a side is a string: joined as concat, but checked by the range analysis (see StrOp 'plus'). */
-function plus(a: Expr, b: Expr): Expr {
+function plus(a: Expr, b: Expr, types: readonly [EirType, EirType]): Expr {
     const joined = concat(a, b);
-    return joined.e === 'strop' && joined.op === 'concat' ? { ...joined, op: 'plus' } : joined;
+    const made = types[0].k !== 'string' ? 0 : types[1].k !== 'string' ? 1 : undefined;
+    return joined.e === 'strop' && joined.op === 'concat' ? { ...joined, op: 'plus', ...(made !== undefined ? { made } : {}) } : joined;
 }
 
 /** String(e) of a string: itself, but where it may be undefined (an array's element), the string "undefined". */
@@ -1281,6 +1284,7 @@ throw new NotInSubset(p.type ?? p, this.types
     /** Field `name` of `v`, an object held either way. */
     private partOf(node: ts.Node, v: Expr, name: string): Expr {
         const def = v.type.k === 'obj' || v.type.k === 'struct' ? this.types!.structs.get(v.type.name) : undefined;
+        if (def?.family?.some((m) => slotOf(m, name) !== name)) throw new NotInSubset(node, `a pattern over '${name}', which types used together have as something else each`);
         const type = def?.fields.find(([n]) => n === name)?.[1];
         if (!type) throw new NotInSubset(node, `'${name}' is not a field of ${def?.name ?? `a ${typeName(v.type)}`}`);
         if (v.type.k === 'obj') return { e: 'oop', op: 'get', args: [v], field: name, type };
@@ -1338,7 +1342,7 @@ throw new NotInSubset(p.type ?? p, this.types
         if (e.e === 'nil' && ((want.nil ?? 0) & e.which)) return { ...e, type: want };
         if (want.k === 'mix' && e.e !== 'nil' && !(e.type.nil && e.type.nil & ~(want.nil ?? 0))) {
             const from = e.type.k === 'mix' ? e.type.of : [withNil(e.type, 0)];
-            if (from.every((x) => want.of.some((y) => sameType(x, y)))) return { e: 'mix', v: e, type: want };
+            if (e.type.k === 'mix' && e.type.open ? want.open : from.every((x) => holds(want, x))) return { e: 'mix', v: e, type: want };
             // One it holds as another of its kind: a function of fewer arguments.
             const like = e.type.k === 'mix' || e.type.nil ? undefined : want.of.find((y) => mixKind(y) === mixKind(e.type));
             if (like && this.fnOf(like)) return { e: 'mix', v: this.fit(node, e, like, what), type: want };
@@ -1400,6 +1404,7 @@ throw new NotInSubset(p.type ?? p, this.types
 
     /** The kinds `typeof` calls `word`, of those `t` may be; null is an object to it. */
     private kindsCalled(t: EirType, word: string): readonly MixKind[] {
+        if (t.k === 'mix' && t.open && (word === 'function' || word === 'object')) return [word === 'function' ? 'fn' : 'ref'];
         return (t.k === 'mix' ? t.of : [withNil(t, 0)]).flatMap((x): MixKind[] => {
             const kind = mixKind(x);
             const called = x.k === 'f64' ? 'number' : x.k === 'bool' ? 'boolean' : x.k === 'string' ? 'string' : this.fnOf(x) ? 'function' : 'object';
@@ -1408,13 +1413,14 @@ throw new NotInSubset(p.type ?? p, this.types
     }
 
     /** Whether `e` is one of `kinds`, or a nothing of `nil`. */
-    private isOf(e: Expr, kinds: readonly MixKind[], nil: number): Expr {
+    private isOf(e: Expr, kinds: readonly MixKind[], nil: number, shape?: string): Expr {
         const no: Expr = { e: 'const', value: false, type: BOOL };
         const or = (l: Expr, r: Expr): Expr => (l === no ? r : r === no ? l : { e: 'logic', op: '||', l, r, type: BOOL });
         return this.reading(e, (v) => {
             const has = (v.type.nil ?? 0) & nil;
             const nothing: Expr = has ? { e: 'isnil', which: has as Nil, v, type: BOOL } : no;
-            if (v.type.k === 'mix') return or(nothing, kinds.length === 0 ? no : { e: 'is', kinds, v, type: BOOL });
+            if (v.type.k === 'mix' && kinds[0] === 'ref') return or(nothing, { e: 'logic', op: '&&', l: { e: 'is', kinds, v, type: BOOL }, r: { e: 'not', v: { e: 'is', kinds: ['fn'], v, type: BOOL }, type: BOOL }, type: BOOL });
+            if (v.type.k === 'mix') return or(nothing, kinds.length === 0 ? no : { e: 'is', kinds, v, ...(shape && v.type.open ? { shape } : {}), type: BOOL });
             // Of one type: it is that wherever it is something.
             if (kinds.length === 0) return nothing;
             const rest = (v.type.nil ?? 0) & ~nil;
@@ -1486,9 +1492,9 @@ throw new NotInSubset(p.type ?? p, this.types
         if (error) {
             const e = this.nilExpr(node.left);
             const own = this.types!.errorType();
-            if (!(e.type.k === 'mix' ? e.type.of : [withNil(e.type, 0)]).some((t) => sameType(t, own))) return this.isOf(e, [], 0);
+            if (!(e.type.k === 'mix' ? e.type.of : [withNil(e.type, 0)]).some((t) => sameType(t, own)) && !(e.type.k === 'mix' && e.type.open)) return this.isOf(e, [], 0);
             return this.reading(e, (v) => {
-                const is = this.isOf(v, ['obj'], 0);
+                const is = this.isOf(v, ['obj'], 0, own.name);
                 if (error === 'Error') return is;
                 const one: Expr = v.type.k === 'mix' ? { e: 'pick', v, type: own } : v.type.nil ? { e: 'as', v, type: own } : v;
                 return { e: 'logic', op: '&&', l: is, type: BOOL, r: { e: 'strop', op: 'eq', type: BOOL, args: [{ e: 'oop', op: 'get', args: [one], field: ERROR_CLASS, type: STRING }, { e: 'text', value: error, type: STRING }] } };
@@ -1499,9 +1505,9 @@ throw new NotInSubset(p.type ?? p, this.types
         const self = this.types!.of(this.types!.checker.getTypeAtLocation(made.cls!));
         const e = this.nilExpr(node.left);
         const of = e.type.k === 'mix' ? e.type.of : [withNil(e.type, 0)];
-        const is = self && of.some((t) => sameType(t, self));
+        const is = self && (of.some((t) => sameType(t, self)) || (e.type.k === 'mix' && e.type.open));
         if (!is && of.some((t) => t.k === 'obj')) return this.isOf(e, [], 0);
-        return this.isOf(e, is ? ['obj'] : [], 0);
+        return this.isOf(e, is ? ['obj'] : [], 0, self?.k === 'obj' ? self.name : undefined);
     }
 
     /** The library's Error, or one of the classes JS has of it, that `node` names, or null. */
@@ -1536,13 +1542,14 @@ throw new NotInSubset(p.type ?? p, this.types
         if (!this.names || !ts.isPropertyAccessExpression(callee) || callee.name.text !== 'isArray' || !ts.isIdentifier(callee.expression)
             || callee.expression.text !== 'Array' || this.tryLookup('Array') || node.arguments.length !== 1) return null;
         const e = this.nilExpr(node.arguments[0]!);
+        if (e.type.k === 'mix' && e.type.open) return this.isOf(e, ['list', 'olist', 'slist', 'alist', 'tuple'], 0);
         const kinds = (e.type.k === 'mix' ? e.type.of : [withNil(e.type, 0)]).filter((t) => t.k === 'list' || this.tupleOf(t)).map((t) => mixKind(t)!);
         return this.isOf(e, kinds, 0);
     }
 
     /** `x.length`, or `x[i]`, of one that is an array, a typed array or a string, whichever it is; null where some of them has none. */
     private ofEach(e: Expr, read: (v: Expr) => Expr | null): Expr | null {
-        if (e.type.k !== 'mix' || e.type.nil) return null;
+        if (e.type.k !== 'mix' || e.type.nil || e.type.open) return null;
         const { of } = e.type;
         return this.reading(e, (v) => {
             const each = of.map((t) => [mixKind(t)!, read({ e: 'pick', v, type: t })] as const);
@@ -1703,7 +1710,7 @@ throw new NotInSubset(p.type ?? p, this.types
     private chain(node: ts.Expression, q: ts.PropertyAccessExpression | ts.ElementAccessExpression | ts.CallExpression): Expr {
         const base = this.nilExpr(q.expression);
         return this.reading(base, (v) => {
-            this.standing.set(q.expression, v.type.nil ? { e: 'as', v, type: withNil(v.type, 0) } : v);
+            this.standing.set(q.expression, this.something(q.expression, v));
             this.tested.add(q);
             const rest = this.nilExpr(node);
             this.standing.delete(q.expression);
@@ -1731,12 +1738,44 @@ throw new NotInSubset(p.type ?? p, this.types
             const member = (ts.isPropertyAccessExpression(at.parent) || ts.isElementAccessExpression(at.parent)) && at.parent.expression === at;
             return !nil && plain !== e && !member && ['list', 'buf', 'set', 'map'].includes(plain.type.k) ? this.trusted(node, e) : plain;
         }
-        // One of fewer types, or of one.
-        const to = this.types.of(said);
+        return this.among(node, plain, said, nil);
+    }
+
+    /** `v`, what `node` gave, where it is known not to be nothing. */
+    private something(node: ts.Expression, v: Expr): Expr {
+        const plain: Expr = v.type.nil ? { e: 'as', v, type: withNil(v.type, 0) } : v;
+        const { checker } = this.types!;
+        return plain.type.k === 'mix' ? this.among(node, plain, checker.getNonNullableType(checker.getTypeAtLocation(node)), 0) : plain;
+    }
+
+    /** `x as T` of one of any type, or null for any other: a number, a boolean or a string by TypeScript's word, and anything held by reference where it is one. */
+    private saidToBe(node: ts.AsExpression | ts.TypeAssertion, known: EirType): Expr | null {
+        let x: ts.Expression = node.expression;
+        while (ts.isParenthesizedExpression(x)) x = x.expression;
+        const from = this.types!.of(this.types!.checker.getTypeAtLocation(x));
+        if (from?.k !== 'mix' || !from.open || (known.k === 'mix' && known.open)) return null;
+        // `x as unknown as T` of what is a T.
+        const v = this.nilExpr(x);
+        if (v.type.k === 'mix' && !v.type.open && !known.nil && holds(v.type, known)) return this.trusted(node, { e: 'pick', v, type: known });
+        if (v.type.k !== 'mix' || !v.type.open) return this.fit(node, v, known);
+        if (v.e === 'mix' && sameType(v.v.type, known)) return v.v;
+        if (known.k === 'mix') {
+            if (known.of.some((t) => isRef(t) && t.k !== 'string')) throw new NotInSubset(node, `an unknown said to be a ${typeName(known)}: test which it is`);
+            return { e: 'mix', v, type: known };
+        }
+        if (known.k === 'struct' || known.k === 'array') throw new NotInSubset(node, `an unknown said to be a ${typeName(known)}`);
+        const as: Expr = { e: 'pick', v, type: known };
+        return known.nil ? as : this.trusted(node, as);
+    }
+
+    /** `plain`, one of several types, as the fewer or the one TypeScript says it is. */
+    private among(node: ts.Expression, plain: Expr, said: ts.Type, nil: number): Expr {
+        const to = this.types!.of(said);
+        if (plain.type.k !== 'mix') return plain;
         if (!to || sameType(withNil(to, 0), withNil(plain.type, 0))) return plain;
-        const { of } = plain.type;
-        if (to.k === 'mix') return to.of.every((x) => of.some((y) => sameType(x, y))) ? { e: 'mix', v: plain, type: withNil(to, nil) } : plain;
-        return of.some((y) => sameType(y, withNil(to, 0))) && !nil ? this.trusted(node, { e: 'pick', v: plain, type: withNil(to, 0) }) : plain;
+        // Said to be of any type, it is still one of those it was known to be of.
+        if (to.k === 'mix') return !to.open && to.of.every((x) => holds(plain.type as EirType & { k: 'mix' }, x) && (!isRef(x) || x.k === 'string' || !(plain.type as { open?: true }).open)) ? { e: 'mix', v: plain, type: withNil(to, nil) } : plain;
+        return holds(plain.type, withNil(to, 0)) && !nil ? this.trusted(node, { e: 'pick', v: plain, type: withNil(to, 0) }) : plain;
     }
 
     /**
@@ -2524,7 +2563,7 @@ throw new NotInSubset(p.type ?? p, this.types
         if (q) {
             const pre: Stmt[] = [];
             const base = this.once(this.nilExpr(q.expression), pre);
-            this.standing.set(q.expression, base.type.nil ? { e: 'as', v: base, type: withNil(base.type, 0) } : base);
+            this.standing.set(q.expression, this.something(q.expression, base));
             this.tested.add(q);
             const then = this.callStmt(node);
             this.standing.delete(q.expression);
@@ -2913,7 +2952,7 @@ throw new NotInSubset(p.type ?? p, this.types
         }
         if (ts.isPropertyAccessExpression(to) && !this.names?.entry(to.name)) {
             const o = this.objOf(to.expression);
-            if (o) return set(o, to.name.text, this.objField(to, o, to.name.text));
+            if (o) { const f = this.objField(to, o, to.name.text); return set(o, f.name, f.type); }
         }
         const entry = this.entryAt(to);
         if (entry) return [{ s: 'do', value: { e: 'cop', op: 'set', args: [entry.t, entry.key, plain(entry.t.type.value)], type: VOID } }];
@@ -2988,7 +3027,8 @@ throw new NotInSubset(p.type ?? p, this.types
             if (!name || !(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) {
                 throw new NotInSubset(prop, 'an object literal field must be `name: value` or `name`');
             }
-            const field = def.fields.find(([n]) => n === name);
+            const slot = def.family ? slotOf(def.family[member]!, name) : name;
+            const field = def.fields.find(([n]) => n === slot);
             if (!field) throw new NotInSubset(prop, `'${name}' is not a field of ${def.name}`);
             const init = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
             let value: Expr;
@@ -3004,10 +3044,10 @@ throw new NotInSubset(p.type ?? p, this.types
                 value = this.valueFor(init, field[1], `field '${name}'`);
             }
             if (!sameType(value.type, field[1])) throw new NotInSubset(init, `field '${name}' is a ${typeName(field[1])}, not a ${typeName(value.type)}`);
-            given.set(name, value);
+            given.set(slot, value);
         }
         // Left out, a field is undefined; and one its own type has none of is not there.
-        if (def.family) for (const [n, ft] of def.fields) if (!given.has(n) && !def.family[member]!.fields.includes(n)) given.set(n, (ft.nil ?? 0) & 1 ? { e: 'nil', which: 1, type: ft } : { e: 'absent', type: ft });
+        if (def.family) for (const [n, ft] of def.fields) if (!given.has(n) && keptIn(def.family[member]!, n) === null) given.set(n, (ft.nil ?? 0) & 1 ? { e: 'nil', which: 1, type: ft } : { e: 'absent', type: ft });
         for (const [n, ft] of def.fields) if (!given.has(n) && (ft.nil ?? 0) & 1) given.set(n, { e: 'nil', which: 1, type: ft });
         for (const [n] of def.fields) if (!given.has(n)) throw new NotInSubset(node, `the object literal leaves out '${n}'`);
         // In the order written: JS evaluates them so, and a value may call something that writes.
@@ -3101,6 +3141,8 @@ throw new NotInSubset(p.type ?? p, this.types
             return { e: 'read', place: { p: 'local', id: local.id }, type: v.type };
         };
         const given = new Map<string, Expr>();
+        const member = def.family ? this.types!.memberOf(def.name, checker.getTypeAtLocation(node)) : -1;
+        const slot = (n: string): string => (def.family ? slotOf(def.family[member]!, n) : n);
         for (const prop of node.properties) {
             if (ts.isSpreadAssignment(prop)) {
                 const either = this.eitherLiteral(prop.expression);
@@ -3112,17 +3154,17 @@ throw new NotInSubset(p.type ?? p, this.types
                         return [n, ts.isPropertyAssignment(p) ? p.initializer : p.name];
                     })));
                     for (const n of new Set([...arms[0]!.keys(), ...arms[1]!.keys()])) {
-                        const want = def.fields.find(([m]) => m === n)?.[1];
+                        const want = def.fields.find(([m]) => m === slot(n))?.[1];
                         if (!want) throw new NotInSubset(prop, `a spread of '${n}', which ${def.name} has not`);
                         const [then, otherwise] = arms.map((arm): Expr => {
                             const x = arm.get(n);
                             if (x) return this.valueFor(x, want, `field '${n}'`);
-                            const was = given.get(n);
+                            const was = given.get(slot(n));
                             if (was) return was;
                             if (!((want.nil ?? 0) & 1)) throw new NotInSubset(prop, `a spread that may leave out '${n}'`);
                             return { e: 'nil', which: 1, type: want };
                         });
-                        given.set(n, hold({ e: 'select', cond, then: then!, otherwise: otherwise!, type: want }));
+                        given.set(slot(n), hold({ e: 'select', cond, then: then!, otherwise: otherwise!, type: want }));
                     }
                     continue;
                 }
@@ -3132,24 +3174,24 @@ throw new NotInSubset(p.type ?? p, this.types
                 const same = from.name === def.name;
                 if (from.family && !same) throw new NotInSubset(prop, 'a spread of one of several types into another');
                 for (const [n, t] of from.fields) {
-                    const want = def.fields.find(([m]) => m === n)?.[1];
+                    const to = same ? n : slot(n);
+                    const want = def.fields.find(([m]) => m === to)?.[1];
                     // More than the object is said to have: JS keeps it, and nothing here could read it.
                     if (!want) throw new NotInSubset(prop, `a spread of '${n}', which ${def.name} has not`);
                     // Left out it leaves what was there, and undefined it takes its place.
-                    if (from.optional?.includes(n) && given.has(n)) throw new NotInSubset(prop, `a spread over '${n}' of a field that may be left out`);
-                    given.set(n, this.fit(prop, hold({ e: 'oop', op: 'get', args: [o], field: n, type: t }), want, `field '${n}'`));
+                    if (from.optional?.includes(n) && given.has(to)) throw new NotInSubset(prop, `a spread over '${n}' of a field that may be left out`);
+                    given.set(to, this.fit(prop, hold({ e: 'oop', op: 'get', args: [o], field: n, type: t }), want, `field '${n}'`));
                 }
                 continue;
             }
             const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : null;
-            const want = name === null ? undefined : def.fields.find(([n]) => n === name)?.[1];
+            const want = name === null ? undefined : def.fields.find(([n]) => n === slot(name))?.[1];
             if (!name || !want || !(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) throw new NotInSubset(prop, 'an object literal field must be `name: value` or `name`');
-            given.set(name, hold(this.valueFor(ts.isPropertyAssignment(prop) ? prop.initializer : prop.name, want, `field '${name}'`)));
+            given.set(slot(name), hold(this.valueFor(ts.isPropertyAssignment(prop) ? prop.initializer : prop.name, want, `field '${name}'`)));
         }
         if (def.family) {
-            const member = this.types!.memberOf(def.name, checker.getTypeAtLocation(node));
             given.set(KIND, { e: 'const', value: member, type: F64 });
-            for (const [n, ft] of def.fields) if (!def.family[member]!.fields.includes(n) && n !== KIND && !given.has(n)) given.set(n, (ft.nil ?? 0) & 1 ? { e: 'nil', which: 1, type: ft } : { e: 'absent', type: ft });
+            for (const [n, ft] of def.fields) if (keptIn(def.family[member]!, n) === null && n !== KIND && !given.has(n)) given.set(n, (ft.nil ?? 0) & 1 ? { e: 'nil', which: 1, type: ft } : { e: 'absent', type: ft });
         }
         for (const [n, ft] of def.fields) if (!given.has(n) && (ft.nil ?? 0) & 1) given.set(n, { e: 'nil', which: 1, type: ft });
         for (const [n] of def.fields) if (!given.has(n)) throw new NotInSubset(node, `the object literal leaves out '${n}'`);
@@ -3194,17 +3236,27 @@ throw new NotInSubset(p.type ?? p, this.types
         return e.type.k === 'obj' ? e : null;
     }
 
-    /** A field of an `obj`'s shape, by name, or a refusal. */
-    private objField(node: ts.Node, o: Expr, name: string): EirType {
+    /** Field `name` of an `obj`'s shape, what `node` says being of the type it has there: where it is kept and as what, or a refusal. */
+    private objField(node: ts.Node, o: Expr, name: string): { readonly name: string; readonly type: EirType } {
         const def = this.types!.structs.get((o.type as { name: string }).name)!;
-        const field = def.fields.find(([n]) => n === name);
+        let slot = name;
+        const slots = new Set(def.family?.flatMap((m) => (m.fields.includes(name) ? [slotOf(m, name)] : [])));
+        if (slots.size > 1) {
+            // Kept apart by type, as some of the types used together have it as something else: which is what it is here.
+            const t = this.types!.of(this.types!.checker.getTypeAtLocation(node));
+            const parts = (x: EirType): readonly EirType[] => (x.k === 'mix' ? x.of : [withNil(x, 0)]);
+            const fits = t ? [...slots].filter((s) => { const held = parts(def.fields.find(([n]) => n === s)![1]); return parts(t).every((x) => held.some((h) => sameType(h, x))); }) : [];
+            if (fits.length !== 1) throw new NotInSubset(node, `'${name}' of types used together that have it as something else each, and not known here to be of one`);
+            slot = fits[0]!;
+        }
+        const field = def.fields.find(([n]) => n === slot);
         if (!field) throw new NotInSubset(node, `'${name}' is not a field of ${def.name}`);
-        return field[1];
+        return { name: slot, type: field[1] };
     }
 
     /** `o.f = v`, `o.f += v`, `o.f++` on an object held by reference. */
-    private fieldWrite(node: ts.Expression, target: ts.Expression, o: Expr, unary: boolean, name: string): Stmt[] {
-        const type = this.objField(target, o, name);
+    private fieldWrite(node: ts.Expression, target: ts.Expression, o: Expr, unary: boolean, said: string): Stmt[] {
+        const { name, type } = this.objField(target, o, said);
         const pre: Stmt[] = [];
         const reads = unary || (ts.isBinaryExpression(node) && node.operatorToken.kind !== ts.SyntaxKind.EqualsToken);
         // The object taken once, as JS takes it, though read and written.
@@ -3218,7 +3270,7 @@ throw new NotInSubset(p.type ?? p, this.types
         } else if (type.k === 'string' && !unary && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) {
             // The field read first (a field of undefined throws before the value is taken), then joined.
             const current = this.narrowed(target, { e: 'oop', op: 'get', args: [obj], field: name, type });
-            value = this.fit(node, plus(current, this.toText(node.right, this.expr(node.right))), type);
+            value = this.fit(node, this.joined(current, node.right), type);
         } else {
             if (reads || !ts.isBinaryExpression(node)) throw new NotInSubset(node, `field '${name}' is a ${typeName(type)}, only assigned`);
             value = this.listValue(node.right, type, `field '${name}'`);
@@ -3348,7 +3400,7 @@ throw new NotInSubset(p.type ?? p, this.types
         if (ts.isPropertyAccessExpression(target) && !this.names?.entry(target.name)) {
             const { name } = target;
             const o = this.objOf(target.expression);
-            if (o) return this.reading(o, (x) => field(x, name.text, this.objField(name, o, name.text)));
+            if (o) return this.reading(o, (x) => { const f = this.objField(target, o, name.text); return field(x, f.name, f.type); });
         }
         throw new NotInSubset(node, '??= to a place this layer does not give so');
     }
@@ -3357,7 +3409,8 @@ throw new NotInSubset(p.type ?? p, this.types
     private tableWanted(node: ts.ObjectLiteralExpression): (EirType & { k: 'map' }) | null {
         if (!this.names) return null;
         const ctx = this.types!.checker.getContextualType(node);
-        const t = this.types!.of(ctx ? this.types!.checker.getNonNullableType(ctx) : this.types!.checker.getTypeAtLocation(node));
+        const wanted = ctx ? this.types!.of(this.types!.checker.getNonNullableType(ctx)) : null;
+        const t = ctx && !(wanted?.k === 'mix' && wanted.open) ? wanted : this.types!.of(this.types!.checker.getTypeAtLocation(node));
         return t?.k === 'map' && t.table ? t : null;
     }
 
@@ -3501,7 +3554,8 @@ throw new NotInSubset(p.type ?? p, this.types
     private newCollection(node: ts.NewExpression): Expr {
         const checker = this.types!.checker;
         const ctx = checker.getContextualType(node);
-        const t = (ctx ? this.types!.of(checker.getNonNullableType(ctx)) : null) ?? this.types!.of(checker.getTypeAtLocation(node));
+        const wanted = ctx ? this.types!.of(checker.getNonNullableType(ctx)) : null;
+        const t = wanted && wanted.k !== 'mix' ? wanted : this.types!.of(checker.getTypeAtLocation(node));
         if (t?.k !== 'set' && t?.k !== 'map') {
             throw new NotInSubset(node, 'a Set or a Map keyed by numbers or strings, holding numbers, strings or objects, '
                 + 'its types written (`new Set<number>()`) or wanted (`const s: Set<string> = new Set()`)');
@@ -3767,7 +3821,7 @@ throw new NotInSubset(p.type ?? p, this.types
             return this.reading(e, (v) => ({ e: 'select', cond: { e: 'is', kinds: ['obj'], v, type: BOOL }, then: this.errorText({ e: 'pick', v, type: error }), otherwise: { e: 'mop', op: 'text', args: [v], type: STRING }, type: STRING }));
         }
         if (e.type.k === 'mix') {
-            if (e.type.of.some((t) => t.k !== 'f64' && t.k !== 'bool' && t.k !== 'string')) throw new NotInSubset(node, `a ${typeName(e.type)} made a string`);
+            if (e.type.open || e.type.of.some((t) => t.k !== 'f64' && t.k !== 'bool' && t.k !== 'string')) throw new NotInSubset(node, `a ${typeName(e.type)} made a string`);
             return { e: 'mop', op: 'text', args: [e], type: STRING };
         }
         if (e.type.k === 'str') throw new NotInSubset(node, "a string field's text is not in compiled memory: only its id is");
@@ -3776,9 +3830,15 @@ throw new NotInSubset(p.type ?? p, this.types
         throw new NotInSubset(node, `a ${typeName(e.type)} made a string`);
     }
 
+    /** `s += x`. */
+    private joined(s: Expr, x: ts.Expression): Expr {
+        const v = this.expr(x);
+        return plus(s, this.toText(x, v), [STRING, v.type]);
+    }
+
     /** `+` with a string on either side joins; a comparison of two strings is by code unit. */
     private textBinary(node: ts.BinaryExpression, op: BinOp, l: Expr, r: Expr): Expr {
-        if (op === '+') return plus(this.toText(node.left, l), this.toText(node.right, r));
+        if (op === '+') return plus(this.toText(node.left, l), this.toText(node.right, r), [l.type, r.type]);
         const cmp: Partial<Record<BinOp, StrOp>> = { '==': 'eq', '!=': 'ne', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge' };
         const which = cmp[op];
         if (!which) throw new NotInSubset(node, `operator '${op}' on a string`);
@@ -4000,7 +4060,7 @@ throw new NotInSubset(p.type ?? p, this.types
                 value = this.writtenValue(node, unary, { e: 'lop', op: 'get', args: [xs, k], type: F64 }, 'an array element');
             } else if (elem.k === 'string' && !unary && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) {
                 // The element read (undefined, if not there, joins as "undefined"), then joined.
-                value = plus({ e: 'lop', op: 'get', args: [xs, k], type: STRING }, this.toText(node.right, this.expr(node.right)));
+                value = this.joined({ e: 'lop', op: 'get', args: [xs, k], type: STRING }, node.right);
             } else {
                 if (reads || !ts.isBinaryExpression(node)) throw new NotInSubset(node, `an element that is a ${typeName(elem)} is only assigned`);
                 value = this.listValue(node.right, elem, 'an array element');
@@ -4045,7 +4105,7 @@ throw new NotInSubset(p.type ?? p, this.types
 
     /** What `x += v` or `x++` writes, `current` what `x` is now: joined where it is a string. */
     private stepped(node: ts.Expression, unary: boolean, current: Expr, what: string): Expr {
-        if (current.type.k === 'string' && !unary && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) return plus(current, this.toText(node.right, this.expr(node.right)));
+        if (current.type.k === 'string' && !unary && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) return this.joined(current, node.right);
         if (current.type.k !== 'f64') throw new NotInSubset(node, `${what} is a ${typeName(current.type)}, only assigned`);
         return this.writtenValue(node, unary, current, what);
     }
@@ -4063,7 +4123,7 @@ throw new NotInSubset(p.type ?? p, this.types
             if (type.k === 'string') {
                 if (compound !== '+') throw new NotInSubset(node, `'${tokenText(node.operatorToken.kind)}' on a string`);
                 const read = this.narrowed(node.left, { e: 'read', place: target, type });
-                return { s: 'assign', target, value: this.fit(node, plus(read, this.toText(node.right, this.expr(node.right))), type) };
+                return { s: 'assign', target, value: this.fit(node, this.joined(read, node.right), type) };
             }
             const read = this.narrowed(node.left, { e: 'read', place: target, type });
             if (type.k === 'mix') return { s: 'assign', target, value: this.fit(node, this.stepped(node, false, read, 'it'), type) };
@@ -4579,6 +4639,7 @@ throw new NotInSubset(p.type ?? p, this.types
             // `[a, b] as const`: its own type, which the literal finds.
             if (ts.isTypeReferenceNode(node.type) && ts.isIdentifier(node.type.typeName) && node.type.typeName.text === 'const') return this.expr(node.expression);
             const known = this.types?.of(this.types.checker.getTypeFromTypeNode(node.type)) ?? null;
+            if (known && this.names) { const taken = this.saidToBe(node, known); if (taken) return taken; }
             // Said to be possibly nothing: a value of that type from here on, whatever it is known to be.
             if (known?.nil || known?.k === 'mix') return this.valueFor(node.expression, known, 'it');
             const inner = this.expr(node.expression);
@@ -4727,7 +4788,9 @@ throw new NotInSubset(p.type ?? p, this.types
                     otherwise = this.fit(node.whenFalse, otherwise, type);
                 }
             }
-            const both = sameType(then.type, otherwise.type) || !this.types ? null : mixOf([then.type, otherwise.type]);
+            const asked = this.names && !sameType(then.type, otherwise.type) ? this.types!.checker.getContextualType(node) : undefined;
+            const free = asked && this.types!.of(asked);
+            const both = sameType(then.type, otherwise.type) || !this.types ? null : mixOf([then.type, otherwise.type]) ?? (free?.k === 'mix' && free.open ? withNil(OPEN, (then.type.nil ?? 0) | (otherwise.type.nil ?? 0)) : null);
             if (both) { then = this.fit(node.whenTrue, then, both); otherwise = this.fit(node.whenFalse, otherwise, both); }
             if (!sameType(then.type, otherwise.type)) {
                 throw new NotInSubset(node, 'the two arms of a ternary must have the same type');
@@ -4853,10 +4916,9 @@ throw new NotInSubset(p.type ?? p, this.types
             if (entry && entry.kind !== 'fn') throw new NotInSubset(node, `'${entry.name}' is taken without being called`);
             const o = this.objOf(node.expression);
             if (o) {
-                const name = node.name.text;
-                const type = this.objField(node.name, o, name);
+                const { name, type } = this.objField(node, o, node.name.text);
                 const family = this.types!.structs.get((o.type as { name: string }).name)!.family;
-                if (type.nil || !family || family.every((m) => m.fields.includes(name))) return { e: 'oop', op: 'get', args: [o], field: name, type };
+                if (type.nil || !family || family.every((m) => keptIn(m, name) !== null)) return { e: 'oop', op: 'get', args: [o], field: name, type };
                 // Only some of its types have it.
                 return this.trusted(node, { e: 'oop', op: 'get', args: [o], field: name, lacks: true, type });
             }
@@ -5700,6 +5762,39 @@ function refuseUndefinedComparisons(
     }
 }
 
+/**
+ * Leave out each function that says a value of any type is a `T` where some function puts one there that JS would let
+ * it read as one and that is held here as something else: another shape a `T`'s fields may be read of, a table, an array
+ * of other elements. What is left is a `T`, or no such thing at all, which throws.
+ */
+function refuseUnsureCasts(fns: Map<string, EirFn>, failures: Map<string, string>, types: ModuleTypes, whole: (name: string) => string): void {
+    const put = new Map<string, EirType>();
+    const said: { readonly by: string; readonly t: EirType }[] = [];
+    for (const [name, f] of fns) {
+        eachIn(f.body, (e) => {
+            if (e.e === 'mix' && e.type.k === 'mix' && e.type.open) {
+                for (const t of e.v.type.k === 'mix' ? e.v.type.of : [withNil(e.v.type, 0)]) if (isRef(t) && t.k !== 'string') put.set(typeName(t), t);
+            }
+            if (e.e === 'pick' && e.v.type.k === 'mix' && e.v.type.open && isRef(e.type) && e.type.k !== 'string') said.push({ by: name, t: withNil(e.type, 0) });
+        });
+    }
+    for (const { by, t } of said) {
+        const other = [...put.values()].find((x) => !sameType(x, t) && types.mayRead(x, t));
+        if (!other) continue;
+        for (const n of new Set([by, whole(by)])) {
+            failures.set(n, `says an unknown is a ${typeName(t)}, where one may be a ${typeName(other)}`);
+            fns.delete(n);
+        }
+    }
+}
+
+/** Every expression in `body`, at any depth. */
+function eachIn(body: unknown, visit: (e: Expr) => void): void {
+    if (typeof body !== 'object' || body === null) return;
+    if (typeof (body as { e?: unknown }).e === 'string') visit(body as Expr);
+    for (const v of Array.isArray(body) ? body : Object.values(body)) eachIn(v, visit);
+}
+
 /** Leave out each function calling one that is not in `fns`, and their callers in turn: none can be compiled. */
 function refuseCallersOfMissing(fns: Map<string, EirFn>, failures: Map<string, string>, needs: (f: EirFn) => readonly string[] = () => [],
     /** Makes again what depends on which functions are left. */
@@ -5846,6 +5941,10 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
         const props = checker.getPropertiesOfType(t);
         return props.length === 0 ? null : props;
     };
+    /** Whether `t` says nothing of what its values are: `{}`, `object`, `unknown` but for its nothings, an interface with no members. */
+    const anything = (t: ts.Type): boolean => names !== null && ((t.flags & (ts.TypeFlags.NonPrimitive | ts.TypeFlags.Unknown)) !== 0
+        || ((t.flags & ts.TypeFlags.Object) !== 0 && !instanceOf(t) && !checker.isArrayType(t) && !checker.isTupleType(t) && checker.getPropertiesOfType(t).length === 0 && checker.getIndexInfosOfType(t).length === 0
+            && checker.getSignaturesOfType(t, ts.SignatureKind.Call).length === 0 && checker.getSignaturesOfType(t, ts.SignatureKind.Construct).length === 0));
     /** `t` without undefined and null, and which of them it had (1, 2; an optional field's type has undefined). */
     const split = (t: ts.Type): { t: ts.Type; nil: number } => {
         // `this`, in a class, is an instance of it.
@@ -6038,6 +6137,7 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
         // Only ever nothing (`labels: undefined`).
         if (nil && names && t.flags & ts.TypeFlags.Never) return `?${nil}f64`;
         if (nil) { const k = keyOf(t, stack); return k ? `?${nil}${k}` : null; }
+        if (anything(t)) return 'any';
         if (numberLike(t)) return 'f64';
         if (t.flags & ts.TypeFlags.BooleanLike) return 'bool';
         if (stringLike(t)) return 'string';
@@ -6176,6 +6276,33 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
     const refusedKeys = new Set<string>();
     /** The field a refused family's types have of types that cannot be told apart. */
     const clashes = new Map<string, string>();
+    /** Whether TypeScript takes an `x` for a `y`: a literal's own type too, which it holds to its fields and no more where it is written. */
+    const fitsAs = (x: ts.Type, y: ts.Type): boolean => {
+        if (!((x as ts.ObjectType).objectFlags & ts.ObjectFlags.FreshLiteral) || !(x.flags & ts.TypeFlags.Object)) return checker.isTypeAssignableTo(x, y);
+        return checker.getPropertiesOfType(y).every((p) => {
+            const own = x.getProperty(p.name);
+            return own ? fitsAs(checker.getTypeOfSymbol(own), checker.getTypeOfSymbol(p)) : (p.flags & ts.SymbolFlags.Optional) !== 0;
+        });
+    };
+    /** The types each shape was made for. */
+    const madeOf = new Map<string, readonly Met[]>();
+    const mayRead = (from: EirType, to: EirType): boolean => {
+        const array = (t: EirType): boolean => t.k === 'list' || (t.k === 'obj' && structs.get(t.name)!.tuple === true);
+        if (array(from) || array(to)) return array(from) && array(to);
+        const plain = (t: EirType): boolean => t.k === 'map' && t.table === true;
+        if (from.k === 'obj' && to.k === 'obj') {
+            const a = structs.get(from.name)!, b = structs.get(to.name)!;
+            if (a.fn || b.fn || a.own || b.own) return !!(a.fn ?? a.own) && !!(b.fn ?? b.own);
+            const as = madeOf.get(from.name), bs = madeOf.get(to.name);
+            if (!as || !bs) return b.fields.every(([n]) => n === ERROR_CLASS || a.fields.some(([m]) => m === n));
+            return as.some((x) => bs.some((y) => bound.within(x.in, () => bound.mentioned(x.t).size > 0) || bound.within(y.in, () => bound.mentioned(y.t).size > 0) || fitsAs(x.t, y.t)));
+        }
+        // A table's entries read as fields; its methods, or its class, it has not.
+        const fielded = (t: EirType): boolean => plain(t) || (t.k === 'obj' && ((d) => !d.cls && !d.error && !d.fn && !d.own)(structs.get(t.name)!));
+        if (plain(from) || plain(to)) return fielded(from) && fielded(to);
+        if ((from.k === 'set' || from.k === 'map') && (to.k === 'set' || to.k === 'map')) return true;
+        return from.k === 'buf' && to.k === 'buf';
+    };
     /** What `of` is asked now, each inside the one before. */
     const asking: ts.Type[] = [];
     /** Whether the last asked holds itself with no object between: a table of itself, an array of arrays of itself. */
@@ -6204,6 +6331,7 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
             const plain = t.flags & ts.TypeFlags.Never ? null : ofType(t, depth);
             return plain && plain.k !== 'struct' && plain.k !== 'array' ? withNil(plain, nil) : null;
         }
+        if (anything(t)) return OPEN;
         if (numberLike(t) || branded(t)) return F64;
         if (errorLike(t)) return errorType();
         const coll = collOf(t);
@@ -6262,6 +6390,7 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
         const from = made.length;
         made.push({ key, name });
         byKey.set(key, name);
+        madeOf.set(name, [{ t, in: bound.now }]);
         const optional = props.filter((p) => p.flags & ts.SymbolFlags.Optional).map(nameOf);
         structs.set(name, { name, fields, boxed: held, ...(instanceOf(t) ? { cls: true } : {}), ...(checker.isTupleType(t) ? { tuple: true } : {}), ...(optional.length > 0 ? { optional } : {}) });
         const refuse = (): null => {
@@ -6277,6 +6406,13 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
             fields.push([nameOf(p), ft]);
         }
         return held ? { k: 'obj', name } : { k: 'struct', name };
+    };
+    /** What one place holds that may be any of `list`, or null where they cannot be told apart. */
+    const placeOf = (list: readonly EirType[]): EirType | null => {
+        const nil = list.reduce((a, x) => a | (x.nil ?? 0), 0);
+        if (list.every((x) => sameType(withNil(x, 0), withNil(list[0]!, 0)))) return withNil(list[0]!, nil);
+        // Only ever nothing in one of them, it is what it is in the others, or nothing.
+        return mixOf(list.filter((x) => !(x.k === 'f64' && x.nil) || list.every((y) => y.k === 'f64')));
     };
     /** The one shape of every type in `t`'s family: all their fields, one of several types where theirs differ. */
     const familyShape = (t: ts.Type, depth: number): EirType | null => {
@@ -6298,35 +6434,49 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
         const fields: (readonly [string, EirType])[] = [[KIND, F64]];
         structs.set(name, { name, fields, boxed: true, family: all.map(memberInfo) });
         kindsOf.set(name, all);
+        madeOf.set(name, all);
         const refuse = (): null => {
             for (const m of made.splice(from)) { byKey.delete(m.key); structs.delete(m.name); }
             refusedKeys.add(root);
             return null;
         };
+        /** Each field's types, kept apart where no one place holds them all, and which each member has. */
         const types = new Map<string, EirType[]>();
-        for (const m of all) {
-            const held = bound.within(m.in, () => fieldsOf(m.t)!.map((p) => [nameOf(p), of(checker.getTypeOfSymbol(p), depth + 1)] as const));
-            for (const [n, ft] of held) {
+        const kept = new Map<string, { readonly slot: string; readonly said: ts.Type[]; readonly of: EirType[] }[]>();
+        const names = new Set(all.flatMap((m) => memberInfo(m).fields));
+        const slots: Record<string, string>[] = all.map(() => ({}));
+        for (const [i, m] of all.entries()) {
+            const held = bound.within(m.in, () => fieldsOf(m.t)!.map((p) => { const t = checker.getTypeOfSymbol(p); return [nameOf(p), of(t, depth + 1), checker.getNonNullableType(t)] as const; }));
+            for (const [n, ft, t] of held) {
                 if (!ft || ft.k === 'struct') return refuse();
-                const list = types.get(n);
-                if (list) list.push(ft); else types.set(n, [ft]);
+                const places = kept.get(n) ?? [];
+                kept.set(n, places);
+                let to = places.find((p) => placeOf([...p.of, ft]));
+                // An object of one of the types may be taken for one of another where TypeScript lets it: only what it never
+                // does is kept apart.
+                if (places.some((p) => p !== to && p.said.some((x) => fitsAs(x, t) || fitsAs(t, x) || bound.within(m.in, () => bound.mentioned(t).size > 0)))) { clashes.set(root, n); return refuse(); }
+                if (!to) {
+                    let slot = n;
+                    for (let k = 2; places.some((p) => p.slot === slot) || (slot !== n && names.has(slot.replace('%', '_'))); k++) slot = `${n}%${k}`;
+                    places.push(to = { slot, said: [], of: [] });
+                }
+                to.said.push(t);
+                to.of.push(ft);
+                if (to.slot !== n) slots[i]![n] = to.slot;
+                const list = types.get(to.slot);
+                if (list) list.push(ft); else types.set(to.slot, [ft]);
             }
         }
         for (const [n, list] of types) {
-            // Only ever nothing in one of them, it is what it is in the others, or nothing.
-            const some = list.filter((x) => !(x.k === 'f64' && x.nil) || list.every((y) => y.k === 'f64'));
-            const nil = list.reduce((a, x) => a | (x.nil ?? 0), 0);
-            const ft = list.every((x) => sameType(withNil(x, 0), withNil(list[0]!, 0))) ? withNil(list[0]!, nil) : mixOf(some);
-            if (!ft) { clashes.set(root, n); return refuse(); }
-            fields.push([n, withNil(ft, nil)]);
+            fields.push([n, withNil(placeOf(list)!, list.reduce((a, x) => a | (x.nil ?? 0), 0))]);
         }
         const family = structs.get(name)!.family!.map((m, i): FamilyMember => {
             const own = m.fields.flatMap((n): [string, EirType][] => {
-                const shared = fields.find(([f]) => f === n)![1];
+                const shared = fields.find(([f]) => f === (slots[i]![n] ?? n))![1];
                 const t = shared.k === 'mix' ? bound.within(all[i]!.in, () => of(checker.getTypeOfSymbol(fieldsOf(all[i]!.t)!.find((p) => nameOf(p) === n)!), depth + 1)) : null;
                 return t && !sameType(withNil(t, 0), withNil(shared, 0)) ? [[n, t]] : [];
             });
-            return own.length > 0 ? { ...m, types: Object.fromEntries(own) } : m;
+            return { ...m, ...(own.length > 0 ? { types: Object.fromEntries(own) } : {}), ...(Object.keys(slots[i]!).length > 0 ? { slots: slots[i]! } : {}) };
         });
         structs.set(name, { ...structs.get(name)!, family });
         return { k: 'obj', name };
@@ -6378,6 +6528,12 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
     const callable = (node: ts.Node): boolean => checker.getSignaturesOfType(checker.getTypeAtLocation(node), ts.SignatureKind.Call).length > 0;
     const walk = (node: ts.Node): void => {
         if (names?.taken.has(node) && !callable(node)) hold(checker.getTypeAtLocation(node));
+        // Given where a value of any type goes, or taken out of one, it is held by reference.
+        if (names && ts.isExpression(node) && !callable(node)) {
+            const asked = checker.getContextualType(node);
+            if (asked && anything(split(asked).t)) hold(checker.getTypeAtLocation(node));
+            if (ts.isAsExpression(node) && anything(split(checker.getTypeAtLocation(node.expression)).t)) hold(checker.getTypeFromTypeNode(node.type));
+        }
         const t = names && noValue(node) && callable(node) ? null : ts.isTypeNode(node) ? checker.getTypeFromTypeNode(node)
             : ts.isExpression(node) || ts.isParameter(node) || ts.isVariableDeclaration(node) ? checker.getTypeAtLocation(node) : null;
         // One type, said in many places, holds what it holds once.
@@ -6481,7 +6637,7 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
         }
         return nil ? `${at} may be undefined or null` : `${at} is an object this layer does not hold`;
     };
-    return { checker, structs, nilOf: (t) => bound.nilOf(t), keyOf: (t) => keyOf(t), errorType, errorMade: () => (own.has('error') ? errorType() : null), thrown: () => thrownType(errorType().name), of: (t) => of(t), memberOf, scan, hold, fnType, cellType, env, blame: (t) => blame(t) };
+    return { checker, structs, nilOf: (t) => bound.nilOf(t), keyOf: (t) => keyOf(t), errorType, errorMade: () => (own.has('error') ? errorType() : null), thrown: () => thrownType(errorType().name), of: (t) => of(t), memberOf, mayRead, scan, hold, fnType, cellType, env, blame: (t) => blame(t) };
 }
 
 /**
@@ -6688,6 +6844,8 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
             const c = candidates.find((x) => x.name === name);
             return c ? body(c, signatures.get(name)!.ret, true, guard) : null;
         }, needs, calls, (name) => ownerOf.get(name) ?? name);
+        refuseUnsureCasts(fns, failures, types, (name) => ownerOf.get(name) ?? name);
+        refuseCallersOfMissing(fns, failures, needs, calls);
         const open = new Map(candidates.map((c) => [c.name, c.open]));
         for (const c of generic) failures.set(c.name, 'a generic function has no one type to be called with from outside');
         const refused = [...candidates, ...generic].filter((c) => c.exported && !fns.has(c.name));

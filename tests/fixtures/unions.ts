@@ -76,3 +76,23 @@ type Track = { type: 'pos'; clips: { at: number; x: number }[]; end: { stop: boo
 function trackLength(t: Track): number { switch (t.type) { case 'pos': return t.clips.reduce((s, c) => s + c.x, 0) + (t.end.stop ? 1 : 0); case 'say': return t.clips.reduce((s, c) => s + c.text.length, t.end.word.length); default: return t.clips.length; } }
 export function tracks(n: number, s: string): string { const ts: Track[] = [{ type: 'pos', clips: [{ at: 0, x: n }], end: { stop: n > 1 } }, { type: 'say', clips: [{ at: 1, text: s }], end: { word: 'fin' } }, { type: 'none', clips: [1, 2] }]; let out = ''; for (const t of ts) out += `${trackLength(t)},`; const first = ts[0]!; if (first.type === 'pos') first.clips.push({ at: 2, x: 3 }); return out + trackLength(first); }
 export function trackOf(t: Track): number { return trackLength(t); }
+
+/** One name for something else in each: numbers, objects, a table or text. */
+interface Clip { kind: 'clip'; bindings: number[]; note?: string }
+interface Gear { kind: 'gear'; bindings: { at: number; name: string }[]; note: number[] }
+interface Uni { kind: 'uni'; bindings: Record<string, number>; on: boolean }
+interface Text { kind: 'text'; bindings: string | null }
+type Bound = Clip | Gear | Uni | Text;
+function bound(n: number, s: string): Bound {
+    switch (Math.abs(n | 0) % 4) {
+        case 0: return { kind: 'clip', bindings: [n, 2] };
+        case 1: return { kind: 'gear', bindings: [{ at: n, name: s }], note: [1, 2, 3] };
+        case 2: return { kind: 'uni', bindings: { [s]: n, z: 1 }, on: n > 3 };
+        default: return { kind: 'text', bindings: n > 5 ? s : null };
+    }
+}
+function size(b: Bound): number { switch (b.kind) { case 'clip': return b.bindings.length + (b.note ?? '').length; case 'gear': b.bindings.push({ at: 1, name: 'x' }); return b.bindings.length * 10 + b.note.length; case 'uni': { let t = 0; for (const k in b.bindings) t += b.bindings[k]! > 0 ? 100 : 1; return t; } case 'text': return b.bindings?.length ?? -1; } }
+export function boundSizes(n: number, s: string): string { const all = [bound(n, s), bound(n + 1, s), bound(n + 2, s), bound(n + 3, s)]; return all.map((b) => size(b)).join() + all.map((b) => b.kind).join(''); }
+export function rebound(n: number, s: string): string { const b = bound(n, s); if (b.kind === 'clip') { b.bindings = [...b.bindings, n]; b.bindings[0]! += 1; const c: Clip = { ...b, note: s }; return `${c.bindings.join()}${c.note ?? ''}`; } if (b.kind === 'gear') { b.bindings = []; return `${b.bindings.length}${b.note.length}`; } if (b.kind === 'text') { b.bindings = 'new'; return b.bindings; } return 'u'; }
+export function boundOut(n: number, s: string): Clip | Gear | Text { const b = bound(n, s); return b.kind === 'uni' ? { kind: 'text', bindings: s } : b; }
+export function boundIn(b: Bound, more: number): number { if (b.kind === 'uni') { b.bindings['more'] = more; return b.on ? 1 : 0; } if (b.kind === 'clip') { b.bindings.push(more); return b.bindings.length; } return b.kind === 'gear' ? b.bindings.length + b.note.length : b.bindings === null ? -1 : b.bindings.length; }

@@ -63,6 +63,20 @@ static inline int es_any_to_bool(es_any v) { return ES_ANY_TAG(v) == ES_ANY_T_UN
 static inline es_str *es_any_to_str(es_any v) { return ES_ANY_TAG(v) == ES_ANY_T_NULL ? ES_STR_NULL : es_any_as_str(v); }
 static inline void *es_any_to_ref(es_any v) { return ES_ANY_IS_REF(v) ? ES_ANY_PTR(v) : ES_ANY_TAG(v) == ES_ANY_T_UNDEF ? (void *)(uintptr_t)ES_NIL_MAX : ES_ANY_TAG(v) == ES_ANY_T_NULL ? (void *)(uintptr_t)ES_NIL_NULL : ES_ANY_PTR(v); }
 
+/* One that may be a boolean or nothing, as one: what is neither is false. */
+static inline int es_any_flag(es_any v) { return ES_ANY_TAG(v) == ES_ANY_T_UNDEF ? 2 : ES_ANY_TAG(v) == ES_ANY_T_NULL ? 3 : es_any_as_bool(v); }
+#ifdef ES_SHAPES
+/* One of any type as what it is said to be, or as undefined where it is not: `nil` whether it may be nothing. */
+static inline void *es_any_or_nil(es_any v, void *p, int nil) { return nil && ES_ANY_TAG(v) == ES_ANY_T_NULL ? (void *)(uintptr_t)ES_NIL_NULL : p; }
+extern const unsigned char es_shape_is[];
+#define ES_SHAPE_FN 1u
+#define ES_SHAPE_TUPLE 2u
+static inline int es_any_shape_is(es_any v, uint32_t what) { return ES_ANY_TAG(v) == ES_ANY_T_OBJ && (es_shape_is[ES_SHAPE_OF(ES_ANY_PTR(v))] & what) != 0u; }
+static inline int es_any_of_shape(es_any v, uint32_t shape) { return ES_ANY_TAG(v) == ES_ANY_T_OBJ && ES_SHAPE_OF(ES_ANY_PTR(v)) == shape; }
+static inline void *es_any_as_shape(es_any v, uint32_t shape) { return es_any_of_shape(v, shape) ? ES_ANY_PTR(v) : (void *)(uintptr_t)ES_NIL_MAX; }
+static inline void *es_any_as_fn(es_any v) { return es_any_shape_is(v, ES_SHAPE_FN) ? ES_ANY_PTR(v) : (void *)(uintptr_t)ES_NIL_MAX; }
+#endif
+
 /* Which of undefined (1) and null (2) it is. */
 static inline int es_any_nil(es_any v, int which) {
     return ((which & 1) && ES_ANY_TAG(v) == ES_ANY_T_UNDEF) || ((which & 2) && ES_ANY_TAG(v) == ES_ANY_T_NULL);

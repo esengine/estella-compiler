@@ -38,7 +38,7 @@ export type SsaOp =
     /** A read in code nothing reaches. */
     | { readonly op: 'dead'; readonly args: readonly ValueId[] }
     | { readonly op: 'text'; readonly value: string; readonly args: readonly ValueId[] }
-    | { readonly op: 'strop'; readonly fn: StrOp; readonly args: readonly ValueId[] }
+    | { readonly op: 'strop'; readonly fn: StrOp; readonly made?: 0 | 1; readonly args: readonly ValueId[] }
     | { readonly op: 'lop'; readonly fn: ListOp; readonly args: readonly ValueId[] }
     | { readonly op: 'cop'; readonly fn: CollOp; readonly args: readonly ValueId[] }
     | { readonly op: 'bop'; readonly fn: BufOp; readonly args: readonly ValueId[] }
@@ -53,7 +53,7 @@ export type SsaOp =
     /** What the handler is given. */
     | { readonly op: 'caught'; readonly args: readonly ValueId[] }
     | { readonly op: 'raise'; readonly args: readonly ValueId[] }
-    | { readonly op: 'is'; readonly kinds: readonly MixKind[]; readonly args: readonly ValueId[] }
+    | { readonly op: 'is'; readonly kinds: readonly MixKind[]; readonly shape?: string; readonly args: readonly ValueId[] }
     | { readonly op: 'mop'; readonly fn: 'eq' | 'truth' | 'text'; readonly args: readonly ValueId[] }
     | { readonly op: 'cast'; readonly args: readonly ValueId[] }
     | { readonly op: 'nil'; readonly which: 1 | 2; readonly args: readonly ValueId[] }
@@ -330,7 +330,7 @@ class Builder {
             case 'strop': {
                 // Every argument, in order: none of them is skipped, as JS skips none. A method's receiver is tested
                 // as it is read, before the rest are taken (STR_RECEIVER_OPS).
-                if (!STR_RECEIVER_OPS.has(e.op)) return this.emit({ op: 'strop', fn: e.op, args: e.args.map((a) => this.expr(a)) }, e.type);
+                if (!STR_RECEIVER_OPS.has(e.op)) return this.emit({ op: 'strop', fn: e.op, ...(e.made !== undefined ? { made: e.made } : {}), args: e.args.map((a) => this.expr(a)) }, e.type);
                 const receiver = this.checked(e.args[0]!, this.expr(e.args[0]!), e.op);
                 const args = [receiver, ...e.args.slice(1).map((a) => this.expr(a))];
                 return this.emit({ op: 'strop', fn: e.op, args }, e.type);
@@ -349,7 +349,7 @@ class Builder {
             }
             case 'mix': return this.emit({ op: 'mix', args: [this.expr(e.v)] }, e.type);
             case 'pick': return this.emit({ op: 'pick', args: [this.expr(e.v)] }, e.type);
-            case 'is': return this.emit({ op: 'is', kinds: e.kinds, args: [this.expr(e.v)] }, e.type);
+            case 'is': return this.emit({ op: 'is', kinds: e.kinds, ...(e.shape ? { shape: e.shape } : {}), args: [this.expr(e.v)] }, e.type);
             case 'mop': {
                 const args = e.args.map((a) => this.expr(a));
                 return this.emit({ op: 'mop', fn: e.op, args }, e.type);

@@ -648,7 +648,7 @@ export function undefinedPlus(f: SsaFn, r: Ranges): ValueId | null {
             const v = f.values[a]!;
             return !(v.op === 'strop' && (v.fn === 'fromNumber' || v.fn === 'fromBool')) && !r.of(a).undef;
         };
-        if (!inst.args.some(string)) return id;
+        if (!inst.args.some((a, k) => k !== inst.made && string(a))) return id;
     }
     return null;
 }

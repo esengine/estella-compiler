@@ -29,3 +29,7 @@ let depth = 0;
 export function balanced(n: number): number { depth++; try { return half(n) + depth; } finally { depth--; } }
 export function strings(s: string): string { let text = s + '?'; try { text += s; if (text.length > 6) throw new Error(text); text = 'short'; } catch (e) { text = `${(e as Error).message}${text.length}`; } finally { text += '.'; } return text; }
 export function parsed(xs: number[]): number { let bad = 0, sum = 0; for (const x of xs) { try { sum += half(Math.floor(x)); } catch { bad++; } } return bad * 1000 + (sum === sum ? 1 : 0); }
+/** Out of a loop run on whole numbers: by a name, and by a throw to a handler that reads what the loop wrote. */
+export function leavesFast(n: number, p: number): number { let v = p; let s = 0; out: for (let i = 0; i < 40; i++) { for (let j = 0; j < 9; j++) { v = v * 2 + j - n; s = s + v; if (v > 5000 || v < -5000) break out; } } return v * 3 + s; }
+export function throwsFast(n: number, p: number): number { let v = p; let s = 0; try { for (let i = 0; i < 60; i++) { v = v * 2 + i - n; s = s + v; if (v > 5000 || v < -5000) throw i; } } catch (e) { return v * 3 + s + (e as number); } finally { s = s + 1; } return v + s; }
+export function mixedAdd(w: string[], a: Float64Array, i: number): string { return w[2]! + 'x' + a[(i | 0) % 9]; }

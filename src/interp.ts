@@ -14,7 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
-import { ERROR_CLASS, CTOR_OF, START, STR_RECEIVER_OPS, type ArrayElem, type MixKind, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { ERROR_CLASS, CTOR_OF, mixKind, withNil, START, STR_RECEIVER_OPS, type ArrayElem, type MixKind, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -167,14 +167,40 @@ export class EirColl {
     }
 }
 
-/** Whether `v` is of one of `kinds`; an array is of whichever of the arrays is asked for, as a type holds one of them. */
-export function isKind(v: unknown, kinds: readonly MixKind[]): boolean {
+/** The shape each object was made as: what one of any type is asked for. */
+const SHAPES = new WeakMap<object, string>();
+export function shapedAs<T extends object>(t: EirType, o: T): T {
+    if (t.k === 'obj') SHAPES.set(o, t.name);
+    return o;
+}
+/** A function is held as its environment. */
+const isFn = (v: object): boolean => /^Env_\d+$/.test(SHAPES.get(v) ?? '');
+
+/** `v`, of `from`, as the one of its types it is said to be: of any type, undefined where it is another. */
+export function pickOf(v: unknown, from: EirType, to: EirType): unknown {
+    if (from.k !== 'mix' || !from.open || ((v === undefined || v === null) && to.nil)) return v;
+    if (to.k === 'f64') return typeof v === 'number' ? v : NaN;
+    if (to.k === 'bool') return v === true;
+    if (to.k === 'string') return typeof v === 'string' ? v : undefined;
+    if (to.k === 'set' || to.k === 'map') return v instanceof EirColl ? v : undefined;
+    const kind = mixKind(withNil(to, 0));
+    if (!kind || !isKind(v, [kind])) return undefined;
+    const shape = to.k === 'obj' ? SHAPES.get(v as object) : undefined;
+    return to.k !== 'obj' || shape === undefined || shape === to.name || isFn(v as object) ? v : undefined;
+}
+
+/** Whether `v` is of one of `kinds`, an object of `shape` where one is named; an array is of whichever of the arrays is asked for, as a type holds one of them. */
+export function isKind(v: unknown, kinds: readonly MixKind[], shape?: string): boolean {
     switch (typeof v) {
         case 'number': return kinds.includes('num');
         case 'boolean': return kinds.includes('bool');
         case 'string': return kinds.includes('str');
         case 'object':
             if (v === null) return false;
+            if (kinds.includes('ref')) return true;
+            if (kinds.includes('fn')) return isFn(v);
+            if (shape !== undefined) return SHAPES.get(v) === shape;
+            if (kinds.includes('tuple') && (SHAPES.get(v) !== undefined && Object.hasOwn(v, '0'))) return true;
             if (ArrayBuffer.isView(v)) return kinds.includes('buf');
             return Array.isArray(v) && kinds.some((k) => k === 'list' || k === 'olist' || k === 'slist' || k === 'alist') || (!Array.isArray(v) && kinds.includes('obj'));
         default: return false;
@@ -264,8 +290,9 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         case 'lop': return listOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil) as number;
         case 'cop': return collOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type.k === 'f64' && !e.type.nil, e.type) as number;
         case 'bop': return bufOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown), e.type) as number;
-        case 'mix': case 'pick': return evalExpr(e.v, frame, fns, host, owners);
-        case 'is': return isKind(evalExpr(e.v, frame, fns, host, owners), e.kinds);
+        case 'mix': return evalExpr(e.v, frame, fns, host, owners);
+        case 'pick': return pickOf(evalExpr(e.v, frame, fns, host, owners), e.v.type, e.type) as number;
+        case 'is': return isKind(evalExpr(e.v, frame, fns, host, owners), e.kinds, e.shape);
         case 'mop': return mixOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as boolean;
         case 'absent': return undefined as unknown as number;
         case 'cast': case 'view': return evalExpr(e.v, frame, fns, host, owners);
@@ -304,7 +331,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         // A new object; a function returning one returns it, which a caller
         // given a copy cannot tell apart, as nothing else holds it.
         case 'object':
-            return Object.fromEntries(e.fields.map(([k, v]) => [k, evalExpr(v, frame, fns, host, owners)])) as unknown as number;
+            return shapedAs(e.type, Object.fromEntries(e.fields.map(([k, v]) => [k, evalExpr(v, frame, fns, host, owners)]))) as unknown as number;
         case 'neg': return -(evalExpr(e.v, frame, fns, host, owners) as number);
         case 'not': return !(evalExpr(e.v, frame, fns, host, owners) as boolean);
         case 'select':

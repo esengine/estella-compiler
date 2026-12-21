@@ -42,7 +42,7 @@ describe('Sets and Maps', () => {
     return s.size;
 }
 export function untyped(): number {
-    const s = new Set();
+    const s = new Set([1 as any]);
     return s.size;
 }
 `);

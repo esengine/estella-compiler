@@ -13,7 +13,11 @@
 
 /* What every value that may be in a cycle starts with. The mark: an object's size, a colour, and what it is. */
 typedef struct es_node { uint32_t rc; uint32_t mark; } es_node;
+#ifdef ES_SHAPES
+#define ES_SIZE_MASK 0x00000FFFu
+#else
 #define ES_SIZE_MASK 0x00FFFFFFu
+#endif
 #define ES_COLOR 0x03000000u
 #define ES_BLACK 0x00000000u
 #define ES_GRAY 0x01000000u

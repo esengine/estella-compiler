@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     CFLAGS, compilerFlags, callFn, emitModuleC, findHostCC, openmpFlags,
-    KIND, collKind, nativeElem, typeName, withNil, type ArrayElem, type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
+    KIND, collKind, keptIn, slotOf, nativeElem, typeName, withNil, type ArrayElem, type EirFn, type EirType, type FnArg, type FnObject, type ModuleLowering,
 } from '../src/index';
 import { EirColl } from '../src/interp';
 import { crossing } from '../src/codegen/refParts';
@@ -84,6 +84,7 @@ export interface Codec {
     tuples(types: readonly EirType[]): Generator<FnArg[]>;
     decode(result: Answer | 'throw' | Error, args: readonly FnArg[], f?: EirFn): string;
     encode(args: readonly FnArg[], f?: EirFn): string;
+    seat(v: unknown, t: EirType): void;
 }
 
 export function codec(
@@ -144,7 +145,7 @@ export function codec(
                 return Object.fromEntries(m.fields.flatMap((n) => {
                     if (n in m.tags) return [[n, m.tags[n]!]];
                     if (m.optional.includes(n) && next() < 0.4) return [];
-                    return [[n, value(m.types?.[n] ?? def.fields.find(([x]) => x === n)![1])]];
+                    return [[n, value(m.types?.[n] ?? def.fields.find(([x]) => x === slotOf(m, n))![1])]];
                 })) as FnObject;
             };
             const value = (ft: EirType): unknown => { const z = nothing(ft); return z !== NOTHING ? z : ft.k === 'struct' ? object(ft) : ft.k === 'bool' ? next() < 0.5
@@ -235,6 +236,18 @@ export function codec(
             && Object.keys(o).every((n) => m.fields.includes(n)) && m.fields.every((n) => n in o || m.optional.includes(n))));
     }
 
+    /** What `o` has in a field of its shape: under its own name for it, where JS made it. */
+    function fieldIn(o: FnObject, def: StructDef, n: string): unknown {
+        if (!def.family || KIND in o || n === KIND) return o[n];
+        const own = keptIn(def.family[kindOf(o, def)]!, n);
+        return own === null ? undefined : o[own];
+    }
+    /** The type of what `o` has there, where its own type has fewer than the shape. */
+    function ownType(o: FnObject, def: StructDef, n: string): EirType | undefined {
+        const m = def.family?.[kindOf(o, def)];
+        return m?.types?.[keptIn(m, n) ?? n];
+    }
+
     /** The one of a mix's types `v` is of. */
     function typeIn(v: unknown, t: EirType & { k: 'mix' }): EirType {
         return t.of.find((x) => (typeof v === 'number' ? x.k === 'f64' : typeof v === 'boolean' ? x.k === 'bool' : typeof v === 'string' ? x.k === 'string'
@@ -287,8 +300,8 @@ export function codec(
                 shapes.push((t as { name: string }).name);
                 const def = lowered.structs.get((t as { name: string }).name)!;
                 for (const [n, ft] of def.fields) {
-                    const v = (o as FnObject)[n] as unknown;
-                    const own = def.family?.[kindOf(o as FnObject, def)]?.types?.[n];
+                    const v = fieldIn(o as FnObject, def, n);
+                    const own = ownType(o as FnObject, def, n);
                     if (own) { entry(v, own); continue; }
                     if (ft.k === 'obj') ref(v, ft);
                     if (ft.k === 'mix') any(v, ft);
@@ -327,9 +340,9 @@ export function codec(
         const objects = [...table.keys()].flatMap((o, k) => {
             const def = lowered.structs.get(shapes[k]!)!;
             return [kinds.indexOf(def.name), def.fields.length, ...def.fields.map(([n, ft]) => {
-                const v = o[n] as unknown;
+                const v = fieldIn(o, def, n);
                 if (n === KIND) return hexOf(kindOf(o, def));
-                const own = def.family?.[kindOf(o, def)]?.types?.[n];
+                const own = ownType(o, def, n);
                 if (own) return entry(v, own);
                 if (ft.k === 'mix') return any(v, ft);
                 if (ft.k === 'bool') return v === undefined ? 'U' : v === null ? 'L' : v ? 'Y' : 'N';
@@ -444,8 +457,9 @@ export function codec(
                 if (k !== undefined) return `#${k}`;
                 seen.set(o, seen.size);
                 const at = seen.size - 1;
-                return `#${at}{${lowered.structs.get(t.name)!.fields.filter(([n]) => n !== KIND).map(([n, ft]) => (ft.k === 'mix' || ft.k === 'obj' || ft.k === 'list' || ft.k === 'buf' || ft.k === 'map' || ft.k === 'set' ? typed(o[n], ft)
-                    : ft.k === 'string' || o[n] === undefined || (o[n] as unknown) === null ? typed(o[n], ft) : bits(Number(o[n])))).join(',')}}`;
+                const def = lowered.structs.get(t.name)!;
+                return `#${at}{${def.fields.filter(([n]) => n !== KIND).map(([n, ft]) => { const x = fieldIn(o, def, n); return (ft.k === 'mix' || ft.k === 'obj' || ft.k === 'list' || ft.k === 'buf' || ft.k === 'map' || ft.k === 'set' ? typed(x, ft)
+                    : ft.k === 'string' || x === undefined || x === null ? typed(x, ft) : bits(Number(x))); }).join(',')}}`;
             }
             if (t.k === 'list') {
                 const k = seenLists.get(v);
@@ -1051,7 +1065,22 @@ ${refs.errors ? `    /* What the program threw: an Error as its name and message
     `;
     }
 
-    return { tuples, decode, encode, harness };
+    /** `v`, of type `t` as JS has it, as the interpreter holds it: an object of a family says which type it is of. */
+    function seat(v: unknown, t: EirType, seen = new Set<unknown>()): void {
+        if (typeof v !== 'object' || v === null || seen.has(v)) return;
+        const at = t.k === 'mix' ? typeIn(v, t) : t;
+        if (at.k !== 'obj' && at.k !== 'list') return;
+        seen.add(v);
+        if (at.k === 'list') { for (const x of v as unknown[]) seat(x, at.elem, seen); return; }
+        const def = lowered.structs.get(at.name)!, o = v as FnObject;
+        for (const [n, ft] of def.fields) seat(fieldIn(o, def, n), ownType(o, def, n) ?? ft, seen);
+        if (!def.family?.some((m) => m.slots) || KIND in o) return;
+        const held = def.fields.map(([n]) => [n, fieldIn(o, def, n)] as const), kind = kindOf(o, def);
+        for (const n of Object.keys(o)) delete o[n];
+        for (const [n, x] of held) if (x !== undefined) (o as Record<string, unknown>)[n] = x;
+        o[KIND] = kind;
+    }
+    return { tuples, decode, encode, harness, seat };
 }
 
 /**
@@ -1064,7 +1093,7 @@ export function differential(
     names: readonly string[],
     options: { calls?: number; seed?: number; inputs?: readonly (readonly FnArg[])[]; interleave?: boolean } = {},
 ): DifferentialResult {
-    const { decode, encode, harness, tuples: drawn } = codec(lowered, options);
+    const { decode, encode, harness, seat, tuples: drawn } = codec(lowered, options);
     // Given inputs, every function takes those; else each draws its own.
     const tuples = (types: readonly EirType[]): Iterable<FnArg[]> => (options.inputs ? options.inputs.map((a) => [...a]) : drawn(types));
     const fns = names.map((n) => lowered.fns.get(n)!);
@@ -1105,7 +1134,9 @@ export function differential(
             // array returns NaN, where JS returns undefined.
             const answer = answerOf(() => native[f.name]!(...js));
             const want = decode(answer === undefined && f.ret.k === 'f64' && !f.ret.nil ? NaN : answer, js, f);
-            const ir = forEir(copyArgs(args));
+            const mine = copyArgs(args);
+            f.params.forEach((p, i) => { seat(mine[i], p.type); });
+            const ir = forEir(mine);
             const got = decode(answerOf(() => callFn(lowered.fns, f.name, ir)), ir, f);
             if (got !== want) interpreted.push(`${call} = ${want}, interpreter gave ${got}`);
             lines.push(`${k} ${encode(args, f)}`);

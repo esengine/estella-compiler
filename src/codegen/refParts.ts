@@ -32,6 +32,8 @@ export interface RefParts {
     readonly cycles: boolean;
     /** Typed arrays held by reference. */
     readonly bufs: boolean;
+    /** Values of any type: an object says which shape it is. */
+    readonly open: boolean;
     /** Each kind of Set (`n`, `s`) and Map (`nn`, `so`, ...) held: a key, then a Map's value. */
     readonly collections: readonly string[];
     /** The kinds of Set, Map and table a caller hands over or is handed (`crossing`). */
@@ -43,6 +45,8 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
     const shown = JSON.stringify([fns, boxed]);
     const { anyLists, boxes } = boxesIn([fns, boxed]);
     const mixes = boxes || shown.includes('"k":"mix"');
+    const open = shown.includes('"open":true');
+    const collections = collectionsIn([fns, boxed]);
     const objectLists = shown.includes('"k":"list","elem":{"k":"obj"');
     return {
         // One of several types is made a string by the runtime that says which it is.
@@ -52,13 +56,15 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
         anyLists,
         lists: shown.includes('"k":"list","elem":{"k":"f64"}'),
         // A method's receiver that may be nothing throws, which the objects' runtime does.
-        objects: objectLists || shown.includes('"k":"obj"') || shown.includes('"e":"needs"'),
+        objects: open || objectLists || shown.includes('"k":"obj"') || shown.includes('"e":"needs"'),
         objectLists,
         stringLists: shown.includes('"k":"list","elem":{"k":"string"'),
         nilStrings: shown.includes('"k":"list","elem":{"k":"string"') || shown.includes('"k":"string","nil"'),
-        cycles: cyclicShapes(new Map(boxed.map((d) => [d.name, d]))).size > 0,
+        // An array or a Map of values of any type may hold itself with no object between.
+        cycles: cyclicShapes(new Map(boxed.map((d) => [d.name, d]))).size > 0 || (open && (anyLists || collections.length > 0)),
+        open,
         bufs: shown.includes('"k":"buf"'),
-        collections: collectionsIn([fns, boxed]),
+        collections,
         tables: [],
     };
 }
@@ -96,7 +102,7 @@ export function crossing(fns: readonly EirFn[], structs: ReadonlyMap<string, Str
     const visit = (t: EirType): void => {
         if (t.k === 'obj') { if (seen.has(t.name)) return; seen.add(t.name); }
         if (t.k === 'set' || t.k === 'map') out.add(collKind(t));
-        for (const x of heldBy(t, structs)) visit(x);
+        if (t.k !== 'mix' || !t.open) for (const x of heldBy(t, structs)) visit(x);
     };
     for (const f of fns) { visit(f.ret); for (const p of f.params) visit(p.type); }
     return [...out].sort();
@@ -115,6 +121,7 @@ export function mayThrow(p: RefParts): boolean {
 /** The runtime C for those parts, in the order each needs the one before. */
 export function refRuntimeOf(p: RefParts): string {
     return [
+        p.open ? '#define ES_SHAPES 1\n' : '',
         counted(p) || p.objectLists ? allocRuntime() + refRuntime() : '',
         p.cycles ? cycleRuntime() : '',
         p.strings ? stringRuntime() : '',

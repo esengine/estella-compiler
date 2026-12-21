@@ -29,6 +29,16 @@
    go of what the fields hold (NULL when they hold only numbers). */
 typedef struct es_obj { uint32_t rc; uint32_t size; union { void (*drop)(void *, int); uint64_t pad; } d; } es_obj;
 
+/* Which of the module's shapes an object is, from 1, where it has values of any type to ask it of (ES_SHAPES): beside its
+   size, which is then under 4096. */
+#ifdef ES_SHAPES
+#define ES_OBJ_SIZE(s) ((s) & 0xFFFu)
+#define ES_SHAPE_OF(o) (((es_obj *)(o))->size >> 12 & 0xFFFu)
+#define ES_SHAPED(n) ((uint32_t)(n) << 12)
+#else
+#define ES_OBJ_SIZE(s) (s)
+#endif
+
 /* undefined: an address no allocation gives (in the null page), compared and never read, written, counted or freed.
    Not an object of the module's: a module sharing the engine's memory holds none. */
 #define ES_UNDEF ((es_obj *)(uintptr_t)ES_NIL_MAX)
@@ -79,7 +89,7 @@ static inline void es_obj_release(void *p) {
         ES_REF_FREED();
         o->rc = ES_DEAD;
         if (o->d.drop) o->d.drop(o, 0);
-        memset((unsigned char *)o + 16u, 0xFF, o->size - 16u);
+        memset((unsigned char *)o + 16u, 0xFF, ES_OBJ_SIZE(o->size) - 16u);
     }
 }
 #endif
@@ -90,7 +100,7 @@ static inline void es_obj_release(void *p) { if ((uintptr_t)p > (uintptr_t)ES_UN
 #else
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
-    if ((uintptr_t)o > (uintptr_t)ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o, 0); es_small_free(o, o->size); }
+    if ((uintptr_t)o > (uintptr_t)ES_UNDEF && --o->rc == 0) { ES_REF_FREED(); if (o->d.drop) o->d.drop(o, 0); es_small_free(o, ES_OBJ_SIZE(o->size)); }
 }
 #endif
 #endif

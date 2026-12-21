@@ -168,8 +168,17 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   which one a value is: where a call has since put another there, reading it as an
   array, a string or an object throws a TypeError, and as a number is NaN.
   A field two of the types have under one name is one place, whatever objects each
-  keeps there. Not yet: a value of two shapes nothing but their methods tells apart,
+  keeps there, or a place each where no one place could say which it holds
+  (`bindings: number[]` in one, `bindings: Gear[]` in another). Not yet: a value of two shapes nothing but their methods tells apart,
   `x as Box` with no test before it;
+- **`unknown` and `object`**: a value of any type, told apart by `typeof`,
+  `Array.isArray`, `instanceof` and `===`, kept in arrays, tables and fields. `x as T`
+  takes it for a `T`: where it is another type of thing, reading it throws a TypeError.
+  A function is refused where the module puts something in an `unknown` that JS would
+  read as a `T` and that is held here as another type: an object with more fields, a
+  table, an array of other elements. From JS a number, a string, a boolean, undefined
+  or null crosses as one; given an object the call runs as JS. Not yet: one made a
+  string, `any`;
 - **Collections of anything**: `number[][]`, `boolean[]`, `(number | null)[]`,
   `Map<string, Set<P>>`, a Map keyed by objects or by several kinds. An array holds
   numbers, strings and objects as they are and anything else boxed, in eight bytes
@@ -343,6 +352,7 @@ pnpm typecheck
 - `nested.test.ts` — collections of anything, the three ways; `constants.test.ts` — which module constants code run as the module loads may read too;
 - `tables.test.ts`, `lib.test.ts` — objects used as tables, spreads, and the methods written in the language, the three ways and beside JS's own;
 - `errors.test.ts` — `throw`, `try`, `finally` and labels, what leaves the module compared; `generics.test.ts` — generic functions and classes, the three ways;
+- `unknowns.test.ts` — values of any type, the three ways, and the casts refused;
 - `unions.test.ts` — unions, `switch` and spreads, the three ways;
 - `nil.test.ts` — undefined and null in every kind of value, the three ways;
 - `words.test.ts` — `string[]`, the three ways with undefined joined, compared, searched for and its methods throwing;

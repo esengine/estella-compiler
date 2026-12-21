@@ -66,8 +66,18 @@ function reach(t: EirType, structs: ReadonlyMap<string, StructDef>, out = new Se
     const k = keyOf(t);
     if (out.has(k)) return out;
     out.add(k);
+    if (t.k === 'mix' && t.open) out.add(ANY);
     for (const h of heldBy(t, structs)) if (isRef(h)) reach(h, structs, out);
     return out;
+}
+
+/** Among the keys of what is let go of: one of any type may have held anything. */
+const ANY = 'any';
+/** Whether letting go of `frees` may free what a local of type `t` borrows: one of several types is whichever it is. */
+function mayFree(frees: ReadonlySet<string> | 'all', t: EirType): boolean {
+    if (frees === 'all' || frees.has(ANY)) return true;
+    if (t.k !== 'mix') return frees.has(keyOf(t));
+    return (t.open === true && frees.size > 0) || frees.has(keyOf(t)) || t.of.some((x) => isRef(x) && frees.has(keyOf(x)));
 }
 
 /**
@@ -123,7 +133,7 @@ function endUses(f: SsaFn, b: number): ValueId[] {
  */
 export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolean,
     structs: ReadonlyMap<string, StructDef> = new Map()): Set<number> {
-    const typeOf = new Map([...fn.params, ...fn.locals].map((l) => [l.id, keyOf(l.type)] as const));
+    const typeOf = new Map([...fn.params, ...fn.locals].map((l) => [l.id, l.type] as const));
     const params = new Set(fn.params.filter((p) => isRef(p.type)).map((p) => p.id));
     const refs = fn.locals.filter((l) => isRef(l.type)).map((l) => l.id);
     const written = writes(fn.body);
@@ -180,7 +190,7 @@ export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolea
                 const inst = block.insts[k]!;
                 live.delete(inst.id);
                 const frees = letsGo(f, inst, owners, pure, structs);
-                if (frees) for (const v of live) if (frees === 'all' || frees.has(typeOf.get(localOf.get(v)!)!)) failed.add(localOf.get(v)!);
+                if (frees) for (const v of live) if (mayFree(frees, typeOf.get(localOf.get(v)!)!)) failed.add(localOf.get(v)!);
                 for (const a of inst.args) if (tracked(a)) live.add(a);
             }
         }

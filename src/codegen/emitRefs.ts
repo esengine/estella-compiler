@@ -5,13 +5,14 @@
  * @brief   Strings, arrays and objects: each borrowed for the statement, or owned by what receives it.
  */
 import { collKind, nativeElem, type EirType, mixKind, withNil, BOOL, F64, STR_RECEIVER_OPS, type MixKind, type ArrayElem, type Expr, type Local } from '../eir';
-import { STATE_C, cField, cName, collC, coerce, cType, decl, isRef, listFn, refFns } from './ctypes';
+import { STATE_C, cField, cName, collC, coerce, cType, decl, isRef, listFn, refFns, shapeNumber } from './ctypes';
 import { seq } from './emitState';
 import { PlaceEmitter } from './emitPlaces';
 
 /** What the runtime calls each kind of value among several (any.h). */
 const MIX_TAG: Readonly<Record<MixKind, string>> = {
     num: 'ES_ANY_T_NUM', bool: 'ES_ANY_T_BOOL', str: 'ES_ANY_T_STR', list: 'ES_ANY_T_LIST', olist: 'ES_ANY_T_OLIST', slist: 'ES_ANY_T_SLIST', alist: 'ES_ANY_T_ALIST', obj: 'ES_ANY_T_OBJ', buf: 'ES_ANY_T_BUF',
+    fn: 'ES_ANY_T_OBJ', tuple: 'ES_ANY_T_OBJ', ref: 'ES_ANY_T_OBJ',
 };
 
 /** Each element type's number in the runtime (buf.h). */
@@ -154,6 +155,7 @@ export abstract class RefEmitter extends PlaceEmitter {
 
     /** `v`, the C of one of several types, as the one `e` says it is. */
     protected picked(e: Expr & { e: 'pick' }, v: string): string {
+        if (e.v.type.k === 'mix' && e.v.type.open) return this.pickedOpen(e.type, v);
         switch (e.type.k) {
             case 'f64': return `es_any_as_num(${v})`;
             case 'bool': return `es_any_as_bool(${v})`;
@@ -162,10 +164,24 @@ export abstract class RefEmitter extends PlaceEmitter {
         }
     }
 
+    /** `v`, one of any type, as the `t` it is said to be: another is no number, false, or undefined, which what reads it throws for. */
+    private pickedOpen(t: EirType, v: string): string {
+        if (t.k === 'f64') return t.nil ? `es_any_to_num(${v})` : `es_any_as_num(${v})`;
+        if (t.k === 'bool') return t.nil ? `es_any_flag(${v})` : `es_any_as_bool(${v})`;
+        if (t.k === 'string') return t.nil ? `es_any_to_str(${v})` : `es_any_as_str(${v})`;
+        const x = this.temp('n');
+        this.decls.push(`es_any ${x} = 0;`);
+        const def = t.k === 'obj' ? this.unit.structDefs.get(t.name)! : null;
+        const as = def ? def.fn ? `es_any_as_fn(${x})` : `es_any_as_shape(${x}, ${shapeNumber(this.unit.structDefs.values(), def.name)}u)`
+            : `es_any_as_ref(${x}, ${t.k === 'set' || t.k === 'map' ? 'ES_ANY_T_COLL' : MIX_TAG[mixKind(withNil(t, 0))!]})`;
+        return `(${x} = ${v}, (${cType(t)})es_any_or_nil(${x}, ${as}, ${t.nil ? 1 : 0}))`;
+    }
+
     protected kindOf(e: Expr & { e: 'is' }): string {
         const k = this.temp('k');
         this.decls.push(`es_any ${k} = 0;`);
-        const is = e.kinds.map((x) => (x === 'num' ? `ES_ANY_IS_NUM(${k})` : `ES_ANY_TAG(${k}) == ${MIX_TAG[x]}`));
+        const is = e.kinds.map((x) => (x === 'fn' || x === 'tuple' ? `es_any_shape_is(${k}, ES_SHAPE_${x.toUpperCase()})` : x === 'ref' ? `ES_ANY_IS_REF(${k})`
+            : e.shape ? `es_any_of_shape(${k}, ${shapeNumber(this.unit.structDefs.values(), e.shape)}u)` : x === 'num' ? `ES_ANY_IS_NUM(${k})` : `ES_ANY_TAG(${k}) == ${MIX_TAG[x]}`));
         return `(${k} = ${this.borrowed(e.v)}, ${is.length > 0 ? is.join(' || ') : '0'})`;
     }
 

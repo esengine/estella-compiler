@@ -108,6 +108,7 @@ export class BoundChecker {
 
 /** The same of a type with nothing in it bound. */
 export function nothingIn(t: ts.Type): number {
-    const one = (x: ts.Type): number => (x.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void) ? 1 : 0) | (x.flags & ts.TypeFlags.Null ? 2 : 0);
+    // `unknown` is `{}`, undefined or null.
+    const one = (x: ts.Type): number => (x.flags & ts.TypeFlags.Unknown ? 3 : 0) | (x.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void) ? 1 : 0) | (x.flags & ts.TypeFlags.Null ? 2 : 0);
     return t.isUnion() ? t.types.reduce((n, x) => n | one(x), 0) : one(t);
 }

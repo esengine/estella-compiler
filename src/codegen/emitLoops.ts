@@ -188,6 +188,7 @@ export abstract class LoopEmitter extends RefEmitter {
         this.deoptsAfter.clear();
         this.line(indent, `if (${checks.join(' && ') || '1'}) {`);
         // Each value a shadow takes in is one the region's facts hold it in: the checks made it so.
+        const taken = this.lines.length;
         for (const l of shadows) {
             const type = C_TYPE[reprIn(fast, region, l.id)];
             this.line(indent + 1, `${type} ${cName(l)}_s = (${type})${cName(l)};`);
@@ -195,10 +196,21 @@ export abstract class LoopEmitter extends RefEmitter {
         const handBack = shadows.filter((l) => region.written.has(l.id))
             .map((l) => `${cName(l)} = (${C_TYPE[reprIn(plain, outer, l.id)]})${cName(l)}_s;`);
         const was = [this.shadows, this.handBack] as const;
+        // A throw to a `catch` around the loop hands back what the handler may read; one that leaves the function need not.
+        const [handler, back] = [this.handler, this.temp('back')];
+        const caught = handler !== 'es_unwind' && handBack.length > 0;
+        if (caught) this.handler = back;
+        this.outside = new Set(this.ends.keys());
         [this.spec, this.view, this.held, this.shadows, this.handBack] = [region, region, fast, new Set(shadows.map((l) => l.id)), handBack];
         this.whileLoop(s, indent + 1);
         for (const line of handBack) this.line(indent + 1, line);
+        // One whose every read came to a constant is not taken in.
+        const body = this.lines.slice(taken + shadows.length).join('\n');
+        for (let k = shadows.length - 1; k >= 0; k--) if (!new RegExp(`\\b${cName(shadows[k]!)}_s\\b`).test(body)) this.lines.splice(taken + k, 1);
         [this.spec, this.view, this.held, this.shadows, this.handBack] = [null, outer, plain, ...was];
+        this.handler = handler;
+        this.outside = null;
+        if (caught && this.lines.slice(taken).some((l) => l.includes(`goto ${back};`))) this.line(indent + 1, `if (0) { ${back}: ${handBack.join(' ')} goto ${handler}; }`);
         this.line(indent, '} else {');
         this.landings = new Map(this.deopts);
         this.landingsAfter = new Map(this.deoptsAfter);

@@ -14,6 +14,9 @@ ES_EXPORT void *es_obj_new(uint32_t n, uint32_t kind) {
 #ifdef ES_CYCLES
     o->size |= ES_CYCLIC;
 #endif
+#ifdef ES_SHAPES
+    o->size |= ES_SHAPED(kind + 1u);
+#endif
     return o;
 }
 ES_EXPORT void es_obj_put_obj(void *o, uint32_t k, void *v) { void **at = (void **)((unsigned char *)o + 16u + 8u * k); void *old = *at; *at = es_obj_retain(v); es_obj_release(old); }

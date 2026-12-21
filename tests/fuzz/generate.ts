@@ -70,6 +70,8 @@ function firstOf<T>(xs: T[], is: (x: T) => boolean, d: T): T { for (const x of x
 function mapOf<T, U>(xs: T[], f: (x: T) => U): U[] { const out: U[] = []; for (const x of xs) out.push(f(x)); return out; }
 class Box<T> { was: T | null = null; seen = 0; constructor(public value: T) {} swap(v: T): this { this.was = this.value; this.value = v; this.seen++; return this; } }
 function checked(n: number): number { if (n > 1e6) throw new Error('big ' + (n > 1e9 ? 'very' : '')); if (n < -1e6) throw n; return n; }
+class Keep { all: unknown[] = []; by: Record<string, unknown> = {}; put(v: unknown): this { this.by['k' + this.all.length] = v; this.all.push(v); return this; } total(): number { let t = 0; for (const v of this.all) t += gauge(v); for (const k in this.by) t += this.by[k] === this.all[0] ? 1 : 0; return t; } }
+function gauge(v: unknown): number { if (typeof v === 'number') return v > -1e6 && v < 1e6 ? v : 1; if (typeof v === 'string') return v.length; if (v === null || v === undefined) return v === null ? 2 : 3; if (typeof v === 'boolean') return v ? 4 : 5; if (typeof v === 'function') return 6; if (v instanceof Keep) return v.all.length + 10; return Array.isArray(v) ? 7 : 8; }
 function safe<T>(f: () => T, d: T): T { try { return f(); } catch { return d; } }
 function mixText(m: Mix): string { switch (typeof m) { case 'number': case 'string': return ('' + m).slice(0, 20); case 'boolean': return m ? 'T' : 'F'; default: return typeof m; } }`;
 
@@ -549,13 +551,29 @@ class Generator {
             `new Box(${x}).swap(3).value`, `(new Box(${this.lit()}).swap('b').was ?? '').length`, `new Box<number | null>(null).swap(${x}).seen`, `safe(() => checked(${x}), -1)`, `safe(() => checked(${x}) > 0 ? 'y' : 'no', 'none').length`]);
     }
 
+    /** A value of any type, told apart by what it is, kept beside others and taken for what it was. */
+    private anyStmt(sc: Scope, inner: Scope): string[] {
+        const k = this.fresh('A');
+        const w = sc.writes.length > 0 ? this.pick(sc.writes) : null;
+        const pt = this.objects && this.chance(0.4);
+        const value = pt ? this.item(sc, 1) : this.pick([this.known(sc, 1), this.lit(), this.cond(sc, 1), 'null', 'undefined', `[${this.known(sc, 1)}, 2]`, `[${this.lit()}]`, `{ q: ${this.known(sc, 1)}, r: ${this.lit()} }`,
+            `new Keep().put(${this.known(sc, 1)})`, '(n: number): number => n + 1', `new Map<number, number>([[1, ${this.known(sc, 1)}]])`]);
+        const out = [`const ${k}: unknown = ${value};`];
+        if (w) out.push(`${w} += gauge(${k})${this.chance(0.5) ? ` + new Keep().put(${k}).put(${this.pick([k, this.lit(), 'null'])}).total()` : ''};`);
+        if (w && this.chance(0.5)) out.push(`if (typeof ${k} === 'number') ${w} = ${k}; else if (typeof ${k} === 'string') ${w} += ${k}.length;`);
+        if (w && pt) out.push(`${w} += (${k} as Pt).x;`, `(${k} as Pt).y = ${this.known(sc, 1)};`);
+        if (this.chance(0.4)) out.push(`if (${this.pick([`${k} instanceof Keep`, `Array.isArray(${k})`, `${k} === null`, `typeof ${k} === 'object'`, `!${k}`])}) {`, ...this.block(inner, 1).map((l) => `    ${l}`), '}');
+        return out;
+    }
+
     /** A `try`, what it catches and does last, a throw, or a jump past a loop by its name. */
     private riskyStmt(sc: Scope): string[] {
         const indent = (lines: readonly string[]): string[] => lines.map((l) => `    ${l}`);
         if (sc.depth >= 2) return sc.writes.length > 0 ? [`${this.pick(sc.writes)} = checked(${this.known(sc, 1)});`] : [];
         const inner: Scope = { ...sc, depth: sc.depth + 1 };
         const some = (): string[] => indent(this.block(inner, 1 + Math.floor(this.r() * 2)));
-        switch (this.pick(['try', 'try', 'try', 'last', 'last', 'throw', 'named'])) {
+        switch (this.pick(['try', 'try', 'try', 'last', 'last', 'throw', 'named', 'any', 'any'])) {
+            case 'any': return this.anyStmt(sc, inner);
             case 'throw': return [`if (${this.cond(sc, 1)} && ${this.known(sc, 1)} > ${this.pick(['0', '100', '1e9'])}) throw ${this.pick([`new Error(${this.lit()})`, `'thrown'`, this.known(sc, 2), `new RangeError('r')`])};`];
             case 'named': {
                 const l = this.fresh('L'), i = this.fresh('i'), j = this.fresh('j');

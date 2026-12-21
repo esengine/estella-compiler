@@ -332,6 +332,8 @@ export class FnEmitter extends LoopEmitter {
             }
             case 'leave':
                 this.releaseTemps(indent);
+                // Out of a loop's fast copy, with what it holds beside.
+                if (this.outside?.has(s.block)) for (const line of this.handBack) this.line(indent, line);
                 this.line(indent, `goto ${this.ends.get(s.block)!};`);
                 break;
             case 'rowLoop':

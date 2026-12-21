@@ -131,7 +131,7 @@ export function emitC(
     // The object shapes they hold, then each helper declared: one compiled whole may call another, or itself.
     // All of them when any is used: one may hold another, and a typedef nothing names costs nothing.
     const shapes = /"k":"(struct|obj)"/.test(shown) ? allShapes.filter((d) => !d.boxed || parts.objects) : [];
-    if (shapes.length > 0) bodies.push(...structTypedefs(shapes));
+    if (shapes.length > 0) bodies.push(...structTypedefs(shapes, parts));
     if (called.length > 0) bodies.push(...called.map((name) => `${fnSignature(module.fns.get(name)!)};`), '');
     // What the range analysis proves of them: int64 locals and untested accesses, as in a module of functions.
     // A helper holding an engine's string (which the SSA does not take) is emitted without them.

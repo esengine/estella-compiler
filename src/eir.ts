@@ -87,7 +87,7 @@ export type EirType = (
      * A value of one of several types (`string | number`), which says which it is: `of` at least two, each held another
      * way. Undefined and null are said by `nil`, as of any type.
      */
-    | { readonly k: 'mix'; readonly of: readonly EirType[] }
+    | { readonly k: 'mix'; readonly of: readonly EirType[]; readonly open?: true }
     /**
      * A JS `Map` of number or string keys to any value held here but a Set or a Map; or, a `table`, a plain object of
      * whatever keys it is given (`Record<string, number>`), whose own keys it lists as an object does (`copy`).
@@ -115,6 +115,11 @@ export type EirType = (
 
 export type Nil = 1 | 2 | 3;
 
+/** A value of any type (`unknown`, `object`): a number, a boolean, a string, or anything held by reference. */
+export const OPEN: EirType & { k: 'mix' } = { k: 'mix', of: [{ k: 'f64' }, { k: 'bool' }, { k: 'string' }], open: true };
+/** Whether a value of `t`, never nothing, may be one of `mix`. */
+export const holds = (mix: EirType & { k: 'mix' }, t: EirType): boolean => mix.of.some((x) => sameType(x, t)) || (mix.open === true && isRef(t) && t.k !== 'mix' && !t.nil);
+
 /** `t` with `nil` as given (0 for a plain one), whatever it had. */
 export function withNil(t: EirType, nil: number): EirType {
     if ((t.nil ?? 0) === nil) return t;
@@ -135,8 +140,13 @@ export function usesState(body: unknown): boolean {
     return JSON.stringify(body).includes('"e":"state"');
 }
 
+/** Whether anything in `held` is of one of any type: what a module then holds says which of its shapes each object is. */
+export const holdsOpen = (held: unknown): boolean => JSON.stringify(held, (_k, v: unknown) => (v instanceof Map ? [...v.values()] : v)).includes('"open":true');
+
 /** How a value of type `t` says what it is among others: a kind of its own, or null for one that has none. */
-export type MixKind = 'num' | 'bool' | 'str' | 'list' | 'olist' | 'slist' | 'alist' | 'obj' | 'buf';
+export type MixKind = 'num' | 'bool' | 'str' | 'list' | 'olist' | 'slist' | 'alist' | 'obj' | 'buf'
+    /** Asked of one of any type only: a function, a tuple, anything held by reference that is no string. */
+    | 'fn' | 'tuple' | 'ref';
 export function mixKind(t: EirType): MixKind | null {
     switch (t.k) {
         case 'f64': return 'num';
@@ -153,6 +163,7 @@ const MIX_ORDER: readonly MixKind[] = ['num', 'bool', 'str', 'list', 'olist', 's
 /** One type for a value of any of `types`, or null where two of them could not be told apart. */
 export function mixOf(types: readonly EirType[]): EirType | null {
     let nil = 0;
+    if (types.some((t) => t.k === 'mix' && t.open)) return types.every((t) => t.k === 'mix' || holds(OPEN, withNil(t, 0))) ? withNil(OPEN, types.reduce((n, t) => n | (t.nil ?? 0), 0)) : null;
     const kinds = new Map<MixKind, EirType>();
     for (const x of types.flatMap((t) => (t.k === 'mix' ? t.of.map((u) => withNil(u, t.nil ?? 0)) : [t]))) {
         nil |= x.nil ?? 0;
@@ -182,7 +193,14 @@ export interface FamilyMember {
     readonly tags: Readonly<Record<string, string | number | boolean>>;
     /** What it holds in a field the family's shape holds one of several types in, where that is fewer. */
     readonly types?: Readonly<Record<string, EirType>>;
+    /** Where the shape keeps a field of it that another of the types has as something else: under another name than its own. */
+    readonly slots?: Readonly<Record<string, string>>;
 }
+
+/** The field of a family's shape that `m` keeps its field `name` in. */
+export const slotOf = (m: FamilyMember, name: string): string => (m.slots && Object.hasOwn(m.slots, name) ? m.slots[name]! : name);
+/** The field of `m` its family's shape keeps in `slot`, or null where `m` has none there. */
+export const keptIn = (m: FamilyMember, slot: string): string | null => m.fields.find((n) => slotOf(m, n) === slot) ?? null;
 
 /** What a call of a function held as a value goes through, before the name of its shape. */
 export const CALL = '%call ';
@@ -313,7 +331,8 @@ export function collKind(t: EirType): string {
 export function heldBy(t: EirType, structs: ReadonlyMap<string, StructDef>): readonly EirType[] {
     switch (t.k) {
         case 'list': return [t.elem];
-        case 'mix': return t.of;
+        // One of any type may be any of the module's objects, and through them anything they hold.
+        case 'mix': return t.open ? [...t.of, ...[...structs.values()].filter((d) => d.boxed && d.name !== STATE).map((d): EirType => ({ k: 'obj', name: d.name }))] : t.of;
         case 'set': return [t.key];
         case 'map': return [t.key, t.value];
         case 'obj': {
@@ -330,7 +349,7 @@ export function sameType(a: EirType, b: EirType): boolean {
     if ((a.k === 'struct' || a.k === 'obj') && (b.k === 'struct' || b.k === 'obj')) return a.name === b.name;
     if ((a.k === 'array' && b.k === 'array') || (a.k === 'buf' && b.k === 'buf')) return a.elem === b.elem;
     if (a.k === 'list' && b.k === 'list') return sameType(a.elem, b.elem);
-    if (a.k === 'mix' && b.k === 'mix') return a.of.length === b.of.length && a.of.every((t, i) => sameType(t, b.of[i]!));
+    if (a.k === 'mix' && b.k === 'mix') return a.open === b.open && a.of.length === b.of.length && a.of.every((t, i) => sameType(t, b.of[i]!));
     if (a.k === 'set' && b.k === 'set') return sameType(a.key, b.key);
     if (a.k === 'map' && b.k === 'map') return a.table === b.table && sameType(a.key, b.key) && sameType(a.value, b.value);
     return true;
@@ -570,7 +589,8 @@ export type Expr =
     | { readonly e: 'object'; readonly fields: readonly (readonly [string, Expr])[]; readonly type: EirType }
     /** A string literal in a module function. */
     | { readonly e: 'text'; readonly value: string; readonly type: EirType }
-    | { readonly e: 'strop'; readonly op: StrOp; readonly args: readonly Expr[]; readonly type: EirType }
+    | { readonly e: 'strop'; readonly op: StrOp; readonly args: readonly Expr[]; readonly type: EirType;
+        /** Of 'plus': which side is the text of something that is no string. */ readonly made?: 0 | 1 }
     | { readonly e: 'lop'; readonly op: ListOp; readonly args: readonly Expr[]; readonly type: EirType }
     /** `undefined` (1) or `null` (2), of a type that may be it. */
     | { readonly e: 'nil'; readonly which: 1 | 2; readonly type: EirType }
@@ -583,7 +603,8 @@ export type Expr =
     /** `v`, one of several types, as the one it is known to be. */
     | { readonly e: 'pick'; readonly v: Expr; readonly type: EirType }
     /** Whether `v`, one of several types, is of one of `kinds`. */
-    | { readonly e: 'is'; readonly kinds: readonly MixKind[]; readonly v: Expr; readonly type: EirType }
+    | { readonly e: 'is'; readonly kinds: readonly MixKind[]; readonly v: Expr; readonly type: EirType;
+        /** Of the objects, only this shape's. */ readonly shape?: string }
     /** (mix, mix) -> boolean `===`; (mix) -> boolean, whether it is true; (mix) -> string, of one that is no object. */
     | { readonly e: 'mop'; readonly op: 'eq' | 'truth' | 'text'; readonly args: readonly Expr[]; readonly type: EirType }
     /** A field an object of its kind does not have (`StructDef.family`): never read where TypeScript is right, and undefined where it is not. */
@@ -845,7 +866,7 @@ export function typeName(t: EirType): string {
         case 'channel': return `channel<${t.name}>`;
         case 'array': return `array<${t.elem}>`;
         case 'buf': return CTOR_OF[t.elem];
-        case 'mix': return `(${t.of.map(typeName).join(' | ')})`;
+        case 'mix': return t.open ? 'unknown' : `(${t.of.map(typeName).join(' | ')})`;
         case 'struct': return `struct<${t.name}>`;
         case 'string': return 'string';
         case 'list': return `${typeName(t.elem)}[]`;

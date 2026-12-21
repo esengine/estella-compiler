@@ -294,6 +294,30 @@ describe('build', () => {
         expect(rows).toEqual([[1, 1], [1, 1], [1]]);
         expect(rows[0]).toBe(row);
         expect(rows[1]).toBe(row);
+        // A value of any type crosses where it is a number, a string, a boolean or nothing; given another, JS runs.
+        const unknownsFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/unknowns.ts');
+        const unknownsOut = mkdtempSync(join(tmpdir(), 'estella-build-unknowns-'));
+        const unknownsReport = build({ files: [unknownsFile], out: unknownsOut, target: 'wasm' });
+        const unknownsLowered = lowerModule([unknownsFile]);
+        const unknowns = (await import(pathToFileURL(join(unknownsOut, 'unknowns.js')).href)) as Native;
+        const unknownsNative = (await import(pathToFileURL(unknownsFile).href)) as Native;
+        expect(unknownsReport.kept.map((k) => k.name)).toEqual([]);
+        const unkc = codec(unknownsLowered, { calls: 60, seed: 17 });
+        const unknownsWrong: string[] = [];
+        for (const name of unknownsLowered.exports) {
+            const f = unknownsLowered.fns.get(name)!;
+            for (const args of unkc.tuples(f.params.map((p) => p.type))) {
+                const a = copyArgs(args), b = copyArgs(args);
+                const want = unkc.decode(answerOf(() => unknownsNative[name]!(...a)), a, f);
+                const got = unkc.decode(answerOf(() => unknowns[name]!(...b)), b, f);
+                if (got !== want) unknownsWrong.push(`${name}(${unkc.encode(args, f)}) = ${want}, wrapper gave ${got}`);
+            }
+        }
+        expect(unknownsWrong.slice(0, 5)).toEqual([]);
+        const anything = unknowns as unknown as Record<string, (...a: unknown[]) => unknown>;
+        expect([{ x: 1 }, [1], () => 1, new Map(), 5, 'ab', null].map((v) => anything['words']!(v))).toEqual(['object', 'array', 'fn', 'object', 'n6', 's2ab', 'null']);
+        const one = {};
+        expect([anything['sames']!(one, one), anything['sames']!(one, {}), anything['sames']!('a', 'a')]).toEqual([true, false, true]);
         // What the module throws of its own reaches JS as what it is.
         const errorsFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/errors.ts');
         const errorsOut = mkdtempSync(join(tmpdir(), 'estella-build-errors-'));

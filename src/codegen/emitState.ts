@@ -107,6 +107,8 @@ export abstract class EmitterState {
     protected throwLabel: string | null = null;
     /** Where a throw ends up: past everything the function holds, or at the handler of the try it is in. */
     protected handler = 'es_unwind';
+    /** The blocks around the fast copy being written (regionLoop), left by name from inside it. */
+    protected outside: ReadonlySet<number> | null = null;
     /** The end of each block a `leave` names, as these lines have it. */
     protected readonly ends = new Map<number, string>();
     /** Every temp the current lines made, released or not: what their handler releases. */

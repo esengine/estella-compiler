@@ -82,7 +82,8 @@ function crossable(f: EirFn, structs: ReadonlyMap<string, StructDef>): boolean {
             case 'list': return value(t.elem, seen);
             case 'set': return value(t.key, seen);
             case 'map': return value(t.key, seen) && value(t.value, seen);
-            case 'mix': return t.of.every((x) => value(x, seen));
+            // One of any type crosses as what it is only where nothing held by reference may come back in it.
+            case 'mix': return !t.open && t.of.every((x) => value(x, seen));
             case 'obj': {
                 const def = structs.get(t.name)!;
                 return !def.cls && !def.error && !def.fn && (seen.includes(t.name) || def.fields.every(([, ft]) => value(ft, [...seen, t.name])));
@@ -90,7 +91,7 @@ function crossable(f: EirFn, structs: ReadonlyMap<string, StructDef>): boolean {
             default: return false;
         }
     };
-    return f.params.length <= SLOTS && f.params.every((p) => value(p.type)) && (value(f.ret) || f.ret.k === 'void') && f.ret.k !== 'array';
+    return f.params.length <= SLOTS && f.params.every((p) => value(p.type) || (p.type.k === 'mix' && p.type.open)) && (value(f.ret) || f.ret.k === 'void') && f.ret.k !== 'array';
 }
 
 /**
@@ -184,7 +185,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
     /** Whether every field of a shape may cross. */
     const shapeCrosses = (name: string, seen: readonly string[] = []): boolean => {
         const d = structs.get(name)!;
-        const may = (t: EirType): boolean => (t.k === 'obj' ? seen.includes(t.name) || shapeCrosses(t.name, [...seen, name]) : heldBy(t, structs).every(may));
+        const may = (t: EirType): boolean => (t.k === 'mix' && t.open ? false : t.k === 'obj' ? seen.includes(t.name) || shapeCrosses(t.name, [...seen, name]) : heldBy(t, structs).every(may));
         return !d.cls && !d.error && !d.fn && !d.own && d.fields.every(([, t]) => may(t));
     };
     const boxedKind = (t: EirType): unknown => (t.k === 'mix' ? fieldKind(t) : { m: [fieldKind(t)] });
@@ -774,15 +775,19 @@ function __estella_shaped(o, shape, seen = new Set()) {
     if (shape.members && !member) return false;
     let present = 0;
     for (const [n, shared, nil] of shape.fields) {
-        if (member && !member.fields.includes(n)) continue;
-        const k = member?.kinds?.[n] ?? shared;
-        const d = Object.getOwnPropertyDescriptor(o, n);
+        const own = member ? __estella_kept(member, n) : n;
+        if (own === null) continue;
+        const k = member?.kinds?.[own] ?? shared;
+        const d = Object.getOwnPropertyDescriptor(o, own);
         if (!d && (nil & 1)) continue;
         if (!d || !('value' in d) || !d.writable || !__estella_fits(d.value, k, nil, seen)) return false;
         present++;
     }
     return Object.keys(o).length === present;
 }
+
+/** The field of a member its shape keeps in \`slot\`, or null where it has none there. */
+const __estella_kept = (m, slot) => (m.slots ? m.fields.find((n) => (m.slots[n] ?? n) === slot) ?? null : m.fields.includes(slot) ? slot : null);
 
 /** Which of the types a shape stands for an object is of: by its tags and the fields it has, or undefined. */
 function __estella_member(o, shape) {
@@ -881,8 +886,9 @@ function __estella_obj_in(o, shape, held) {
     const member = shape.members ? __estella_member(o, shape) : null;
     shape.fields.forEach(([n, shared], j) => {
         // An empty array says nothing of what it would hold: its own type does.
-        const k = member?.kinds?.[n] ?? shared;
-        const v = o[n];
+        const own = member ? __estella_kept(member, n) : n;
+        const k = member?.kinds?.[own] ?? shared;
+        const v = own === null ? undefined : o[own];
         const slot = at + 16 + 8 * j;
         if (k === 'k') __estella_num_put(slot, shape.members.indexOf(member));
         else if (k.m) __estella_any_put(slot, v, k, held, true);
@@ -903,8 +909,9 @@ function __estella_obj_in(o, shape, held) {
 /** An object's fields in wasm memory, into a JS object: what they hold as the JS each is. */
 function __estella_obj_read(o, at, shape, held) {
     const member = shape.members ? shape.members[__estella_num_get(at + 16)] : null;
-    shape.fields.forEach(([n, k, , opt], j) => {
-        if (member && !member.fields.includes(n)) return;
+    shape.fields.forEach(([slotted, k, , opt], j) => {
+        const n = member ? __estella_kept(member, slotted) : slotted;
+        if (n === null) return;
         const optional = member ? member.optional.includes(n) : opt;
         const slot = at + 16 + 8 * j;
         let v;

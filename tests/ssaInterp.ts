@@ -10,7 +10,7 @@
  *          read (JS's undefined), which only an observer looks at.
  */
 import { listOpRaw, START, textOp, type FnArg, type FnObject, type SsaFn, type SsaInst } from '../src/index';
-import { bufOp, caughtOf, errorOf, isKind, mixOp, collOp, Thrown } from '../src/interp';
+import { bufOp, caughtOf, errorOf, isKind, mixOp, pickOf, shapedAs, collOp, Thrown } from '../src/interp';
 
 type Value = number | boolean | FnObject | ArrayLike<number> | undefined;
 
@@ -137,8 +137,14 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                     set(inst, { value: bufOp(inst.fn, args, inst.type) as Value, undef: miss });
                     break;
                 }
-                case 'mix': case 'pick': set(inst, get(a[0]!)); break;
-                case 'is': set(inst, { value: isKind(get(a[0]!).value, inst.kinds), undef: false }); break;
+                case 'mix': set(inst, get(a[0]!)); break;
+                case 'pick': {
+                    const from = get(a[0]!);
+                    const v = pickOf(from.value, f.values[a[0]!]!.type, inst.type);
+                    set(inst, v === from.value ? from : { value: v as Value, undef: v === undefined });
+                    break;
+                }
+                case 'is': set(inst, { value: isKind(get(a[0]!).value, inst.kinds, inst.shape), undef: false }); break;
                 case 'mop': set(inst, { value: mixOp(inst.fn, a.map((x) => get(x).value)) as Value, undef: false }); break;
                 case 'absent': set(inst, { value: undefined, undef: true }); break;
                 case 'cast': case 'view': set(inst, get(a[0]!)); break;
@@ -189,7 +195,7 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                     break;
                 }
                 case 'object': {
-                    const o: FnObject = {};
+                    const o: FnObject = shapedAs(inst.type, {});
                     const undef = new Set<string>();
                     inst.names.forEach((n, i) => {
                         const v = get(a[i]!);
