@@ -39,8 +39,8 @@ export interface BuildOptions {
     readonly target: BuildTarget;
     /** The emcc to build wasm with; else $EMCC, `emcc` on PATH, or $EMSDK's. */
     readonly emcc?: string;
-    /** Compile what asks something of JS even where JS would be faster (host.ts betterInJs). */
-    readonly asks?: 'all';
+    /** Compile what JS would be faster at too: one that does little, or asks things of JS in a loop (host.ts betterInJs). */
+    readonly all?: boolean;
 }
 
 export interface BuildReport {
@@ -1216,11 +1216,14 @@ export function build(options: BuildOptions): BuildReport {
         kept.push({ name: f.name, why: 'it asks something of JS while it has copies of what JS handed it' });
         wasmFns.splice(wasmFns.indexOf(f), 1);
     }
-    for (const f of options.asks === 'all' ? [] : [...wasmFns]) {
-        const why = lowered.hosted.has(f.name) ? betterInJs(lowered.fns, lowered.hosted, f.name) : null;
-        if (!why) continue;
-        kept.push({ name: f.name, why });
-        wasmFns.splice(wasmFns.indexOf(f), 1);
+    if (!options.all) {
+        const better = new Map(wasmFns.map((f) => [f.name, betterInJs(lowered.fns, lowered.hosted, f.name)] as const));
+        // All that may reach a variable that changes is here or none is: one that does little stays with one that does not.
+        const bound = (name: string): boolean => lowered.variables.some((v) => v.changes && v.reach.has(name) && wasmFns.some((g) => v.reach.has(g.name) && better.get(g.name) === null));
+        for (const f of wasmFns.filter((g) => better.get(g.name) !== null && !bound(g.name))) {
+            kept.push({ name: f.name, why: better.get(f.name)! });
+            wasmFns.splice(wasmFns.indexOf(f), 1);
+        }
     }
     const apart = split(wasmFns, lowered.variables, lowered.hosted);
     for (const [name, v] of apart) {

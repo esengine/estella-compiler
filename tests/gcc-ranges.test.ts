@@ -13,7 +13,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CFLAGS, compilerFlags, findHostCC } from '../src/index';
+import { CFLAGS, compilerFlags, emitModuleC, findHostCC, lowerModule, uninstallEngine } from '../src/index';
+
+uninstallEngine();
 
 const PROGRAM = `#include <stdio.h>
 #include <stdint.h>
@@ -37,14 +39,12 @@ __attribute__((noinline)) double g(double i, double v, const uint16_t *a, uint32
 int main(void) { uint16_t a[1] = { 65535 }; printf("%.4f\\n", g(3.0, 3.0, a, 1)); return 0; }
 `;
 
-// At the levels code is built at: CFLAGS' -O2, and -O3. At -O1 GCC's dominator pass makes the same
-// mistake, and GCC_FLAGS does not turn it off (see there).
-it('a NaN factor leaves the other unbounded, at -O2 and -O3', () => {
+it('a NaN factor leaves the other unbounded, at every level', () => {
     const cc = findHostCC();
     expect(cc, 'a host C compiler').not.toBeNull();
     const dir = mkdtempSync(join(tmpdir(), 'estella-gcc-ranges-'));
     writeFileSync(join(dir, 'p.c'), PROGRAM);
-    for (const level of ['-O2', '-O3']) {
+    for (const level of ['-O1', '-O2', '-O3']) {
         const exe = join(dir, `p${level}${process.platform === 'win32' ? '.exe' : ''}`);
         const flags = [...CFLAGS.filter((f) => !/^-O/.test(f)), level, ...compilerFlags(cc!)];
         const built = spawnSync(cc!, [...flags, '-o', exe, join(dir, 'p.c'), '-lm'], { encoding: 'utf8' });
@@ -107,5 +107,36 @@ it('a loop keeps the exit a quotient decides, at every level code is built at', 
         const built = spawnSync(cc!, [...flags, '-o', exe, join(dir, 'l.c'), '-lm'], { encoding: 'utf8' });
         expect(built.status, built.stderr).toBe(0);
         expect(spawnSync(exe, [], { encoding: 'utf8' }).stdout.trim(), `${cc} ${level}`).toBe('8');
+    }
+});
+
+/** What is not above a bound may be below it: the dominator pass took it for NaN, and `x !== x` for true. */
+const BELOW = `export function below(p: number, a: Uint8Array): number {
+    let n = a[3]! - p;
+    n = p >> (n * 2);
+    return p !== p || (p > p && p >= p) ? (1 / 0) * p : (p + p) / (p % p);
+}
+export function other(p: number, q: number): number { return p % q; }
+`;
+
+it('a number below every int64 is not NaN', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'estella-gcc-below-'));
+    const file = join(dir, 'below.ts');
+    writeFileSync(file, BELOW);
+    const lowered = lowerModule([file]);
+    expect(lowered.diagnostics).toEqual([]);
+    const c = emitModuleC(lowered.fns, lowered.exports, lowered.structs);
+    // Out of line, as it is in a module with many uses of it: what made the pass thread the test.
+    writeFileSync(join(dir, 'estella_lang.h'), c.header.replace('static inline double es_rem', '__attribute__((noinline)) static double es_rem'));
+    writeFileSync(join(dir, 'below.c'), `${c.source.replace(/^static (double es_fn_below\()/gm, '__attribute__((noinline)) static $1')}
+#include <stdio.h>
+int main(void) { volatile double p = -1e308; uint8_t a[1] = { 0 }; printf("%g\\n", es_fn_below(p, a, 0)); return 0; }
+`);
+    const cc = findHostCC()!;
+    for (const level of ['-O1', '-O2', '-O3']) {
+        const exe = join(dir, `b${level}${process.platform === 'win32' ? '.exe' : ''}`);
+        const built = spawnSync(cc, [...CFLAGS.filter((f) => !/^-O/.test(f)), level, ...compilerFlags(cc), '-o', exe, join(dir, 'below.c'), '-lm'], { encoding: 'utf8' });
+        expect(built.status, built.stderr).toBe(0);
+        expect(spawnSync(exe, [], { encoding: 'utf8' }).stdout.trim(), `${cc} ${level}`).toBe('inf');
     }
 });

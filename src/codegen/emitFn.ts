@@ -6,7 +6,7 @@
  */
 import { engine } from '../engine';
 import { borrowedLocals } from '../ownership';
-import { planLocals } from '../reprs';
+import { planLocals, type Repr as NumRepr } from '../reprs';
 import type { FnFacts } from '../facts';
 import { num } from '../runtime';
 import { BOOL, F64, type EirFn, type Expr, type Stmt } from '../eir';
@@ -17,6 +17,12 @@ import { LoopEmitter } from './emitLoops';
 
 /** The emitter of a module function: one per function, its text the function's C. */
 export class FnEmitter extends LoopEmitter {
+    /** An integer, a length among them: the double its header answers was one, which C sees through the cast. */
+    protected override intC(e: Expr, r: NumRepr): string {
+        const length = e.e === 'strop' ? this.strValue(e) : e.e === 'lop' ? this.listValue(e) : e.e === 'bop' ? this.bufValue(e) : null;
+        return length === null ? super.intC(e, r) : `((int64_t)${length})`;
+    }
+
     /** An expression, parenthesised so composition never needs precedence rules. */
     expr(e: Expr): string {
         const r = this.reprs.of(e);

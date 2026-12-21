@@ -248,6 +248,45 @@ class Builder {
         this.sealed.add(b);
     }
 
+    /**
+     * Take out each phi that is one value and itself: what a local not written in a loop reads at its head. What is
+     * known of the value would be lost there, a range widened round a loop that never changes it.
+     */
+    private simplify(): void {
+        const same = new Map<ValueId, ValueId>();
+        const of = (v: ValueId): ValueId => { let at = v; for (let to = same.get(at); to !== undefined; to = same.get(at)) at = to; return at; };
+        for (let more = true; more;) {
+            more = false;
+            for (const b of this.blocks) {
+                for (const phi of b.phis) {
+                    if (same.has(phi.id)) continue;
+                    const others = new Set(phi.args.map(of).filter((v) => v !== phi.id));
+                    const [one] = others;
+                    if (others.size !== 1 || one === undefined) continue;
+                    same.set(phi.id, one);
+                    more = true;
+                }
+            }
+        }
+        if (same.size === 0) return;
+        const each = (list: ValueId[]): void => { const to = [...new Set(list.map(of))]; list.splice(0, list.length, ...to); };
+        for (const b of this.blocks) {
+            const phis = b.phis as SsaInst[];
+            const kept = phis.filter((p) => !same.has(p.id));
+            for (const p of phis) if (same.has(p.id)) this.values[p.id] = { op: 'dead', args: [], id: p.id, type: p.type, block: p.block };
+            phis.splice(0, phis.length, ...kept);
+            for (const i of [...b.phis, ...b.insts]) {
+                const args = i.args as ValueId[];
+                args.forEach((v, k) => { args[k] = of(v); });
+                if (i.op === 'pi') (i as { cond: ValueId }).cond = of(i.cond);
+            }
+            const t = b.term;
+            if (t?.k === 'branch') b.term = { ...t, cond: of(t.cond) };
+            if (t?.k === 'return' && t.value !== null) b.term = { ...t, value: of(t.value) };
+        }
+        for (const m of [this.exprValues, this.localValues, this.storeValues, this.writeValues]) for (const list of m.values()) each(list as ValueId[]);
+    }
+
     // --- expressions ------------------------------------------------------------
 
     private place(p: Place): ValueId {
@@ -620,6 +659,7 @@ class Builder {
     }
 
     finish(): SsaFn {
+        this.simplify();
         // A function that returns nothing may run off its end.
         this.end({ k: 'return', value: null });
         for (const b of this.blocks) if (!b.term) b.term = { k: 'return', value: null };

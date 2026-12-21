@@ -32,17 +32,21 @@ describe('what JS holds', () => {
         expect(lowered.hosted.has('counts')).toBe(true);
     });
 
-    it('leaves to JS what asks in a loop, and what does nothing else', () => {
+    it('leaves to JS what asks in a loop, and what does little', () => {
         const file = join(mkdtempSync(join(tmpdir(), 'estella-hosts-')), 'module.ts');
         writeFileSync(file, 'class D { f: Function[] = []; n = 1; get(i: number): number { return i; } }\n'
-            + 'function heavy(x: number): number { let a = x; for (let i = 0; i < 99; i++) a = a * 2 + i; return a; }\nfunction asks(d: D): number { return d.n; }\n'
+            + 'function heavy(x: number): number { let a = x; for (let i = 0; i < 5000; i++) a = a * 0.5 + i; return a; }\nfunction asks(d: D): number { return d.n; }\n'
             + 'export function looped(d: D, k: number): number { let s = 0; for (let i = 0; i < k; i++) s += asks(d); return s; }\n'
             + 'export function mapped(d: D, k: number): number { return [k, 2].map((x) => d.get(x)).length; }\n'
-            + 'export function only(d: D): number { return d.n + d.get(2); }\nexport function works(d: D): number { return heavy(d.n); }\nexport function plain(n: number): number { return heavy(n); }\n');
+            + 'export function only(d: D): number { return d.n + d.get(2); }\nexport function works(d: D): number { return heavy(d.n); }\nexport function plain(n: number): number { return heavy(n); }\n'
+            + 'export function few(xs: Float32Array): number { let s = 0; for (let i = 0; i < 9; i++) for (let j = 0; j < 9; j++) s += xs[i * j]!; return s; }\nexport function many(xs: Float32Array): number { let s = 0; for (let i = 0; i < xs.length; i++) s += xs[i]!; return s; }\n');
         const own = lowerModule([file]);
         expect(own.refused).toEqual([]);
         expect(own.exports.filter((n) => own.hosted.has(n) && betterInJs(own.fns, own.hosted, n))).toEqual(['looped', 'mapped', 'only']);
         expect(own.hosted.has('plain')).toBe(false);
+        expect(betterInJs(own.fns, own.hosted, 'plain')).toBeNull();
+        // Counted where the source says how many: a call costs more than so few passes win.
+        expect(['few', 'many'].map((n) => betterInJs(own.fns, own.hosted, n) !== null)).toEqual([true, false]);
     });
 
     const names = lowered.exports;
@@ -76,7 +80,7 @@ describe('what JS holds', () => {
 
     it.skipIf(!findEmcc())('answers as TypeScript does as WebAssembly, gives JS back what it threw, and leaves nothing standing', async () => {
         const out = mkdtempSync(join(tmpdir(), 'estella-build-hosts-'));
-        const report = build({ files: [FIXTURE], out, target: 'wasm', asks: 'all' });
+        const report = build({ files: [FIXTURE], out, target: 'wasm', all: true });
         expect(report.compiled).toEqual([...names]);
         const file = join(out, 'hosts.js');
         // What stands for an object, asked of the wrapper itself.

@@ -47,14 +47,17 @@ export interface Region {
     readonly intLocals: ReadonlySet<number>;
     /** The locals (and parameters) only the fast copy holds as int64; its entry checks each. */
     readonly speculated: ReadonlySet<number>;
-    /** Bounds the loop only reads that its entry checks an int32 holds, so the counters they bound are int32s. */
-    readonly narrowed: ReadonlySet<number>;
+    /** What the loop only reads that its entry checks lies in a box: what is worked out from it is then whole without a guard. */
+    readonly narrowed: ReadonlyMap<number, Bounds>;
     /** The locals the loop writes: of those a fast copy holds otherwise, what it hands back when it ends. */
     readonly written: ReadonlySet<number>;
     /** Writes to a speculated local whose value a guard checks before it is stored. */
     readonly guarded: ReadonlySet<Stmt>;
     readonly insideIndex: ReadonlySet<Expr>;
 }
+
+/** What an analysis says of a loop. */
+type LoopFacts = Pick<FnFacts, 'range' | 'localRange' | 'intLocals' | 'insideIndex'>;
 
 /** Whether evaluating `e` calls a module function, which a guard may not run twice. */
 function calls(e: Expr): boolean {
@@ -106,25 +109,31 @@ interface RegionUses {
     readonly unsafe: Set<number>;
     /** Locals read as an index (or a term of one) or as a side of a comparison: worth holding whole unwritten. */
     readonly wanted: Set<number>;
+    /** The locals multiplied by something. */
+    readonly factors: Set<number>;
+    /** The indices, and the sides of comparisons: worth working out as integers. */
+    readonly indices: Expr[];
+    readonly compared: Expr[];
 }
 
 function regionUses(loop: Stmt & { s: 'while' }): RegionUses {
-    const u: RegionUses = { reads: new Map(), writes: new Map(), unsafe: new Set(), wanted: new Set() };
+    const u: RegionUses = { reads: new Map(), writes: new Map(), unsafe: new Set(), wanted: new Set(), factors: new Set(), indices: [], compared: [] };
     const add = <K, V>(m: Map<K, V[]>, k: K, v: V): void => { m.set(k, [...(m.get(k) ?? []), v]); };
     const localOf = (e: Expr): number | null => (e.e === 'read' && e.place.p === 'local' ? e.place.id : null);
     const want = (e: Expr): void => {
         const id = localOf(e);
         if (id !== null) u.wanted.add(id);
-        else if (e.e === 'bin' && (e.op === '+' || e.op === '-')) { want(e.l); want(e.r); }
+        else if (e.e === 'bin' && (e.op === '+' || e.op === '-' || e.op === '*')) { want(e.l); want(e.r); }
     };
     const expr = (e: Expr): void => {
         switch (e.e) {
             case 'read': if (e.place.p === 'local') add(u.reads, e.place.id, e); break;
             // Written where no statement is, so no guard can stand on the write.
             case 'bind': u.unsafe.add(e.id); expr(e.v); expr(e.body); break;
-            case 'index': want(e.index); expr(e.index); break;
+            case 'index': want(e.index); u.indices.push(e.index); expr(e.index); break;
             case 'bin':
-                if (['<', '<=', '>', '>=', '==', '!='].includes(e.op)) { want(e.l); want(e.r); }
+                if (['<', '<=', '>', '>=', '==', '!='].includes(e.op)) { want(e.l); want(e.r); u.compared.push(e.l, e.r); }
+                if (e.op === '*') for (const x of [e.l, e.r]) { const id = localOf(x); if (id !== null) u.factors.add(id); }
                 expr(e.l); expr(e.r); break;
             case 'logic': expr(e.l); expr(e.r); break;
             case 'neg': case 'not': expr(e.v); break;
@@ -143,7 +152,7 @@ function regionUses(loop: Stmt & { s: 'while' }): RegionUses {
                     if (st.target.p === 'local') { add(u.writes, st.target.id, st); if (calls(st.value)) u.unsafe.add(st.target.id); }
                     expr(st.value); break;
                 case 'random': u.unsafe.add(st.id); break;
-                case 'store': want(st.index); expr(st.index); expr(st.value); break;
+                case 'store': want(st.index); u.indices.push(st.index); expr(st.index); expr(st.value); break;
                 case 'do': expr(st.value); break;
                 case 'return': if (st.value) expr(st.value); break;
                 case 'emit': st.args.forEach(expr); break;
@@ -187,13 +196,12 @@ function doubleReads(loop: Stmt & { s: 'while' }, range: (e: Expr) => Range | nu
     return out;
 }
 
-/** The locals an expression reads. */
-function localsIn(e: Expr, out: Set<number> = new Set()): Set<number> {
-    JSON.stringify(e, (_k, v: unknown) => {
-        const x = v as { e?: string; place?: { p: string; id: number } } | null;
-        if (x && x.e === 'read' && x.place?.p === 'local') out.add(x.place.id);
-        return v;
-    });
+/** The locals a whole number is made of by sums, products and remainders: not what is rounded or divided on the way. */
+function termsIn(e: Expr, out: Set<number> = new Set()): Set<number> {
+    if (e.e === 'read' && e.place.p === 'local') out.add(e.place.id);
+    else if (e.e === 'bin' && ['+', '-', '*', '%'].includes(e.op)) { termsIn(e.l, out); termsIn(e.r, out); }
+    else if (e.e === 'neg') termsIn(e.v, out);
+    else if (e.e === 'select') { termsIn(e.then, out); termsIn(e.otherwise, out); }
     return out;
 }
 
@@ -205,6 +213,21 @@ function outerLoops(body: readonly Stmt[], out: (Stmt & { s: 'while' })[] = []):
     }
     return out;
 }
+
+/**
+ * What a loop's entry may ask of what it only reads, the widest first: an int32; one two of which multiply within
+ * 2^53; three, or two and a small constant; and that with what is multiplied not 0, so that no product is
+ * -0; and four.
+ */
+const BOXES: readonly ((factor: boolean) => Bounds)[] = [
+    () => INT32,
+    () => ({ lo: -(2 ** 26), hi: 2 ** 26 }),
+    () => ({ lo: -(2 ** 24), hi: 2 ** 24 }),
+    (factor) => (factor ? { lo: 1, hi: 2 ** 24 } : { lo: -(2 ** 24), hi: 2 ** 24 }),
+    (factor) => ({ lo: factor ? 1 : -(2 ** 17), hi: 2 ** 17 }),
+];
+/** From this one on, a box a long array's loop may be outside of: asked only where it leaves nothing at all to check. */
+const SMALL = 4;
 
 /**
  * A loop's region, if any local is worth speculating in it. Candidates: the number locals and parameters not
@@ -219,60 +242,94 @@ function regionOf(fn: EirFn, f: SsaFn, loop: Stmt & { s: 'while' }, module: Read
     const numbers = new Map([...fn.params, ...fn.locals].map((l) => [l.id, l.type.k === 'f64' && !l.type.nil] as const));
     const readIds = (id: number): ValueId[] => (u.reads.get(id) ?? []).flatMap((e) => f.exprs.get(e) ?? []);
     const writeIds = (id: number): ValueId[] => (u.writes.get(id) ?? []).flatMap((st) => f.writes.get(st) ?? []);
+    // What an index or a side of a comparison is made of, through what the loop writes, by sums and products alone.
+    const chain = new Set(u.wanted);
+    for (let grew = true; grew;) {
+        grew = false;
+        for (const id of [...chain]) for (const st of u.writes.get(id) ?? []) for (const from of termsIn((st as { value: Expr }).value)) if (!chain.has(from)) { chain.add(from); grew = true; }
+    }
+    const fixed = [...chain].filter((id) => numbers.get(id) && !u.writes.has(id) && !u.unsafe.has(id) && (u.reads.get(id) ?? []).length > 0);
+    /** The boxes `fixed` is taken to lie in where the function does not say it does already. */
+    const boxed = (box: ((factor: boolean) => Bounds) | null): Map<number, Bounds> => new Map(box === null ? [] : fixed.map((id) => [id, box(u.factors.has(id))] as const)
+        .filter(([id, b]) => { const x = plain.localRange(id); return !x || !wholeRange(x) || x.lo < b.lo || x.hi > b.hi; }));
     // Each round: of the candidates, keep those no value the loop writes to can be a fraction or -0 (taking what
     // comes in whole, which the entry check and the guards make so); then keep of those only what is worth holding
     // whole: what indexes or is compared, and what a value written to such a local is made from, through kept
     // locals alone. Until the set holds still.
-    let candidates = new Set<number>();
-    for (const id of new Set([...u.reads.keys(), ...u.writes.keys()])) {
-        if (numbers.get(id) && !plain.intLocals.has(id) && !u.unsafe.has(id)) candidates.add(id);
-    }
-    // What a read gives that no write in the loop made: a value coming in, or a meeting of writes (a phi). A value
-    // written in the loop is never taken to be whole here: a local the loop defines reads its own write, and
-    // assuming that would prove the write.
-    const comingIn = (): ValueId[] => {
-        const written = new Set([...candidates].flatMap(writeIds));
-        return [...candidates].flatMap(readIds).filter((v) => !written.has(v));
-    };
-    for (let round = 0; candidates.size > 0; round++) {
-        if (round === 16) return null;
-        const r = analyzeRegion(f, module, new Map(comingIn().map((v) => [v, WHOLE])));
-        const whole = new Set([...candidates].filter((id) => writeIds(id).filter((v) => r.reachable.has(f.values[v]!.block))
-            .every((v) => !r.of(v).frac && !r.of(v).negz)));
-        const worth = new Set([...u.wanted].filter((id) => whole.has(id)));
-        for (let grew = true; grew;) {
-            grew = false;
-            for (const id of [...worth]) {
-                for (const st of u.writes.get(id) ?? []) {
-                    for (const from of localsIn((st as { value: Expr }).value)) {
-                        if (whole.has(from) && !worth.has(from)) { worth.add(from); grew = true; }
+    const candidatesIn = (boxes: ReadonlyMap<number, Bounds>): Set<number> | null => {
+        let candidates = new Set<number>();
+        for (const id of new Set([...u.reads.keys(), ...u.writes.keys()])) {
+            if (numbers.get(id) && !plain.intLocals.has(id) && !u.unsafe.has(id)) candidates.add(id);
+        }
+        // What a read gives that no write in the loop made: a value coming in, or a meeting of writes (a phi). A value
+        // written in the loop is never taken to be whole here: a local the loop defines reads its own write, and
+        // assuming that would prove the write.
+        const comingIn = (): [ValueId, Bounds][] => {
+            const written = new Set([...candidates].flatMap(writeIds));
+            return [...candidates].flatMap((id) => readIds(id).filter((v) => !written.has(v)).map((v): [ValueId, Bounds] => [v, boxes.get(id) ?? WHOLE]));
+        };
+        for (let round = 0; candidates.size > 0; round++) {
+            if (round === 16) return null;
+            const inBoxes = [...boxes].flatMap(([id, b]) => readIds(id).map((v): [ValueId, Bounds] => [v, b]));
+            const r = analyzeRegion(f, module, new Map([...inBoxes, ...comingIn()]));
+            const whole = new Set([...candidates].filter((id) => writeIds(id).filter((v) => r.reachable.has(f.values[v]!.block))
+                .every((v) => !r.of(v).frac && !r.of(v).negz)));
+            const worth = new Set([...u.wanted].filter((id) => whole.has(id)));
+            for (let grew = true; grew;) {
+                grew = false;
+                for (const id of [...worth]) {
+                    for (const st of u.writes.get(id) ?? []) {
+                        for (const from of termsIn((st as { value: Expr }).value)) {
+                            if (whole.has(from) && !worth.has(from)) { worth.add(from); grew = true; }
+                        }
                     }
                 }
             }
+            const same = worth.size === candidates.size;
+            candidates = worth;
+            if (same) break;
         }
-        const same = worth.size === candidates.size;
-        candidates = worth;
-        if (same) break;
-    }
-    const whole = new Map<ValueId, Bounds>([...candidates].flatMap((id) => [...readIds(id), ...writeIds(id)]).map((v) => [v, WHOLE]));
-    const bare = candidates.size > 0 ? factsOf(fn, f, analyzeRegion(f, module, whole)) : plain;
-    // Narrowed: bounds the loop only reads, taken within int32 (the entry checks it) where a local the loop writes
-    // and reads as a double then fits an int32, which a vectorising compiler converts four at a time, an int64 one by one.
+        return candidates;
+    };
+    // The entry asks what it may of what the loop only reads, the widest box first: under one, a local may fit an int32
+    // (which vectorises, as an int64 does not) and an index be whole: with both sides of a picture under 2^26,
+    // `y * w + x` stays within 2^53.
+    interface Plan { readonly candidates: ReadonlySet<number>; readonly boxes: Map<number, Bounds>; readonly r: Ranges; readonly sf: LoopFacts }
+    const planned = (box: ((factor: boolean) => Bounds) | null): Plan | null => {
+        const boxes = boxed(box);
+        const candidates = candidatesIn(boxes);
+        if (!candidates) return null;
+        // Only what is held as an integer has a box to be in.
+        for (const id of [...boxes.keys()]) if (!candidates.has(id) && !plain.intLocals.has(id)) boxes.delete(id);
+        if (candidates.size === 0 && boxes.size === 0) return { candidates, boxes, r: module.get(f.name)!, sf: plain };
+        const assume = new Map<ValueId, Bounds>([...candidates].flatMap((id) => [...readIds(id), ...writeIds(id)]).map((v) => [v, WHOLE]));
+        for (const [id, b] of boxes) for (const v of readIds(id)) assume.set(v, b);
+        const r = analyzeRegion(f, module, assume);
+        return { candidates, boxes, r, sf: factsOf(fn, f, r) };
+    };
     const inside32 = (x: Range | null): boolean => !!x && x.lo >= INT32.lo && x.hi <= INT32.hi;
-    let narrowed = new Set([...u.wanted].filter((id) => numbers.get(id) && !u.writes.has(id) && !u.unsafe.has(id)
-        && (u.reads.get(id) ?? []).length > 0 && !inside32(bare.localRange(id))));
-    const assume = new Map(whole);
-    for (const id of narrowed) for (const v of readIds(id)) assume.set(v, INT32);
-    let r = analyzeRegion(f, module, assume);
-    let sf = factsOf(fn, f, r);
-    if (narrowed.size > 0) {
-        const asDouble = doubleReads(loop, sf.range);
-        const pays = [...u.writes.keys()].some((id) => asDouble.has(id) && inside32(sf.localRange(id)) && !inside32(bare.localRange(id)));
-        if (!pays) {
-            narrowed = new Set();
-            if (candidates.size > 0) { r = analyzeRegion(f, module, whole); sf = factsOf(fn, f, r); }
-        }
+    const given = [...u.writes].filter(([id]) => numbers.get(id) && chain.has(id));
+    /** How much of what is worth it is whole with nothing left to check. */
+    const good = ({ candidates, r, sf }: Plan): number => {
+        const is = (e: Expr): boolean => { const x = sf.range(e); return x !== null && wholeRange(x); };
+        const free = given.filter(([id, sts]) => (candidates.has(id) || plain.intLocals.has(id)) && sts.every((st) => !(f.writes.get(st) ?? []).some((v) => r.assumed.has(v))));
+        return 3 * u.indices.filter(is).length + 3 * free.length + u.compared.filter(is).length;
+    };
+    const most = 3 * u.indices.length + 3 * given.length + u.compared.length;
+    const first = planned(null);
+    if (!first) return null;
+    let best = first;
+    let score = good(first);
+    for (const [k, box] of fixed.length > 0 ? BOXES.entries() : []) {
+        if (score === most && k > 0) break;
+        const at = planned(box);
+        if (!at) continue;
+        const asDouble = k === 0 ? doubleReads(loop, at.sf.range) : new Set<number>();
+        const pays = [...u.writes.keys()].some((id) => asDouble.has(id) && inside32(at.sf.localRange(id)) && !inside32(first.sf.localRange(id)));
+        const now = good(at);
+        if (k >= SMALL ? now === most : now > score || pays) { best = at; score = now; }
     }
+    const { candidates, boxes: narrowed, r, sf } = best;
     if (candidates.size === 0 && narrowed.size === 0) return null;
     const guarded = new Set<Stmt>();
     for (const id of candidates) {

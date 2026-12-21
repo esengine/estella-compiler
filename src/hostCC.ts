@@ -78,16 +78,13 @@ function probeHostCC(): string | null {
 
 /**
  * What GCC needs beyond CFLAGS: its range reasoning (GCC 16.1, MinGW-w64) bounds
- * a factor on the false side of `x * y > c` as if a NaN factor could not make
- * the product NaN, and folds later code wrongly; and it folds a subtraction from
- * zero to a negation, which differs at zero. tests/gcc-ranges.test.ts shows each.
- * At CFLAGS' -O2 (and -O3) the pass that does it is VRP; at -O1, which nothing
- * here builds at, the dominator pass does the same, and -fno-tree-dominator-opts
- * would be needed too. That pass is worth keeping: without it, code over objects
- * held by reference ran half again as long.
+ * a factor as if none were NaN, and takes `!(x > c)` for x being NaN. Two passes
+ * do it, VRP and the dominator pass, and no lesser flag than turning both off
+ * answers right in every program of tests/gcc-ranges.test.ts.
  */
 export const GCC_FLAGS: readonly string[] = [
     '-fno-tree-vrp',
+    '-fno-tree-dominator-opts',
     // GCC 16.1 folds `0.0 - x` to `-x` where it holds x is never -0 (an unsigned converted, a fabs), at every
     // level and with -fsigned-zeros: at x = +0 that is -0 where ECMAScript has +0. Only with rounding not taken
     // as to-nearest does it keep the subtraction.

@@ -104,6 +104,8 @@ export class Reprs {
             case 'const': return typeof e.value === 'number' && wholeConst(e.value) ? 'i64' : 'f64';
             case 'read': return e.place.p === 'local' ? this.inputs.local(e.place.id) : 'f64';
             case 'len': return 'i64';
+            // Of a string, an array or a typed array held as a value: a uint32_t in each.
+            case 'strop': case 'lop': case 'bop': return e.op === 'length' ? 'i64' : 'f64';
             case 'index': {
                 // An element of an integer array, where the access is proved inside (no undefined, which is NaN):
                 // the element's own integer, widened to 32 bits.
@@ -141,11 +143,11 @@ export class Reprs {
         // The operands' own ranges, never the result's alone, which may be assumed: a product's factors keep it
         // inside int64, and a remainder's divisor is not 0 (C traps) and its dividend not negative (JS's -0).
         if (e.e === 'bin' && e.op === '*') {
-            const small = (x: Expr): boolean => {
+            const most = (x: Expr): number => {
                 const xr = this.inputs.range(x);
-                return !!xr && xr.lo >= -(2 ** 26) && xr.hi <= 2 ** 26;
+                return xr ? Math.max(Math.abs(xr.lo), Math.abs(xr.hi)) : Infinity;
             };
-            if (!small(l) || !small(r!)) return 'f64';
+            if (!(most(l) * most(r!) <= 2 ** 53)) return 'f64';
         }
         if (e.e === 'bin' && e.op === '%') {
             const [dividend, divisor] = [this.inputs.range(l), this.inputs.range(r!)];

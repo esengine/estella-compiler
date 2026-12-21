@@ -12,7 +12,7 @@
  *          Numbers, booleans, strings, nothing and such objects cross. What JS answers is held to the type TypeScript
  *          gives it: another kind of value there is a TypeError.
  */
-import { ERROR_CLASS, KIND, typeName, withNil, type EirFn, type EirType, type Expr, type Local } from './eir';
+import { ERROR_CLASS, KIND, typeName, withNil, type EirFn, type EirType, type Expr, type Local, type Stmt } from './eir';
 
 /**
  * `get` of a field named or given, `set` likewise, `call` of a method, `apply` of a function; `module` a variable the
@@ -85,34 +85,46 @@ export function hostThrown(e: unknown): unknown {
     return { [ERROR_CLASS]: cls, name: String(name), message: String(message), [KIND]: 0, [HOST_ERROR]: e };
 }
 
+/** The passes a function's loops make, all told, under which it is not worth calling into another module for. */
+const FEW = 1000;
+
 /**
- * Why `name`, which asks something of JS, is better left to it, or null. Measured: a number asked for costs some 5 ns,
- * an object 30, a string 140, and being called with an object 90, where JS reads its own in less than one. So one that
- * asks in a loop is slower than JS, and one with no loop of its own has nothing to win it back with.
+ * Why the exported `name` is better left to JS, or null. Measured: a call into WebAssembly costs some 10 ns, one with an
+ * object or an array of a few elements over 1000; and from inside, a number asked of JS 5 ns, an object 30, a string 140,
+ * where JS reads its own in less than one. So one that asks in a loop is slower than JS, and one with no loop, or with
+ * loops of a few passes known here, has nothing to win the call back with.
  */
 export function betterInJs(fns: ReadonlyMap<string, EirFn>, hosted: ReadonlySet<string>, name: string): string | null {
-    const asks = (n: string): boolean => fns.get(n)?.host !== undefined || hosted.has(n);
-    const seen = new Map<string, { loops: boolean; inLoop: boolean }>();
-    const look = (n: string): { loops: boolean; inLoop: boolean } => {
+    interface Does { passes: number; asksInLoop: boolean }
+    const seen = new Map<string, Does>();
+    const look = (n: string): Does => {
         const known = seen.get(n);
         if (known) return known;
-        const out = { loops: false, inLoop: false };
+        const out: Does = { passes: 0, asksInLoop: false };
         // Round a cycle of functions: one that calls itself is a loop.
-        seen.set(n, { loops: true, inLoop: asks(n) });
-        const visit = (x: unknown, looped: boolean): void => {
+        seen.set(n, { passes: Infinity, asksInLoop: hosted.has(n) });
+        const consts = constantsOf(fns.get(n));
+        const visit = (x: unknown, times: number, looped: boolean): void => {
             if (typeof x !== 'object' || x === null) return;
-            const at = x as { s?: string; e?: string; target?: { k: string; name?: string } };
-            const loop = at.s === 'while';
-            if (loop) out.loops = true;
-            if (at.e === 'call' && at.target?.k === 'fn') {
-                const to = at.target.name!;
-                const does = look(to);
-                out.loops ||= does.loops;
-                out.inLoop ||= does.inLoop || (looped && callsOut(to));
+            const at = x as Stmt | Expr;
+            if ('s' in at && at.s === 'while') {
+                const each = times * passesOf(at.cond, consts);
+                out.passes += each;
+                visit(at.cond, each, true);
+                visit(at.body, each, true);
+                return;
             }
-            for (const v of Array.isArray(x) ? x : Object.values(x)) visit(v, looped || loop);
+            if ('e' in at && at.e === 'call' && at.target.k === 'fn') {
+                const to = at.target.name;
+                const does = look(to);
+                out.passes += times * does.passes;
+                out.asksInLoop ||= does.asksInLoop || (looped && callsOut(to));
+            }
+            // One the runtime does for as long as its string or array is.
+            if ('e' in at && ((at.e === 'strop' && !['length', 'charCodeAt', 'eq', 'ne'].includes(at.op)) || (at.e === 'cop' && at.op === 'copy'))) out.passes += times * 10;
+            for (const v of Array.isArray(x) ? x : Object.values(x)) visit(v, times, looped);
         };
-        visit(fns.get(n)?.body ?? [], false);
+        visit(fns.get(n)?.body ?? [], 1, false);
         seen.set(n, out);
         return out;
     };
@@ -121,11 +133,45 @@ export function betterInJs(fns: ReadonlyMap<string, EirFn>, hosted: ReadonlySet<
     const callsOut = (n: string): boolean => {
         const known = calling.get(n);
         if (known !== undefined) return known;
-        calling.set(n, asks(n));
-        const out = asks(n) || [...JSON.stringify(fns.get(n)?.body ?? []).matchAll(/"target":\{"k":"fn","name":"((?:[^"\\]|\\.)*)"/g)].some((m) => callsOut(JSON.parse(`"${m[1]!}"`) as string));
+        const asks = fns.get(n)?.host !== undefined || hosted.has(n);
+        calling.set(n, asks);
+        const out = asks || [...JSON.stringify(fns.get(n)?.body ?? []).matchAll(/"target":\{"k":"fn","name":"((?:[^"\\]|\\.)*)"/g)].some((m) => callsOut(JSON.parse(`"${m[1]!}"`) as string));
         calling.set(n, out);
         return out;
     };
-    const { loops, inLoop } = look(name);
-    return inLoop ? 'it asks something of JS in a loop, which JS does faster itself' : loops ? null : 'it asks something of JS and does little else, which JS does faster itself';
+    const { passes, asksInLoop } = look(name);
+    return asksInLoop ? 'it asks something of JS in a loop, which JS does faster itself' : passes < FEW ? 'it does too little for what calling it costs' : null;
+}
+
+/** How many passes a loop with this test makes, taken from 0, where the test says: else as many as it may. */
+function passesOf(cond: Expr, consts: ReadonlyMap<number, number>): number {
+    if (cond.e === 'logic' && cond.op === '&&') return Math.min(passesOf(cond.l, consts), passesOf(cond.r, consts));
+    const bound = cond.e === 'bin' && (cond.op === '<' || cond.op === '<=') ? cond.r : null;
+    const most = bound && known(bound, consts);
+    return most === null ? Infinity : Math.max(1, most);
+}
+
+/** `e` where it is a number known here, or null. */
+function known(e: Expr, consts: ReadonlyMap<number, number>): number | null {
+    if (e.e === 'const') return typeof e.value === 'number' ? e.value : null;
+    if (e.e === 'read') return e.place.p === 'local' ? consts.get(e.place.id) ?? null : null;
+    if (e.e !== 'bin') return null;
+    const [l, r] = [known(e.l, consts), known(e.r, consts)];
+    return l === null || r === null ? null : e.op === '+' ? l + r : e.op === '-' ? l - r : e.op === '*' ? l * r : null;
+}
+
+/** The locals of `f` given one number known here, once. */
+function constantsOf(f: EirFn | undefined): Map<number, number> {
+    const given = new Map<number, Expr[]>();
+    const visit = (x: unknown): void => {
+        if (typeof x !== 'object' || x === null) return;
+        const s = x as Stmt;
+        if (s.s === 'let') given.set(s.id, [...(given.get(s.id) ?? []), s.value]);
+        if (s.s === 'assign' && s.target.p === 'local') given.set(s.target.id, [...(given.get(s.target.id) ?? []), s.value]);
+        for (const v of Array.isArray(x) ? x : Object.values(x)) visit(v);
+    };
+    visit(f?.body);
+    const out = new Map<number, number>();
+    for (const [id, [one, ...more]] of given) { const v = one && more.length === 0 ? known(one, out) : null; if (v !== null) out.set(id, v); }
+    return out;
 }

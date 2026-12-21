@@ -171,9 +171,9 @@ function mul(a: Range, b: Range): Range {
     const infZero = (hasInf(a) && mayZero(b)) || (hasInf(b) && mayZero(a));
     const lo = corners.some(Number.isNaN) ? -Infinity : Math.min(...corners);
     const hi = corners.some(Number.isNaN) ? Infinity : Math.max(...corners);
-    // A product of two non-negative numbers, neither -0, is never -0; any other
-    // may be, by a zero or by underflow.
-    const negz = !((a.lo >= 0 && !a.negz && b.lo >= 0 && !b.negz));
+    // Of whole numbers a product is -0 only as a zero times one below it, or of a -0. A fraction's may underflow to it.
+    const whole = !a.frac && !b.frac;
+    const negz = whole ? a.negz || b.negz || (mayZero(a) && b.lo < 0) || (mayZero(b) && a.lo < 0) : !(a.lo >= 0 && !a.negz && b.lo >= 0 && !b.negz);
     return {
         lo: down(Math.min(lo, mayZero(a) || mayZero(b) ? 0 : lo), e),
         hi: up(Math.max(hi, mayZero(a) || mayZero(b) ? 0 : hi), e),

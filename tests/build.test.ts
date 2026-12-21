@@ -50,7 +50,7 @@ describe('build', () => {
 
     it.skipIf(!EMCC)('makes a wasm module behind a wrapper that answers as the TypeScript does', async () => {
         const out = mkdtempSync(join(tmpdir(), 'estella-build-wasm-'));
-        const report = build({ files: [FIXTURE], out, target: 'wasm' });
+        const report = build({ files: [FIXTURE], out, target: 'wasm', all: true });
         expect(report.compiled).toContain('sum');
         // Objects stay JS behind the wrapper; the C target compiles them.
         expect(report.kept.map((k) => k.name)).toEqual(expect.arrayContaining(['add', 'label']));
@@ -82,7 +82,7 @@ describe('build', () => {
         // Strings cross by code unit, lone surrogates and all.
         const textOut = mkdtempSync(join(tmpdir(), 'estella-build-text-'));
         const textFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/text.ts');
-        const textReport = build({ files: [textFile], out: textOut, target: 'wasm' });
+        const textReport = build({ files: [textFile], out: textOut, target: 'wasm', all: true });
         expect(textReport.compiled).toContain('greet');
         const text = (await import(pathToFileURL(join(textOut, 'text.js')).href)) as Native;
         const textNative = (await import(pathToFileURL(textFile).href)) as Native;
@@ -93,7 +93,7 @@ describe('build', () => {
         // Arrays cross with their holes and keys, back into the caller's own array; the same one handed back is that array.
         const listFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/lists.ts');
         const listOut = mkdtempSync(join(tmpdir(), 'estella-build-lists-'));
-        const listReport = build({ files: [listFile], out: listOut, target: 'wasm' });
+        const listReport = build({ files: [listFile], out: listOut, target: 'wasm', all: true });
         expect(listReport.compiled).toEqual(expect.arrayContaining(['holes', 'keys', 'shared', 'squares']));
         const lists = (await import(pathToFileURL(join(listOut, 'lists.js')).href)) as Record<string, (...a: unknown[]) => unknown>;
         const listNative = (await import(pathToFileURL(listFile).href)) as Record<string, (...a: unknown[]) => unknown>;
@@ -119,7 +119,7 @@ describe('build', () => {
         // Arrays of objects cross with each object once, written back into the caller's objects, and a throw thrown as JS's.
         const objFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/objects.ts');
         const objOut = mkdtempSync(join(tmpdir(), 'estella-build-objects-'));
-        const objReport = build({ files: [objFile], out: objOut, target: 'wasm' });
+        const objReport = build({ files: [objFile], out: objOut, target: 'wasm', all: true });
         const objLowered = lowerModule([objFile]);
         expect([...objReport.compiled].sort()).toEqual([...objLowered.exports].sort());
         const objs = (await import(pathToFileURL(join(objOut, 'objects.js')).href)) as Native;
@@ -140,7 +140,7 @@ describe('build', () => {
         // undefined and null cross as themselves, in a parameter, a field, an array and an answer.
         const nilFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/nil.ts');
         const nilOut = mkdtempSync(join(tmpdir(), 'estella-build-nil-'));
-        const nilReport = build({ files: [nilFile], out: nilOut, target: 'wasm' });
+        const nilReport = build({ files: [nilFile], out: nilOut, target: 'wasm', all: true });
         const nilLowered = lowerModule([nilFile]);
         expect([...nilReport.compiled].sort()).toEqual([...nilLowered.exports].sort());
         const nils = (await import(pathToFileURL(join(nilOut, 'nil.js')).href)) as Native;
@@ -171,7 +171,7 @@ describe('build', () => {
         // A tuple crosses as the array it is, back into the caller's own; one of another length runs as JS.
         const tupleFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/tuples.ts');
         const tupleOut = mkdtempSync(join(tmpdir(), 'estella-build-tuples-'));
-        const tupleReport = build({ files: [tupleFile], out: tupleOut, target: 'wasm' });
+        const tupleReport = build({ files: [tupleFile], out: tupleOut, target: 'wasm', all: true });
         const tupleLowered = lowerModule([tupleFile]);
         const threes = (await import(pathToFileURL(join(tupleOut, 'tuples.js')).href)) as Native;
         const tupleNative = (await import(pathToFileURL(tupleFile).href)) as Native;
@@ -197,7 +197,7 @@ describe('build', () => {
         // Typed arrays held: copied in once each and back, one made there a new one, a part of one a part of it.
         const bufFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/bufs.ts');
         const bufOut = mkdtempSync(join(tmpdir(), 'estella-build-bufs-'));
-        const bufReport = build({ files: [bufFile], out: bufOut, target: 'wasm' });
+        const bufReport = build({ files: [bufFile], out: bufOut, target: 'wasm', all: true });
         const bufLowered = lowerModule([bufFile]);
         const bufs = (await import(pathToFileURL(join(bufOut, 'bufs.js')).href)) as Native;
         const bufNative = (await import(pathToFileURL(bufFile).href)) as Native;
@@ -225,7 +225,7 @@ describe('build', () => {
         // One of several types crosses as what it is; an object of a union as the type it is of, with that one's fields.
         const unionFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/unions.ts');
         const unionOut = mkdtempSync(join(tmpdir(), 'estella-build-unions-'));
-        const unionReport = build({ files: [unionFile], out: unionOut, target: 'wasm' });
+        const unionReport = build({ files: [unionFile], out: unionOut, target: 'wasm', all: true });
         const unionLowered = lowerModule([unionFile]);
         const unions = (await import(pathToFileURL(join(unionOut, 'unions.js')).href)) as Native;
         const unionNative = (await import(pathToFileURL(unionFile).href)) as Native;
@@ -249,7 +249,7 @@ describe('build', () => {
         // A table crosses as a plain object, with the entries it has after the call in the order JS would list them.
         const tableFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/tables.ts');
         const tableOut = mkdtempSync(join(tmpdir(), 'estella-build-tables-'));
-        const tableReport = build({ files: [tableFile], out: tableOut, target: 'wasm' });
+        const tableReport = build({ files: [tableFile], out: tableOut, target: 'wasm', all: true });
         const tableLowered = lowerModule([tableFile]);
         const tables = (await import(pathToFileURL(join(tableOut, 'tables.js')).href)) as Native;
         const tableNative = (await import(pathToFileURL(tableFile).href)) as Native;
@@ -272,7 +272,7 @@ describe('build', () => {
         // Collections of anything cross as what they are, one held twice still one.
         const nestedFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/nested.ts');
         const nestedOut = mkdtempSync(join(tmpdir(), 'estella-build-nested-'));
-        const nestedReport = build({ files: [nestedFile], out: nestedOut, target: 'wasm' });
+        const nestedReport = build({ files: [nestedFile], out: nestedOut, target: 'wasm', all: true });
         const nestedLowered = lowerModule([nestedFile]);
         const nested = (await import(pathToFileURL(join(nestedOut, 'nested.js')).href)) as Native;
         const nestedNative = (await import(pathToFileURL(nestedFile).href)) as Native;
@@ -297,7 +297,7 @@ describe('build', () => {
         // A value of any type crosses where it is a number, a string, a boolean or nothing; given another, JS runs.
         const unknownsFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/unknowns.ts');
         const unknownsOut = mkdtempSync(join(tmpdir(), 'estella-build-unknowns-'));
-        const unknownsReport = build({ files: [unknownsFile], out: unknownsOut, target: 'wasm' });
+        const unknownsReport = build({ files: [unknownsFile], out: unknownsOut, target: 'wasm', all: true });
         const unknownsLowered = lowerModule([unknownsFile]);
         const unknowns = (await import(pathToFileURL(join(unknownsOut, 'unknowns.js')).href)) as Native;
         const unknownsNative = (await import(pathToFileURL(unknownsFile).href)) as Native;
@@ -321,7 +321,7 @@ describe('build', () => {
         // What the module throws of its own reaches JS as what it is.
         const errorsFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/errors.ts');
         const errorsOut = mkdtempSync(join(tmpdir(), 'estella-build-errors-'));
-        const errorsReport = build({ files: [errorsFile], out: errorsOut, target: 'wasm' });
+        const errorsReport = build({ files: [errorsFile], out: errorsOut, target: 'wasm', all: true });
         const errorsLowered = lowerModule([errorsFile]);
         const errors = (await import(pathToFileURL(join(errorsOut, 'errors.js')).href)) as Native;
         const errorsNative = (await import(pathToFileURL(errorsFile).href)) as Native;
@@ -346,7 +346,7 @@ describe('build', () => {
         // One of a class of the module's own is of that class, with its fields.
         const inheritFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/inherit.ts');
         const inheritOut = mkdtempSync(join(tmpdir(), 'estella-build-inherit-'));
-        expect(build({ files: [inheritFile], out: inheritOut, target: 'wasm' }).kept.map((k) => k.name)).toEqual([]);
+        expect(build({ files: [inheritFile], out: inheritOut, target: 'wasm', all: true }).kept.map((k) => k.name)).toEqual([]);
         const inherit = (await import(pathToFileURL(join(inheritOut, 'inherit.js')).href)) as Record<string, (...a: unknown[]) => unknown> & { Coded: new (n: number) => Error };
         const failing = (...a: unknown[]): unknown => { try { return inherit['thrown']!(...a); } catch (e) { return e; } };
         const coded = failing(20, 'words') as Error & { code: number; twice: number };
@@ -358,7 +358,7 @@ describe('build', () => {
         // A module's variables and classes, call after call, each seeing what the ones before it left.
         const classFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/classes.ts');
         const classOut = mkdtempSync(join(tmpdir(), 'estella-build-classes-'));
-        const classReport = build({ files: [classFile], out: classOut, target: 'wasm' });
+        const classReport = build({ files: [classFile], out: classOut, target: 'wasm', all: true });
         const classLowered = lowerModule([classFile]);
         expect([...classReport.compiled].sort()).toEqual([...classLowered.exports].sort());
         const classes = (await import(pathToFileURL(join(classOut, 'classes.js')).href)) as Native;
@@ -380,7 +380,7 @@ describe('build', () => {
         const partFile = join(classOut, 'part.ts');
         writeFileSync(partFile, 'let n = 0;\nexport let open = 1;\nexport function up(): number { return ++n; }\nexport function odd(): unknown { n = 0; return /x/; }\n'
             + 'export function openUp(): number { return ++open; }\nlet own = 5;\nexport function mine(): number { return ++own; }\nexport function pure(x: number): number { return x + 1; }\nconst xs = [1];\nexport function whole(): number[] { return xs; }\n');
-        const part = build({ files: [partFile], out: join(classOut, 'part'), target: 'wasm' });
+        const part = build({ files: [partFile], out: join(classOut, 'part'), target: 'wasm', all: true });
         expect([...part.compiled].sort()).toEqual(['mine', 'pure']);
         expect(part.kept.find((x) => x.name === 'up')?.why).toMatch(/module variable 'n'/);
         // The object handed back is the caller's own; one made in C is a new JS object, the same one wherever it is.
@@ -398,7 +398,7 @@ describe('build', () => {
         // Arrays of strings: undefined crosses as itself, back out of an element or a return.
         const wordFile = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/words.ts');
         const wordOut = mkdtempSync(join(tmpdir(), 'estella-build-words-'));
-        const wordReport = build({ files: [wordFile], out: wordOut, target: 'wasm' });
+        const wordReport = build({ files: [wordFile], out: wordOut, target: 'wasm', all: true });
         const wordLowered = lowerModule([wordFile]);
         expect([...wordReport.compiled].sort()).toEqual([...wordLowered.exports].sort());
         const words = (await import(pathToFileURL(join(wordOut, 'words.js')).href)) as Native;
@@ -419,3 +419,19 @@ describe('build', () => {
         expect(words.first!([] as unknown as FnArg)).toBeUndefined();
     }, 300_000);
 });
+
+it.skipIf(!findEmcc())('turns numbers into integers in wasm as JavaScript does, and picks the least and most', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'estella-wasm-ints-'));
+    const file = join(dir, 'ints.ts');
+    writeFileSync(file, 'export function low(x: number): number { return x | 0; }\nexport function word(x: number): number { return x >>> 0; }\n'
+        + 'export function least(a: number, b: number): number { return Math.min(a, b); }\nexport function most(a: number, b: number): number { return Math.max(a, b); }\n');
+    const report = build({ files: [file], out: join(dir, 'out'), target: 'wasm', all: true });
+    expect(report.kept).toEqual([]);
+    const m = await import(pathToFileURL(join(dir, 'out', `${report.name}.js`)).href) as Record<string, (...x: number[]) => number>;
+    const ends = [0, 0.5, 1, 2 ** 31, 2 ** 32, 2 ** 51, 2 ** 52, 2 ** 53, 2 ** 63, 2 ** 64, 2 ** 84, 1e300, Infinity, NaN];
+    const xs = ends.flatMap((e) => [e, e - 1, e + 1, e - 0.5, e + 0.5, e * (1 + 2 ** -52), e * 1.7]).flatMap((x) => [x, -x]);
+    for (const x of xs) expect([m.low!(x), m.word!(x)], String(x)).toEqual([x | 0, x >>> 0]);
+    for (const a of [0, -0, 1, -1, NaN, Infinity, -Infinity]) for (const b of [0, -0, 2, NaN, -Infinity]) {
+        expect([m.least!(a, b), m.most!(a, b)], `${a} ${b}`).toEqual([Math.min(a, b), Math.max(a, b)]);
+    }
+}, 120_000);

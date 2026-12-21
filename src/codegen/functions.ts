@@ -19,6 +19,7 @@ import { reachableFns } from './walk';
 import { moduleState } from './literals';
 import { counted as holdsCounted, mayThrow, crossing, refPartsOf, refRuntimeOf, type RefParts } from './refParts';
 import type { Unit } from './emitState';
+import { inlineFns } from '../inlineFns';
 import { HOST_PRELUDE, hostExports, hostFunctions } from './hostC';
 import { FnEmitter } from './emitFn';
 
@@ -108,7 +109,7 @@ export const inMemoryName = (name: string): string => `es_nil_${name}`;
  * `nilInMemory` adds, for a caller in JS, each function whose numbers may be nothing a second time (`crossesInMemory`).
  */
 export function emitModuleC(
-    fns: ReadonlyMap<string, EirFn>,
+    lowered: ReadonlyMap<string, EirFn>,
     exports: readonly string[],
     structs: ReadonlyMap<string, StructDef> = new Map(),
     { nilInMemory = false }: { readonly nilInMemory?: boolean } = {},
@@ -119,6 +120,7 @@ export function emitModuleC(
                 throw new Error(`codegen: '${name}' cannot be a C symbol; rename the export`);
             }
         }
+        const fns = inlineFns(lowered);
         // The module's variables take their first values together: one's may be made of another's.
         const starts = [...fns.keys()].filter((n) => n.startsWith(START));
         const stateful = usesState(reachableFns(fns, exports).map((f) => f.body));

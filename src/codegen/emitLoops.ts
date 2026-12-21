@@ -176,12 +176,12 @@ export abstract class LoopEmitter extends RefEmitter {
         const numbers = [...this.byId.values()].filter((l) => l.type.k === 'f64' && this.rawOf(l.id) === undefined);
         const shadows = numbers.filter((l) => reprIn(plain, outer, l.id) !== reprIn(fast, region, l.id));
         const checks = [...region.speculated].filter((id) => this.rawOf(id) === undefined).map((id) => `es_guard_whole(${cName(this.local(id))})`);
-        // A narrowed bound is checked within int32 on each side it may pass, as the function holds it.
-        for (const id of region.narrowed) {
+        // What the loop only reads is checked within its box on each side it may pass, as the function holds it.
+        for (const [id, box] of region.narrowed) {
             const [x, r] = [cName(this.local(id)), this.fnFacts?.localRange(id)];
             const d = reprIn(plain, outer, id) === 'f64';
-            if (!r || r.lo < -(2 ** 31)) checks.push(`${x} >= ${d ? '-2147483648.0' : '(-2147483647LL - 1LL)'}`);
-            if (!r || r.hi > 2 ** 31 - 1) checks.push(`${x} <= ${d ? '2147483647.0' : '2147483647LL'}`);
+            if (!r || r.lo < box.lo) checks.push(`${x} >= ${d ? `${box.lo}.0` : box.lo === -(2 ** 31) ? '(-2147483647LL - 1LL)' : `${box.lo}LL`}`);
+            if (!r || r.hi > box.hi) checks.push(`${x} <= ${box.hi}${d ? '.0' : 'LL'}`);
         }
         const [deopts, after] = [new Map(this.deopts), new Map(this.deoptsAfter)];
         this.deopts.clear();
