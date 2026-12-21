@@ -88,3 +88,6 @@ export function knownNull(n: number): number { const s = null as Spot | null | u
 /** Asserted to be an object: reading a field of null throws JS's TypeError, which names it. */
 export function banged(p: Spot | null | undefined): number { return p!.x; }
 export function bangedSet(p: Spot | null, v: number): number { p!.x = v; return v; }
+/** An element TypeScript takes to be there, and another kind of value where it is not. */
+export function lacking(xs: number[], i: number): string { return `${xs[i | 0] ?? 'none'}${(xs[99] ?? 'far')}`; }
+export function emptied(xs: string[] | null, ys?: number[]): string { const all = xs ?? []; return `${(xs ?? []).length}${all.join()}${new Set(xs ?? []).size}${(ys ?? []).length}`; }

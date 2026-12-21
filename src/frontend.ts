@@ -56,6 +56,7 @@ import { listFn, listOfLength, reversedFn, splicedFn, type Called, type ListMeth
 import { pourFn, type Taken } from './pourFns';
 import { BoundChecker, type Binding } from './bound';
 import { Uses } from './uses';
+import { crossesToHost, HOST, HOST_ERROR, HOST_SHAPE, hostFn, isHostType, type HostCall } from './host';
 import { ERROR_CLASSES, extendsOf, LOADING, memberText, ModuleNames, type Entry, type Load, type ModuleVar, type Tree } from './moduleNames';
 import {
     BOOL, ENTITY, F64, HOST_ENC, NUMBERS, STR, STRING, VOID, type ListOp, type StrOp,
@@ -94,6 +95,10 @@ export interface ModuleTypes {
     /** The same, or null where nothing yet has asked for one. */
     errorMade(): (EirType & { k: 'obj' }) | null;
     thrown(): EirType;
+    /** What `t` is held as, or null where only JS can hold it: what a place asks for, where something is made for it. */
+    held(t: ts.Type): EirType | null;
+    /** Whether a `t` is an object this layer cannot hold, which JS does (host.ts). */
+    inHost(t: ts.Type): boolean;
     /** Which of the types of family `name` an object literal of type `t` makes. */
     memberOf(name: string, t: ts.Type): number;
     /** Whether JS would read a `from` as the `to` a program says it is, though each is held as something else. */
@@ -650,7 +655,7 @@ class SystemLowerer {
         if (!ts.isArrowFunction(node) && usesThis(node.body!)) throw new NotInSubset(node, 'this in a function that is no method');
         if (!this.closures) throw new NotInSubset(node, 'a function as a value');
         const ctx = ts.isFunctionDeclaration(node) ? undefined : checker.getContextualType(node);
-        const asked = ctx ? this.types!.of(checker.getNonNullableType(ctx)) : null;
+        const asked = ctx ? this.types!.held(checker.getNonNullableType(ctx)) : null;
         const type = (given ?? (this.fnOf(asked) ? asked : null) ?? this.types!.of(checker.getTypeAtLocation(node))) as EirType & { k: 'obj' };
         const shape = this.fnOf(type);
         if (!shape) throw new NotInSubset(node, `a function of a type this layer does not hold: ${this.types!.blame(checker.getTypeAtLocation(node))}`);
@@ -906,6 +911,8 @@ class SystemLowerer {
         if (cell) return { name: 'v', type: cell, of: { e: 'read', place: { p: 'local', id: local!.id }, type: local!.type } };
         if (local) return null;
         const v = this.names.variable(node);
+        // One JS holds is asked for there (`hostExpr`).
+        if (v && this.types!.inHost(this.types!.checker.getTypeAtLocation(v.decl.name))) return null;
         // A constant that folds is read as its value.
         if (!v || ((v.decl.parent.flags & ts.NodeFlags.Const) && this.foldConst(node))) return null;
         const at = this.variables(v);
@@ -1056,6 +1063,7 @@ class SystemLowerer {
 
     /** A function, or a member of a class: `this` its first parameter. */
     lowerEntry(entry: Entry, ret: EirType, self: EirType | null): EirFn {
+        if ((entry.decl as ts.FunctionLikeDeclaration).asteriskToken || (ts.canHaveModifiers(entry.decl) ? ts.getModifiers(entry.decl) ?? [] : []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) throw new NotInSubset(entry.decl, 'an async function or a generator');
         if (entry.kind === 'init') return this.lowerInit(entry, self as EirType & { k: 'obj' });
         if (entry.kind === 'new' && this.names!.treeOf(entry.cls!)) return this.lowerMade(entry, ret as EirType & { k: 'obj' });
         if (entry.kind === 'new') return this.lowerMaker(entry, ret as EirType & { k: 'obj' });
@@ -1427,6 +1435,11 @@ throw new NotInSubset(p.type ?? p, this.types
     /** Field `name` of `v`, an object held either way. */
     private partOf(node: ts.Node, v: Expr, name: string): Expr {
         const def = v.type.k === 'obj' || v.type.k === 'struct' ? this.types!.structs.get(v.type.name) : undefined;
+        if (def?.host) {
+            if (!ts.isBindingElement(node)) throw new NotInSubset(node, 'a pattern over an object JS holds, assigned');
+            if (node.initializer || !ts.isIdentifier(node.name)) throw new NotInSubset(node, 'a default, or a pattern in a pattern, over an object JS holds');
+            return this.askHost(node.name, { op: 'get', name }, [{ e: 'needs', v, name, type: withNil(v.type, 0) }]);
+        }
         if (def?.family?.some((m) => slotOf(m, name) !== name)) throw new NotInSubset(node, `a pattern over '${name}', which types used together have as something else each`);
         const type = def?.fields.find(([n]) => n === name)?.[1];
         if (!type) throw new NotInSubset(node, `'${name}' is not a field of ${def?.name ?? `a ${typeName(v.type)}`}`);
@@ -1479,6 +1492,7 @@ throw new NotInSubset(p.type ?? p, this.types
             if (from.type.nil && sameType(withNil(from.type, 0), want)) return { e: 'needs', v: from, name: node.getText().slice(0, 40), type: want };
         }
         if (sameType(e.type, want)) return e;
+        if (isHostType(withNil(e.type, 0)) !== isHostType(withNil(want, 0)) && e.e !== 'nil' && e.e !== 'select') throw new NotInSubset(node, isHostType(withNil(want, 0)) ? `${what} is a ${typeName(e.type)}, where JS holds the object` : `${what} is an object JS holds, where a ${typeName(want)} is wanted`);
         if (e.e !== 'nil' && !e.type.nil && this.fnOf(want) && this.fnOf(e.type) && !sameType(e.type, withNil(want, 0))) {
             return this.fit(node, this.adapted(node, e, withNil(want, 0) as EirType & { k: 'obj' }), want, what);
         }
@@ -1579,6 +1593,7 @@ throw new NotInSubset(p.type ?? p, this.types
 
     private typeIs(x: ts.Expression, word: string): Expr {
         const e = this.nilExpr(x);
+        if (isHostType(withNil(e.type, 0))) return { e: 'strop', op: 'eq', args: [this.askHost(x, { op: 'typeof' }, [e], STRING), { e: 'text', value: word, type: STRING }], type: BOOL };
         return this.isOf(e, this.kindsCalled(e.type, word), word === 'undefined' ? 1 : word === 'object' ? 2 : 0);
     }
 
@@ -1586,6 +1601,7 @@ throw new NotInSubset(p.type ?? p, this.types
     private typeWord(node: ts.TypeOfExpression): Expr {
         const words = ['number', 'boolean', 'string', 'function', 'object'];
         return this.reading(this.nilExpr(node.expression), (v) => {
+            if (isHostType(withNil(v.type, 0))) return this.askHost(node.expression, { op: 'typeof' }, [v], STRING);
             const said = words.map((w) => [w, this.isOf(v, this.kindsCalled(v.type, w), w === 'object' ? 2 : 0)] as const).filter(([, is]) => !(is.e === 'const' && is.value === false));
             const text = (value: string): Expr => ({ e: 'text', value, type: STRING });
             return said.reduceRight<Expr>((rest, [w, is]) => (is.e === 'const' ? text(w) : { e: 'select', cond: is, then: text(w), otherwise: rest, type: STRING }), text('undefined'));
@@ -1595,6 +1611,7 @@ throw new NotInSubset(p.type ?? p, this.types
     /** `l === r` of values that may be of several types. */
     private equal(node: ts.Node, l: Expr, r: Expr): Expr {
         if (r.e === 'nil') return { e: 'isnil', which: r.which, v: l, type: BOOL };
+        if (isHostType(withNil(l.type, 0)) !== isHostType(withNil(r.type, 0))) throw new NotInSubset(node, 'an object JS holds compared with one it does not');
         if (l.type.k === 'mix' || r.type.k === 'mix') {
             const both = mixOf([l.type, r.type]);
             if (!both) throw new NotInSubset(node, `a ${typeName(l.type)} compared with a ${typeName(r.type)}`);
@@ -1616,6 +1633,7 @@ throw new NotInSubset(p.type ?? p, this.types
             // The key first, as JS takes it: held, where the table takes any reading.
             return this.reading(this.tableKey(node.left, { type: table } as Table), (key) => ({ e: 'cop', op: 'has', args: [this.tableOf(node.right)!, key], type: BOOL }));
         }
+        if (this.hosted(node.right)) throw new NotInSubset(node, 'in, of an object JS holds');
         if (!ts.isStringLiteralLike(node.left)) throw new NotInSubset(node, 'in, of a name only known when it runs');
         const name = node.left.text;
         const o = this.expr(node.right);
@@ -1631,6 +1649,7 @@ throw new NotInSubset(p.type ?? p, this.types
 
     /** `x instanceof C` of a class nothing extends: whether it is something, and of that class among several types. */
     private instanceTest(node: ts.BinaryExpression): Expr {
+        if (this.hosted(node.left)) throw new NotInSubset(node, 'instanceof, of an object JS holds');
         const error = this.errorClass(node.right);
         if (error) {
             const e = this.nilExpr(node.left);
@@ -1638,7 +1657,9 @@ throw new NotInSubset(p.type ?? p, this.types
             if (!(e.type.k === 'mix' ? e.type.of : [withNil(e.type, 0)]).some((t) => sameType(t, own)) && !(e.type.k === 'mix' && e.type.open)) return this.isOf(e, [], 0);
             return this.reading(e, (v) => {
                 const is = this.isOf(v, ['obj'], 0, own.name);
-                if (error === 'Error') return is;
+                // What JS threw that is no Error is held as one, of no class.
+                const cls: Expr = { e: 'oop', op: 'get', args: [v.type.k === 'mix' ? { e: 'pick', v, type: own } : v.type.nil ? { e: 'as', v, type: own } : v], field: ERROR_CLASS, type: STRING };
+                if (error === 'Error') return { e: 'logic', op: '&&', l: is, r: { e: 'strop', op: 'ne', args: [cls, { e: 'text', value: '', type: STRING }], type: BOOL }, type: BOOL };
                 const one: Expr = v.type.k === 'mix' ? { e: 'pick', v, type: own } : v.type.nil ? { e: 'as', v, type: own } : v;
                 return { e: 'logic', op: '&&', l: is, type: BOOL, r: { e: 'strop', op: 'eq', type: BOOL, args: [{ e: 'oop', op: 'get', args: [one], field: ERROR_CLASS, type: STRING }, { e: 'text', value: error, type: STRING }] } };
             });
@@ -1700,6 +1721,7 @@ throw new NotInSubset(p.type ?? p, this.types
         if (!this.names || !ts.isPropertyAccessExpression(callee) || callee.name.text !== 'isArray' || !ts.isIdentifier(callee.expression)
             || callee.expression.text !== 'Array' || this.tryLookup('Array') || node.arguments.length !== 1) return null;
         const e = this.nilExpr(node.arguments[0]!);
+        if (isHostType(withNil(e.type, 0))) return this.askHost(node.arguments[0]!, { op: 'isArray' }, [e], BOOL);
         if (e.type.k === 'mix' && e.type.open) return this.isOf(e, ['list', 'olist', 'slist', 'alist', 'tuple'], 0);
         const kinds = (e.type.k === 'mix' ? e.type.of : [withNil(e.type, 0)]).filter((t) => t.k === 'list' || this.tupleOf(t)).map((t) => mixKind(t)!);
         return this.isOf(e, kinds, 0);
@@ -1822,8 +1844,21 @@ throw new NotInSubset(p.type ?? p, this.types
     /** `a ?? b`: `a` unless it is nothing, taken once. */
     private coalesce(node: ts.BinaryExpression): Expr {
         const l = this.nilExpr(node.left);
-        const r = this.expr(node.right);
-        return this.choose(node, l, r, (v) => ({ e: 'isnil', which: 3, v, type: BOOL }), 0);
+        let right = node.right;
+        while (ts.isParenthesizedExpression(right)) right = right.expression;
+        // `xs ?? []`: an array of what the other is.
+        const none = l.type.k === 'list' && ts.isArrayLiteralExpression(right) && right.elements.length === 0;
+        const r: Expr = none ? { e: 'lop', op: 'make', args: [], type: withNil(l.type, 0) } : this.expr(node.right);
+        if (l.type.k !== 'mix') return this.choose(node, l, r, (v) => ({ e: 'isnil', which: 3, v, type: BOOL }), 0);
+        // One of several types is, where it is something, the one TypeScript knows it to be there.
+        return this.reading(l, (v) => {
+            const some = this.something(node.left, v);
+            const one = withNil(some.type, 0);
+            const plain = r.e === 'nil' || sameType(one, withNil(r.type, 0)) ? one : mixOf([one, withNil(r.type, 0)]);
+            if (!plain) throw new NotInSubset(node, `a ${typeName(one)} or a ${typeName(r.type)}: a value of two kinds`);
+            const type = withNil(plain, r.e === 'nil' ? r.which : r.type.nil ?? 0);
+            return { e: 'select', cond: { e: 'isnil', which: 3, v, type: BOOL }, then: this.fit(node, r, type), otherwise: this.fit(node, some, type), type };
+        });
     }
 
     /**
@@ -1885,6 +1920,10 @@ throw new NotInSubset(p.type ?? p, this.types
      */
     private narrowed(node: ts.Expression, e: Expr): Expr {
         if ((!e.type.nil && e.type.k !== 'mix') || !this.types || e.e === 'nil') return e;
+        // TypeScript takes an element to be there, so `xs[i] ?? 'none'` to be of the array's type alone.
+        let made: ts.Expression = node;
+        while (ts.isParenthesizedExpression(made)) made = made.expression;
+        if (e.type.k === 'mix' && ts.isBinaryExpression(made) && made.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) return e;
         const said = this.types.checker.getTypeAtLocation(node);
         // Of a type that says nothing of it, it may be either still.
         const nil = (e.type.nil ?? 0) & (said.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any) ? 3 : this.types.nilOf(said));
@@ -1924,6 +1963,130 @@ throw new NotInSubset(p.type ?? p, this.types
         if (known.k === 'struct' || known.k === 'array') throw new NotInSubset(node, `an unknown said to be a ${typeName(known)}`);
         const as: Expr = { e: 'pick', v, type: known };
         return known.nil ? as : this.trusted(node, as);
+    }
+
+    /** Whether `node` is an object JS holds: of a type this layer cannot hold, or got of such an object. */
+    private hosted(node: ts.Expression): boolean {
+        if (!this.names) return false;
+        const stands = this.standing.get(node);
+        if (stands) return isHostType(stands.type);
+        if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) return this.hosted(node.expression);
+        if (ts.isConditionalExpression(node)) return this.hosted(node.whenTrue) || this.hosted(node.whenFalse);
+        if (ts.isBinaryExpression(node)) {
+            const op = node.operatorToken.kind;
+            return (op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.AmpersandAmpersandToken) && this.hosted(node.right);
+        }
+        if (ts.isIdentifier(node)) {
+            const local = this.tryLookup(node.text);
+            if (local) return isHostType(this.cells.get(local.id) ?? local.type);
+            return this.hostName(node) !== null;
+        }
+        const from = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ? node.expression
+            : ts.isCallExpression(node) ? ts.isPropertyAccessExpression(node.expression) || ts.isElementAccessExpression(node.expression) ? node.expression.expression : node.expression : null;
+        if (from && this.hosted(from)) return isHostType(this.hostType(node));
+        return ts.isCallExpression(node) && this.types!.inHost(this.types!.checker.getTypeAtLocation(node));
+    }
+
+    /** What JS holds that `node`, no local's, names: a variable the module exports, or one of the host's own. */
+    private hostName(node: ts.Identifier): HostCall | null {
+        const symbol = this.names!.symbolOf(node);
+        const v = this.names!.variable(node);
+        const said = this.types!.checker.getTypeAtLocation(node);
+        if (v) return this.types!.inHost(said) ? { op: 'module', name: v.name } : null;
+        const own = symbol?.declarations?.some((d) => ts.isVariableDeclaration(d) && /[\\/]lib\.dom[^\\/]*\.d\.ts$/.test(d.getSourceFile().fileName)) ?? false;
+        return own && this.types!.inHost(said) ? { op: 'global', name: node.text } : null;
+    }
+
+    /** What is held of what JS answers at `node`: a number, a boolean or a string, or an object it goes on holding. */
+    private hostType(node: ts.Expression): EirType | null {
+        const { checker } = this.types!;
+        const t = checker.getTypeAtLocation(node);
+        if (t.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Never)) return VOID;
+        if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return null;
+        const of = this.types!.of(t);
+        if (of && crossesToHost(of)) return of;
+        const some = checker.getNonNullableType(t);
+        const object = (x: ts.Type): boolean => (x.flags & ts.TypeFlags.Object) !== 0 || (x.isUnionOrIntersection() && x.types.every(object));
+        return object(some) ? withNil(HOST, this.types!.nilOf(t)) : null;
+    }
+
+    /** `call` of JS with `args`, answered at `node`. */
+    private askHost(node: ts.Expression, call: HostCall, args: readonly Expr[], ret: EirType | null = this.hostType(node)): Expr {
+        if (!ret) throw new NotInSubset(node, `JS answers a value this layer cannot hold to its type: ${this.types!.checker.typeToString(this.types!.checker.getTypeAtLocation(node)).slice(0, 60)}`);
+        for (const a of args) if (!crossesToHost(a.type)) throw new NotInSubset(node, `a ${typeName(a.type)} handed to JS`);
+        // What it throws is caught as an Error.
+        this.types!.errorType();
+        const f = hostFn(call, args.map((a) => a.type), ret);
+        if (!this.closures!.has(f.name)) this.closures!.add(f, this.title);
+        return { e: 'call', target: { k: 'fn', name: f.name }, args: [...args], type: ret };
+    }
+
+    /** `node`, given to JS: nothing is still told from NaN. */
+    private hostArg(node: ts.Expression): Expr {
+        if (ts.isSpreadElement(node)) throw new NotInSubset(node, 'a spread handed to JS');
+        const e = this.nilExpr(node);
+        return e.e === 'nil' ? { e: 'nil', which: e.which, type: withNil(F64, e.which) } : e;
+    }
+
+    /** What JS does where `node` asks something of an object it holds, or names one; null for any other. */
+    private hostExpr(node: ts.Expression): Expr | null {
+        if (!this.names) return null;
+        if (ts.isIdentifier(node)) {
+            if (this.tryLookup(node.text) || node.text === 'undefined') return null;
+            const name = this.hostName(node);
+            if (!name) return null;
+            const v = this.names.variable(node);
+            if (v && !v.exported) throw new NotInSubset(node, `'${v.name}' is a module variable JS holds, and nothing exports`);
+            return this.askHost(node, name, []);
+        }
+        if (ts.isPropertyAccessExpression(node) && this.hosted(node.expression)) {
+            if (ts.isPrivateIdentifier(node.name)) throw new NotInSubset(node, 'a private name of an object JS holds');
+            return this.askHost(node, { op: 'get', name: node.name.text }, [this.receiver(node.expression, node.name.text)]);
+        }
+        if (ts.isElementAccessExpression(node) && this.hosted(node.expression)) {
+            const ret = this.hostType(node);
+            // One past the end, or a key there is not, is undefined whatever the type says.
+            return this.reading(this.receiver(node.expression, 'an element'), (o) => this.askHost(node, { op: 'get' }, [o, this.hostArg(node.argumentExpression)], ret && ret.k !== 'void' ? withNil(ret, (ret.nil ?? 0) | 1) : ret));
+        }
+        if (ts.isCallExpression(node)) {
+            let callee: ts.Expression = node.expression;
+            while (ts.isParenthesizedExpression(callee) || ts.isNonNullExpression(callee)) callee = callee.expression;
+            if (callee.kind === ts.SyntaxKind.SuperKeyword) return null;
+            const ret = this.hostType(node);
+            if (ts.isPropertyAccessExpression(callee) && !this.standing.has(callee) && this.hosted(callee.expression)) {
+                if (ts.isPrivateIdentifier(callee.name)) throw new NotInSubset(node, 'a private name of an object JS holds');
+                const on = this.receiver(callee.expression, callee.name.text);
+                return this.askHost(node, { op: 'call', name: callee.name.text }, [on, ...node.arguments.map((a) => this.hostArg(a))], ret);
+            }
+            if (ts.isElementAccessExpression(callee) && this.hosted(callee.expression)) throw new NotInSubset(node, 'a method of an object JS holds, by a name known when it runs');
+            if (this.standing.has(callee) && ts.isPropertyAccessExpression(callee) && isHostType(this.standing.get(callee)!.type)) throw new NotInSubset(node, 'a method JS may lack, called where it has it');
+            if (this.hosted(callee)) return this.askHost(node, { op: 'apply' }, [this.receiver(callee, 'a call'), ...node.arguments.map((a) => this.hostArg(a))], ret);
+        }
+        return null;
+    }
+
+    /** `o.x = v`, `o[k] += v`, `o.x++` of an object JS holds; null for any other. */
+    private hostWrite(node: ts.Expression): Stmt[] | null {
+        const unary = (ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node)) && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken);
+        let target = unary ? (node as ts.PrefixUnaryExpression).operand as ts.Expression : ts.isBinaryExpression(node) ? node.left : null;
+        while (target && (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))) target = target.expression;
+        if (!this.names || !target || !(ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) || !this.hosted(target.expression)) return null;
+        const pre: Stmt[] = [];
+        const field = ts.isPropertyAccessExpression(target) ? target.name : null;
+        if (field && ts.isPrivateIdentifier(field)) throw new NotInSubset(node, 'a private name of an object JS holds');
+        const said = field ? { name: field.text } : {};
+        const o = this.once(this.receiver(target.expression, field?.text ?? 'an element'), pre);
+        const at = [o, ...(field ? [] : [this.once(this.hostArg((target as ts.ElementAccessExpression).argumentExpression), pre)])];
+        const plain = ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+        let value: Expr;
+        if (plain) value = this.hostArg((node as ts.BinaryExpression).right);
+        else {
+            const now = this.askHost(target, { op: 'get', ...said }, at);
+            if (now.type.k === 'string' && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) value = this.joined(now, node.right);
+            else if (now.type.k === 'f64' && !now.type.nil) value = this.writtenValue(node, unary, now, 'a field');
+            else throw new NotInSubset(node, `a ${typeName(now.type)} JS holds, only assigned`);
+        }
+        return [...pre, { s: 'do', value: this.askHost(target, { op: 'set', ...said }, [...at, value], VOID) }];
     }
 
     /** `plain`, one of several types, as the fewer or the one TypeScript says it is. */
@@ -2728,6 +2891,8 @@ throw new NotInSubset(p.type ?? p, this.types
             this.tested.delete(q);
             return base.type.nil ? [...pre, { s: 'if', cond: { e: 'not', v: { e: 'isnil', which: 3, v: base, type: BOOL }, type: BOOL }, then, otherwise: [] }] : [...pre, ...then];
         }
+        const asked = this.hostExpr(node);
+        if (asked) return this.dropped(asked);
         const member = this.memberCall(callee);
         if (member || (this.types && ts.isIdentifier(callee) && this.fns.has(this.fnName(callee)))) {
             const value = member ? this.callFn(node, member.name, node.arguments, member.receiver, true) : this.mathCall(node, true);
@@ -2987,6 +3152,8 @@ throw new NotInSubset(p.type ?? p, this.types
         }
         if (this.types && ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
             && (ts.isArrayLiteralExpression(node.left) || ts.isObjectLiteralExpression(node.left))) return this.apartAssign(node.left, node.right);
+        const out = this.hostWrite(node);
+        if (out) return out;
         const store = this.elementWrite(node);
         if (store) return store;
         // `x++` as a statement: its value is unused, so prefix and postfix are
@@ -3159,7 +3326,7 @@ throw new NotInSubset(p.type ?? p, this.types
         // What its context asks for, where that is a shape (its optional fields are the object's, left out or not), or
         // its own type.
         const ctx = checker.getContextualType(node);
-        const all = ctx ? this.types!.of(checker.getNonNullableType(ctx)) : null;
+        const all = ctx ? this.types!.held(checker.getNonNullableType(ctx)) : null;
         const wanted = all?.k === 'mix' ? all.of.find((x) => x.k === 'obj') ?? null : all;
         const t = wanted && (wanted.k === 'struct' || wanted.k === 'obj') ? wanted : this.types!.of(checker.getTypeAtLocation(node));
         return t && (t.k === 'struct' || t.k === 'obj') ? t : null;
@@ -3171,6 +3338,7 @@ throw new NotInSubset(p.type ?? p, this.types
         if (table) return this.tableLiteral(node, table);
         const type = this.literalType(node);
         if (type && this.fnOf(type)) throw new NotInSubset(node, 'an object literal where a function is wanted');
+        if (isHostType(type)) throw new NotInSubset(node, 'an object literal of a type only JS can hold');
         if (type && this.types!.structs.get(type.name)?.cls) throw new NotInSubset(node, 'an object literal where an instance of a class is wanted');
         if (!type) {
             throw new NotInSubset(node, 'an object literal must be of numbers, booleans and such objects', 'permanent');
@@ -3236,7 +3404,7 @@ throw new NotInSubset(p.type ?? p, this.types
         const asked = all?.isUnion() ? all.types.find((x) => checker.isTupleType(x) || checker.isArrayType(x)) : all;
         const own = checker.getTypeAtLocation(node);
         const t = asked && checker.isTupleType(asked) ? asked : asked && checker.isArrayType(asked) ? null : checker.isTupleType(own) ? own : null;
-        const of = t && this.types!.of(t);
+        const of = t && this.types!.held(t);
         if (t && !of) throw new NotInSubset(node, `a tuple this layer does not hold: ${this.types!.blame(t)}`);
         return of && this.tupleOf(of) ? of as EirType & { k: 'obj' } : null;
     }
@@ -3328,7 +3496,7 @@ throw new NotInSubset(p.type ?? p, this.types
                 }
                 const o = hold(this.expr(prop.expression));
                 const from = o.type.k === 'obj' && !o.type.nil ? this.types!.structs.get(o.type.name)! : null;
-                if (!from || from.cls || from.fn || from.tuple) throw new NotInSubset(prop, `a spread of a ${typeName(o.type)}`);
+                if (!from || from.cls || from.fn || from.tuple || from.host) throw new NotInSubset(prop, `a spread of a ${typeName(o.type)}`);
                 const same = from.name === def.name;
                 if (from.family && !same) throw new NotInSubset(prop, 'a spread of one of several types into another');
                 for (const [n, t] of from.fields) {
@@ -3389,7 +3557,9 @@ throw new NotInSubset(p.type ?? p, this.types
     /** `node` lowered when it is an object held by reference (`obj`), else null; nothing is lowered twice. */
     private objOf(node: ts.Expression): Expr | null {
         if (!this.types) return null;
-        if (this.types.of(this.kindAt(node))?.k !== 'obj') return null;
+        const kind = this.types.of(this.kindAt(node));
+        // `Math` and its like are asked for by what is wanted of them.
+        if (kind?.k !== 'obj' || (isHostType(kind) && !this.hosted(node))) return null;
         const e = this.expr(node);
         return e.type.k === 'obj' ? e : null;
     }
@@ -3567,7 +3737,7 @@ throw new NotInSubset(p.type ?? p, this.types
     private tableWanted(node: ts.ObjectLiteralExpression): (EirType & { k: 'map' }) | null {
         if (!this.names) return null;
         const ctx = this.types!.checker.getContextualType(node);
-        const wanted = ctx ? this.types!.of(this.types!.checker.getNonNullableType(ctx)) : null;
+        const wanted = ctx ? this.types!.held(this.types!.checker.getNonNullableType(ctx)) : null;
         const t = ctx && !(wanted?.k === 'mix' && wanted.open) ? wanted : this.types!.of(this.types!.checker.getTypeAtLocation(node));
         return t?.k === 'map' && t.table ? t : null;
     }
@@ -3712,7 +3882,7 @@ throw new NotInSubset(p.type ?? p, this.types
     private newCollection(node: ts.NewExpression): Expr {
         const checker = this.types!.checker;
         const ctx = checker.getContextualType(node);
-        const wanted = ctx ? this.types!.of(checker.getNonNullableType(ctx)) : null;
+        const wanted = ctx ? this.types!.held(checker.getNonNullableType(ctx)) : null;
         const t = wanted && wanted.k !== 'mix' ? wanted : this.types!.of(checker.getTypeAtLocation(node));
         if (t?.k !== 'set' && t?.k !== 'map') {
             throw new NotInSubset(node, 'a Set or a Map keyed by numbers or strings, holding numbers, strings or objects, '
@@ -4870,6 +5040,8 @@ throw new NotInSubset(p.type ?? p, this.types
     }
 
     private lowered(node: ts.Expression): Expr {
+        const asked = this.hostExpr(node);
+        if (asked) return asked;
         if (ts.isParenthesizedExpression(node)) return this.expr(node.expression);
         // Of no kind yet: the place it is given to says which (`fit`).
         if (this.types && node.kind === ts.SyntaxKind.NullKeyword) return { e: 'nil', which: 2, type: { ...F64, nil: 2 } };
@@ -4984,6 +5156,7 @@ throw new NotInSubset(p.type ?? p, this.types
             if (l.type.k === 'str' || r.type.k === 'str') { l = fieldString(l); r = fieldString(r); }
             if (l.type.k === 'string' || r.type.k === 'string') return this.textBinary(node, op, l, r);
             if (l.type.k === 'obj' || r.type.k === 'obj') {
+                if (eq && isHostType(withNil(l.type, 0)) && isHostType(withNil(r.type, 0))) return no({ e: 'oop', op: 'same', args: [l, r], field: '', type: BOOL });
                 // === asks whether two names hold one object.
                 if ((op === '==' || op === '!=') && sameType(l.type, r.type)) {
                     const same: Expr = { e: 'oop', op: 'same', args: [l, r], field: '', type: BOOL };
@@ -5032,7 +5205,7 @@ throw new NotInSubset(p.type ?? p, this.types
                 }
             }
             const asked = this.names && !sameType(then.type, otherwise.type) ? this.types!.checker.getContextualType(node) : undefined;
-            const free = asked && this.types!.of(asked);
+            const free = asked && this.types!.held(asked);
             const both = sameType(then.type, otherwise.type) || !this.types ? null : mixOf([then.type, otherwise.type]) ?? (free?.k === 'mix' && free.open ? withNil(OPEN, (then.type.nil ?? 0) | (otherwise.type.nil ?? 0)) : null);
             if (both) { then = this.fit(node.whenTrue, then, both); otherwise = this.fit(node.whenFalse, otherwise, both); }
             if (!sameType(then.type, otherwise.type)) {
@@ -5827,6 +6000,8 @@ export interface ModuleLowering {
     readonly refused: readonly { readonly name: string; readonly why: string }[];
     /** The functions that throw where JS would put undefined in a place typed to hold none (`guarded`). */
     readonly guarded: ReadonlySet<string>;
+    /** The functions that ask something of JS, by themselves or by what they call. */
+    readonly hosted: ReadonlySet<string>;
     /** The object shapes the functions use, by name. */
     readonly structs: ReadonlyMap<string, StructDef>;
     /** The module's variables the functions hold (`STATE`'s fields). */
@@ -6038,6 +6213,31 @@ function refuseUnsureCasts(fns: Map<string, EirFn>, failures: Map<string, string
             failures.set(n, `says an unknown is a ${typeName(t)}, where one may be a ${typeName(other)}`);
             fns.delete(n);
         }
+    }
+}
+
+/** The functions of `fns` that ask something of JS, by themselves or by what they call. */
+function hostedIn(fns: ReadonlyMap<string, EirFn>): Set<string> {
+    const out = new Set([...fns.values()].filter((f) => f.host).map((f) => f.name));
+    if (out.size === 0) return out;
+    const calls = new Map([...fns].map(([n, f]) => [n, calleesOf(f)]));
+    for (let more = true; more;) {
+        more = false;
+        for (const [n, of] of calls) if (!out.has(n) && [...of].some((c) => out.has(c))) { out.add(n); more = true; }
+    }
+    return out;
+}
+
+/** An Error of the module's holds what JS threw, where it is made of that: the one JS is given back. */
+function keepThrown(fns: Map<string, EirFn>, structs: Map<string, StructDef>, error: string): void {
+    const def = structs.get(error)!;
+    if (def.fields.some(([n]) => n === HOST_ERROR)) return;
+    const type = withNil(HOST, 1);
+    (def.fields as [string, EirType][]).push([HOST_ERROR, type]);
+    for (const f of fns.values()) {
+        eachIn(f.body, (e) => {
+            if (e.e === 'object' && e.type.k === 'obj' && e.type.name === error && !e.fields.some(([n]) => n === HOST_ERROR)) (e.fields as [string, Expr][]).push([HOST_ERROR, { e: 'nil', which: 1, type }]);
+        });
     }
 }
 
@@ -6597,6 +6797,7 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
     const mayRead = (from: EirType, to: EirType): boolean => {
         const array = (t: EirType): boolean => t.k === 'list' || (t.k === 'obj' && structs.get(t.name)!.tuple === true);
         if (array(from) || array(to)) return array(from) && array(to);
+        if (isHostType(from) || isHostType(to)) return true;
         const plain = (t: EirType): boolean => t.k === 'map' && t.table === true;
         if (from.k === 'obj' && to.k === 'obj') {
             const a = structs.get(from.name)!, b = structs.get(to.name)!;
@@ -6610,6 +6811,11 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
         if (plain(from) || plain(to)) return fielded(from) && fielded(to);
         if ((from.k === 'set' || from.k === 'map') && (to.k === 'set' || to.k === 'map')) return true;
         return from.k === 'buf' && to.k === 'buf';
+    };
+    if (names) structs.set(HOST_SHAPE, { name: HOST_SHAPE, fields: [['id', F64]], boxed: true, own: true, host: true });
+    const inHost = (t: ts.Type): boolean => {
+        const object = (x: ts.Type): boolean => (x.flags & (ts.TypeFlags.Object | ts.TypeFlags.ESSymbolLike)) !== 0 || (x.isIntersection() && x.types.every(object));
+        return names !== null && (t.isUnion() ? t.types.every(object) : object(t)) && of(t) === null;
     };
     /** What `of` is asked now, each inside the one before. */
     const asking: ts.Type[] = [];
@@ -6981,7 +7187,7 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
         }
         return nil ? `${at} may be undefined or null` : `${at} is an object this layer does not hold`;
     };
-    return { checker, structs, nilOf: (t) => bound.nilOf(t), keyOf: (t) => keyOf(t), errorType, errorMade: () => (own.has('error') ? errorType() : null), thrown: () => thrownType(errorType().name), of: (t) => of(t), memberOf, mayRead, scan, hold, fnType, cellType, env, blame: (t) => blame(t) };
+    return { checker, structs, nilOf: (t) => bound.nilOf(t), keyOf: (t) => keyOf(t), errorType, errorMade: () => (own.has('error') ? errorType() : null), thrown: () => thrownType(errorType().name), of: (t) => { const { t: some, nil } = split(t); return of(t) ?? (inHost(some) ? withNil(HOST, nil) : null); }, held: (t) => of(t), inHost: (t) => inHost(split(t).t), memberOf, mayRead, scan, hold, fnType, cellType, env, blame: (t) => blame(t) };
 }
 
 /**
@@ -7025,7 +7231,7 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
         const selfOf = (c: Entry): EirType | null => {
             if (!c.cls || c.kind === 'static') return null;
             const t = checker.getTypeAtLocation(c.cls);
-            const self = types.of(t);
+            const self = types.inHost(t) ? null : types.of(t);
             if (!self) throw new NotInSubset(c.cls, `this: ${types.blame(t)}`);
             return self;
         };
@@ -7050,7 +7256,8 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
         const variable = (v: ModuleVar): { readonly name: string; readonly type: EirType } | string => {
             const known = held.get(v);
             if (known) return known;
-            const t = types.of(checker.getTypeAtLocation(v.decl.name));
+            const said = checker.getTypeAtLocation(v.decl.name);
+            const t = types.inHost(said) ? null : types.of(said);
             const at = !t || t.k === 'struct' || t.k === 'array' || t.k === 'void' ? `a module variable this layer does not hold: ${types.blame(checker.getTypeAtLocation(v.decl.name))}`
                 : !v.decl.initializer && !((t.nil ?? 0) & 1) ? 'a module variable with no first value'
                     : names.changers(v).has(LOADING) && !names.unchanging(v) ? 'a module variable that code run as the module loads may change'
@@ -7201,6 +7408,10 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
         }, needs, calls, (name) => ownerOf.get(name) ?? name);
         refuseUnsureCasts(fns, failures, types, (name) => ownerOf.get(name) ?? name);
         refuseCallersOfMissing(fns, failures, needs, calls);
+        // What a module does as it loads JS has done already: asked again of what JS holds, it would be done twice.
+        const hosted = hostedIn(fns);
+        for (const n of hosted) if (n.startsWith(START)) { failures.set(n, `'${n.slice(START.length)}' asks something of JS as the module loads`); fns.delete(n); }
+        refuseCallersOfMissing(fns, failures, needs, calls);
         const open = new Map(candidates.map((c) => [c.name, c.open]));
         for (const c of generic) failures.set(c.name, 'a generic function has no one type to be called with from outside');
         const refused = [...candidates, ...generic].filter((c) => c.exported && !fns.has(c.name));
@@ -7211,8 +7422,11 @@ export function lowerModule(files: readonly string[]): ModuleLowering {
         // A type of function nothing calls through needs no call of its own.
         const called = new Set([...fns.values()].flatMap((f) => [...calleesOf(f)]));
         for (const name of [...fns.keys()]) if (name.startsWith(CALL) && !called.has(name)) fns.delete(name);
+        const asks = hostedIn(fns);
+        if (asks.size > 0) keepThrown(fns, types.structs as Map<string, StructDef>, types.errorType().name);
         const lowered = hoistViews(fns);
         return {
+            hosted: new Set([...asks].filter((n) => !n.startsWith('%'))),
             fns: lowered, structs: usedShapes(lowered, types.structs), diagnostics,
             exports: candidates.filter((c) => c.exported && fns.has(c.name)).map((c) => c.name),
             guarded: new Set([...guarded].filter((n) => fns.has(n))),

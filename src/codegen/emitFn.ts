@@ -73,6 +73,7 @@ export class FnEmitter extends LoopEmitter {
             case 'seq': return `((void)${this.expr(e.first)}, ${this.expr(e.body)})`;
             case 'view': throw new Error('codegen: a view that is no local\'s value nor a call\'s argument');
             case 'cast': return `((${cType(e.type)})${this.expr(e.v)})`;
+            case 'host': throw new Error('codegen: something asked of JS outside a function of its own');
             case 'pick': return this.picked(e, this.strBorrow(e.v));
             case 'is': return this.kindOf(e);
             case 'mop': return this.mixValue(e);

@@ -46,7 +46,7 @@ export interface RefParts {
 export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): RefParts {
     const shown = JSON.stringify([fns, boxed]);
     const { anyLists, boxes } = boxesIn([fns, boxed]);
-    const mixes = boxes || shown.includes('"k":"mix"');
+    const mixes = boxes || shown.includes('"e":"host"') || shown.includes('"k":"mix"');
     const open = shown.includes('"open":true');
     const collections = collectionsIn([fns, boxed]);
     const objectLists = shown.includes('"k":"list","elem":{"k":"obj"');
@@ -54,7 +54,8 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
         // One of several types is made a string by the runtime that says which it is.
         strings: shown.includes('"k":"string"') || mixes,
         mixes,
-        errors: shown.includes('"s":"throw"') || shown.includes('"s":"try"'),
+        // What JS throws is thrown here.
+        errors: shown.includes('"e":"host"') || shown.includes('"s":"throw"') || shown.includes('"s":"try"'),
         anyLists,
         lists: shown.includes('"k":"list","elem":{"k":"f64"}'),
         // A method's receiver that may be nothing throws, which the objects' runtime does.

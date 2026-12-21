@@ -19,6 +19,7 @@ import { reachableFns } from './walk';
 import { moduleState } from './literals';
 import { counted as holdsCounted, mayThrow, crossing, refPartsOf, refRuntimeOf, type RefParts } from './refParts';
 import type { Unit } from './emitState';
+import { HOST_PRELUDE, hostExports, hostFunctions } from './hostC';
 import { FnEmitter } from './emitFn';
 
 /** A module of plain functions as C: what `lowerModule` lowered. */
@@ -31,6 +32,8 @@ export interface CFunctionModule {
     readonly decls: string;
     /** The exported symbols, in the order the exports were given. */
     readonly symbols: readonly string[];
+    /** What the functions ask of JS, each an import of its place here (host.ts): the wrapper's to give. */
+    readonly hosts: readonly EirFn[];
 }
 
 /**
@@ -142,7 +145,8 @@ export function emitModuleC(
             layout, offsets, literals, structDefs: structs, pure: effects.pure, throwers: effects.throws, undefStrings: parts.nilStrings,
             throwNames: new Map(), catches: JSON.stringify(reached.map((f) => f.body)).includes('"s":"try"'),
         };
-        const bodies = reached.map((f) => {
+        const hosts = reached.filter((f) => f.host);
+        const bodies = reached.filter((f) => !f.host).map((f) => {
             const e = new FnEmitter(unit);
             e.fn(f, facts.get(f.name) ?? null);
             return e.text;
@@ -180,7 +184,7 @@ export function emitModuleC(
         }
         const literal = (s: string): string => { if (!literals.has(s)) literals.set(s, `es_lit${literals.size}`); return `ES_LIT(${literals.get(s)!})`; };
         const caught = bodies.some((b) => b.includes('es_caught()')) ? caughtRuntime(literal('TypeError'), literal('RangeError'), (cls, message) => `es_new_${error!.name}(${[cls, cls, message, ...error!.fields.slice(3).map(([n, t]) => (n === KIND ? '0.0' : noneOf(t)))].join(', ')})`) : null;
-        const typedefs = structTypedefs([...structs.values()], parts);
+        const typedefs = structTypedefs([...structs.values()], { ...parts, hosts: hosts.length > 0 });
         if (parts.open && (boxedDefs.length > 0xFFE || boxedDefs.some((d) => d.fields.length > 500))) throw new Error('codegen: more shapes, or a larger one, than a module with values of any type can tell apart');
         // What each shape is, by its number: a function, a tuple.
         const envs = new Set(boxedDefs.flatMap((d) => d.fn?.envs.map((e) => e.shape) ?? []));
@@ -192,6 +196,7 @@ export function emitModuleC(
             '#include "estella_lang.h"',
             '',
             ...(counted ? ['#ifdef ES_REF_COUNT', 'long es_ref_live = 0;', '#endif', ...statics, ''] : []),
+            ...(hosts.length > 0 ? [HOST_PRELUDE, ''] : []),
             ...typedefs,
             ...kinds,
             // The module's variables: an object nothing counts away.
@@ -200,15 +205,17 @@ export function emitModuleC(
             ...reached.map((f) => `${fnSignature(f)};`),
             ...(caught ? ['static es_any es_caught(void);'] : []),
             '',
+            ...(hosts.length > 0 ? hostFunctions(hosts) : []),
             ...bodies,
             ...(stateful ? moduleStart(structs.get(STATE)!, starts, parts.cycles) : []),
             ...(parts.cycles ? ['ES_EXPORT void es_module_collect(void) { es_collect(); }'] : []),
             ...exported.map((x) => `${x.head} ${x.body}`),
             ...(strings ? ['', STRING_EXPORTS] : []),
             ...(lists ? ['', LIST_EXPORTS] : []),
-            ...(throws ? ['', objectExports(boxedDefs.map((d) => (d.fields.some(([, t]) => isRef(t)) ? `es_drop_${d.name}` : null))), THROWN_EXPORTS,
+            ...(throws ? ['', objectExports(boxedDefs.map((d) => (d.fields.some(([, t]) => isRef(t)) || (d.host && hosts.length > 0) ? `es_drop_${d.name}` : null))), THROWN_EXPORTS,
                 thrownNames([...unit.throwNames.keys()])] : []),
             ...(caught ? [caught] : []),
+            ...(hosts.length > 0 ? hostExports(error!) : []),
             ...(parts.errors ? [ERROR_EXPORTS] : []),
             // An array put in an object's field, counted by it.
             ...(throws && strings ? ['ES_EXPORT void es_obj_put_str(void *o, uint32_t k, es_str *v) { es_str **at = (es_str **)((unsigned char *)o + 16u + 8u * k); es_str *old = *at; *at = es_retain(v); es_release(old); }'] : []),
@@ -247,6 +254,6 @@ export function emitModuleC(
             ...exported.map((x) => `${x.head};`),
             '',
         ].join('\n');
-        return { header: moduleHeader(exact, parts), source, decls, symbols: [...exports] };
+        return { header: moduleHeader(exact, parts), source, decls, symbols: [...exports], hosts };
     });
 }

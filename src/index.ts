@@ -12,6 +12,7 @@ export * from './eir';
 export * from './frontend';
 export * from './verify';
 export * from './interp';
+export { betterInJs, setHostModule } from './host';
 export * from './inline';
 export * from './abi';
 export * from './codegen';

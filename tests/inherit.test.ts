@@ -31,11 +31,11 @@ describe('classes that extend others', () => {
             writeFileSync(file, source);
             return lowerModule([file]).diagnostics.map((d) => d.message).join();
         };
-        expect(why('class A extends Array<number> { n = 1; }\nexport function f(a: A): number { return a.n; }')).toMatch(/extends something that is no class of the module/);
-        expect(why('class A { n = 1; }\nclass B<T> extends A { constructor(public t: T) { super(); } }\nexport function f(b: B<number>): number { return b.n; }')).toMatch(/is generic and extends another/);
+        expect(why('class A extends Array<number> { n = 1; }\nexport function f(): number { const a = new A(); return a ? 1 : 0; }')).toMatch(/extends something that is no class of the module/);
+        expect(why('class A { n = 1; }\nclass B<T> extends A { constructor(public t: T) { super(); } }\nexport function f(): number { const b = new B(2); return b ? 1 : 0; }')).toMatch(/is generic and extends another/);
         expect(why('class A { get n(): number { return 1; } }\nclass B extends A { s = 2; }\nclass C extends B { constructor() { super(); this.go(); this.t = 1; } t: number; go(): void {} }\nexport function f(): number { const c = new C(); return c.t; }')).toMatch(/uses its object before 't' has a value/);
         expect(why('class A { m(): number { return 1; } }\nclass B extends A { override m(): number { return /x/.test("x") ? 1 : 2; } }\nexport function f(a: number): number { const x: A = a > 0 ? new A() : new B(); return x.m(); }')).toMatch(/'B.m' cannot be lowered/);
-        expect(why('class A { m(): number { return 1; } }\nfunction make(): A { return new (class extends A { override m(): number { return 2; } })(); }\nexport function f(a: A): number { return a.m(); }')).toMatch(/is extended by one that is not at the top of a file/);
+        expect(why('class A { m(): number { return 1; } }\nfunction make(): A { return new (class extends A { override m(): number { return 2; } })(); }\nexport function f(): number { const a = new A(); return a ? 1 : 0; }')).toMatch(/is extended by one that is not at the top of a file/);
     });
 
     it('answers as TypeScript does, three ways, and leaks nothing', () => {

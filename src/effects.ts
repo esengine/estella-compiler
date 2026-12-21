@@ -69,6 +69,8 @@ function ownEffects(f: EirFn, strings: boolean): Own {
                 if (e.op === 'set') o.writes = true;
                 break;
             case 'needs': o.throws = true; break;
+            // JS may do anything, and call back in.
+            case 'host': o.writes = o.throws = true; break;
             case 'bop':
                 if (BUF_WRITES.has(e.op)) o.writes = true;
                 if (BUF_THROWS.has(e.op)) o.throws = true;
@@ -112,7 +114,7 @@ function walkExpr(e: Expr, visit: (x: Expr) => void): void {
         case 'select': visit(e.cond); visit(e.then); visit(e.otherwise); break;
         case 'index': visit(e.index); break;
         case 'object': e.fields.forEach(([, v]) => visit(v)); break;
-        case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'cast': case 'mix': case 'pick': case 'is': case 'mop': case 'bop': partsOf(e).forEach(visit); break;
+        case 'as': case 'isnil': case 'nileq': case 'bind': case 'needs': case 'seq': case 'view': case 'cast': case 'mix': case 'pick': case 'is': case 'mop': case 'bop': case 'host': partsOf(e).forEach(visit); break;
         case 'call': case 'strop': case 'lop': case 'cop': case 'oop': e.args.forEach(visit); break;
         default: break;
     }

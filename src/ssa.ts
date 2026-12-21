@@ -16,6 +16,7 @@
  *
  *          The analyses read this; the C is still emitted from the EIR.
  */
+import type { HostCall } from './host';
 import { isRef, STR_RECEIVER_OPS, type ArrayElem, type BinOp, type EirFn, type EirType, type Expr, type MathFn, type Place, type Stmt,
     type StrOp, type ListOp, type ObjOp, type BufOp, type MixKind, type CollOp, type Nil } from './eir';
 
@@ -49,6 +50,8 @@ export type SsaOp =
      * Whether something from here to the next of these throws, for a `try` to take: a branch on it goes to the
      * handler, with every local as it is here. `scope` 0 where nothing takes a throw.
      */
+    /** What JS does with an object it holds (host.ts). */
+    | { readonly op: 'host'; readonly of: HostCall; readonly args: readonly ValueId[] }
     | { readonly op: 'raised'; readonly scope: number; readonly args: readonly ValueId[] }
     /** What the handler is given. */
     | { readonly op: 'caught'; readonly args: readonly ValueId[] }
@@ -356,6 +359,7 @@ class Builder {
             }
             case 'absent': return this.emit({ op: 'absent', args: [] }, e.type);
             case 'cast': return this.emit({ op: 'cast', args: [this.expr(e.v)] }, e.type);
+            case 'host': return this.emit({ op: 'host', of: { op: e.op, ...(e.name !== undefined ? { name: e.name } : {}) }, args: e.args.map((a) => this.expr(a)) }, e.type);
             case 'view': return this.emit({ op: 'view', args: [this.expr(e.v)] }, e.type);
             case 'nil': return this.emit({ op: 'nil', which: e.which, args: [] }, e.type);
             case 'seq': this.expr(e.first); return this.expr(e.body);

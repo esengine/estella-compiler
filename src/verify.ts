@@ -13,6 +13,7 @@
  *          and the failure this catches is a frontend that lowered something
  *          wrong, not a source file that was outside the subset.
  */
+import { crossesToHost } from './host';
 import { engine } from './engine';
 import { holds, isRef, bodiesOf,
     MATH_FNS, F64, sameType,
@@ -207,6 +208,11 @@ class Verifier {
                 if (t && (t.k !== 'obj' || e.type.k !== 'obj' || t.nil || e.type.nil)) this.fail(`a ${typeName(t)} cast to ${typeName(e.type)}`);
                 return e.type;
             }
+            case 'host': {
+                for (const a of e.args) { const t = this.exprType(a); if (t && !crossesToHost(t)) this.fail(`a ${typeName(t)} handed to JS`); }
+                if (e.type.k !== 'void' && !crossesToHost(e.type)) this.fail(`a ${typeName(e.type)} taken from JS`);
+                return e.type;
+            }
             case 'view': {
                 const t = this.exprType(e.v);
                 if (t && (t.k !== 'buf' || t.nil || e.type.k !== 'array' || t.elem !== e.type.elem)) this.fail(`a view of a ${typeName(t)} declared ${typeName(e.type)}`);
@@ -260,7 +266,7 @@ class Verifier {
                 const o = ts[0];
                 if (!o || o.k !== 'obj') { this.fail(`a field of a ${o ? typeName(o) : '?'}`); return e.type; }
                 if (e.op === 'same') {
-                    if (e.args.length !== 2 || !ts[1] || !sameType(ts[1], o)) this.fail('same() of two objects of different shapes');
+                    if (e.args.length !== 2 || !ts[1] || !sameType(withNil(ts[1], 0), withNil(o, 0))) this.fail('same() of two objects of different shapes');
                     if (e.type.k !== 'bool') this.fail(`same() declared ${typeName(e.type)}`);
                     return e.type;
                 }
@@ -427,7 +433,7 @@ class Verifier {
                 break;
             }
             case 'do': {
-                if (s.value.e !== 'call' && s.value.e !== 'lop' && s.value.e !== 'cop' && s.value.e !== 'bop' && !(s.value.e === 'oop' && s.value.op === 'set')) this.fail('only a call, an array or collection operation or a field written is made for what it does');
+                if (s.value.e !== 'call' && s.value.e !== 'lop' && s.value.e !== 'cop' && s.value.e !== 'bop' && s.value.e !== 'host' && !(s.value.e === 'oop' && s.value.op === 'set')) this.fail('only a call, an array or collection operation or a field written is made for what it does');
                 this.exprType(s.value);
                 break;
             }

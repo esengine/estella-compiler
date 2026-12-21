@@ -10,6 +10,7 @@
  *          read (JS's undefined), which only an observer looks at.
  */
 import { listOpRaw, START, textOp, type FnArg, type FnObject, type SsaFn, type SsaInst } from '../src/index';
+import { hostDone, hostThrown } from '../src/host';
 import { bufOp, caughtOf, errorOf, isKind, mixOp, pickOf, shapedAs, collOp, Thrown } from '../src/interp';
 
 type Value = number | boolean | FnObject | ArrayLike<number> | undefined;
@@ -148,6 +149,12 @@ function run(fns: ReadonlyMap<string, SsaFn>, f: SsaFn, args: readonly Out[], ob
                 case 'mop': set(inst, { value: mixOp(inst.fn, a.map((x) => get(x).value)) as Value, undef: false }); break;
                 case 'absent': set(inst, { value: undefined, undef: true }); break;
                 case 'cast': case 'view': set(inst, get(a[0]!)); break;
+                case 'host': {
+                    let v: unknown;
+                    try { v = hostDone(inst.of, a.map((x) => get(x).value), inst.type); } catch (x) { throw new Thrown(hostThrown(x)); }
+                    set(inst, { value: v as Value, undef: v === undefined });
+                    break;
+                }
                 case 'cop': {
                     const args = a.map((x) => get(x).value as unknown);
                     // A key it lacks answers undefined: NaN for a number, as the layer reads it.

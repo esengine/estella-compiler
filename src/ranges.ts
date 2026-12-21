@@ -442,6 +442,8 @@ export function analyzeRanges(
                 return NONE;
             case 'view': return NONE;
             case 'cast': return a[0]!;
+            // Held to its type where it comes in, so it is nothing only where that says so.
+            case 'host': return i.type.k === 'f64' ? { ...TOP, undef: ((i.type.nil ?? 0) & 1) !== 0, nul: ((i.type.nil ?? 0) & 2) !== 0 } : { ...NONE, undef: ((i.type.nil ?? 0) & 1) !== 0, nul: ((i.type.nil ?? 0) & 2) !== 0 };
             // What it holds of nothing is its own to say, and goes with it.
             case 'mix': return i.type.nil ? { ...NONE, undef: a[0]!.undef, nul: a[0]!.nul === true } : NONE;
             // Of another type than it was said to be, it is nothing.
@@ -768,6 +770,7 @@ export function mistakenPlain(f: SsaFn, r: Ranges): string | null {
             case 'mix': if (number(v(0)) && gone(r.of(inst.args[0]!))) return 'holds a value that may be undefined, though its type says not, among those of other types'; break;
             case 'isnil': if (number(v(0)) && gone(r.of(inst.args[0]!))) return 'asks whether a value is undefined that may be, though its type says not'; break;
             case 'nileq': if (inst.args.some((a, k) => number(v(k)) && gone(r.of(a)))) return 'compares a value that may be undefined, though its type says not'; break;
+            case 'host': if (inst.args.some((a, k) => number(v(k)) && gone(r.of(a)))) return 'hands JS a value that may be undefined, though its type says not'; break;
             // A key or an index made from null is 0 here and "null" in JS.
             case 'lop': case 'cop': case 'bop': case 'load': case 'store': case 'strop':
                 if (inst.args.some((a, k) => number(v(k)) && r.of(a).nul)) return 'uses a value that may be null as a number where JS would not';

@@ -189,6 +189,18 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   table, an array of other elements. From JS a number, a string, a boolean, undefined
   or null crosses as one; given an object the call runs as JS. Not yet: one made a
   string, `any`;
+- **Objects JS holds** (`host.ts`): one of a type this layer cannot hold (a class with a
+  `Function` in it, `console`, a promise) stays in JS, and compiled code has something
+  that stands for it, one for each. Its fields are read and written, its methods and it
+  called, with numbers, booleans, strings, nothing and such objects; `typeof`,
+  `Array.isArray`, `===`. What it answers is held to its type: another kind of value is a
+  TypeError. What it throws is caught as an Error, and leaves the module as it was.
+  A variable JS holds is read where the module exports it. Asking costs: a number some
+  5 ns, an object 30, a string 140, being called with one 90. So a build leaves to JS what
+  asks in a loop, or has no loop of its own (`asks: 'all'` compiles it all the same), and
+  what asks while it has copies of JS's own arrays and objects. Not yet: a function, an
+  array or an object of the module's own handed over; a loop over one; `instanceof` and
+  `in` of one; one kept in an object or an array of the module's;
 - **Collections of anything**: `number[][]`, `boolean[]`, `(number | null)[]`,
   `Map<string, Set<P>>`, a Map keyed by objects or by several kinds. An array holds
   numbers, strings and objects as they are and anything else boxed, in eight bytes
@@ -305,6 +317,7 @@ interpreter and C emitter.
 | `eir.ts`, `verify.ts`, `interp.ts`, `inline.ts` | the IR and its checks; systems use the same statements and expressions |
 | `frontend.ts` | `lowerModule` (language) and `lowerProgram` (ECS) share one lowerer |
 | `uses.ts`, `bound.ts` | each set of types a generic function or class is used with, and the checker answering with its type parameters bound to them |
+| `host.ts`, `codegen/hostC.ts` | what compiled code asks of an object JS holds: each thing asked is a function of its own, a call that may do anything to every analysis, and an import in C |
 | `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare, and `defined` ones where a field or a method has checked its object or string |
 | `ranges.ts` | range analysis over the SSA: each value's interval, whether it may be a fraction, NaN, -0 or a read from outside an array, and bounds against array lengths |
 | `facts.ts` | what the analysis proves, as the emitter asks it: locals held as integers, accesses that need no test, and the loops worth speculating in (a fast copy holding numbers that come in whole as int64, guarded, the loop as written behind it) |
@@ -362,6 +375,7 @@ pnpm typecheck
 - `nested.test.ts` — collections of anything, the three ways; `constants.test.ts` — which module constants code run as the module loads may read too;
 - `tables.test.ts`, `lib.test.ts` — objects used as tables, spreads, and the methods written in the language, the three ways and beside JS's own;
 - `errors.test.ts` — `throw`, `try`, `finally` and labels, what leaves the module compared; `generics.test.ts` — generic functions and classes, the three ways;
+- `hosts.test.ts` — objects JS holds: as TypeScript, interpreted, over the SSA and as WebAssembly, comparing answers, throws and what the objects saw in turn, with nothing left standing;
 - `inherit.test.ts`, `weak.test.ts` — classes that extend others, WeakMaps; `loading.test.ts` — variables that code run as the module loads changes, the three ways;
 - `unknowns.test.ts` — values of any type, the three ways, and the casts refused;
 - `unions.test.ts` — unions, `switch` and spreads, the three ways;

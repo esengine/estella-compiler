@@ -138,7 +138,7 @@ export function shapeNumber(defs: Iterable<StructDef>, name: string): number {
 }
 
 /** `typedef struct es_s_Vec { double x; ... } es_s_Vec;` for each shape, one a field holds before it. */
-export function structTypedefs(defs: readonly StructDef[], { cycles: traced, open }: { readonly cycles: boolean; readonly open: boolean }): string[] {
+export function structTypedefs(defs: readonly StructDef[], { cycles: traced, open, hosts = false }: { readonly cycles: boolean; readonly open: boolean; /** Whether anything asks JS for what it holds. */ readonly hosts?: boolean }): string[] {
     const byName = new Map(defs.map((d) => [d.name, d]));
     const cyclic = cyclicShapes(byName);
     const done = new Set<string>();
@@ -155,10 +155,11 @@ export function structTypedefs(defs: readonly StructDef[], { cycles: traced, ope
             const fields = d.fields.map(([n, t]) => `    ${field(t)} ${cField(n)}${isRef(t) ? ' __attribute__((aligned(8)))' : ''};`);
             const params = d.fields.map(([n, t], k) => `${t.k === 'bool' ? 'int' : field(t)} es_f${k}_${cField(n)}`);
             const refs = d.fields.filter(([, t]) => isRef(t));
-            const drop = refs.length > 0 ? `es_drop_${d.name}` : 'NULL';
+            const drop = refs.length > 0 || (d.host && hosts) ? `es_drop_${d.name}` : 'NULL';
             // What may be in a cycle is traced (runtime/cycle.h), and let go of with it.
             const node = (t: EirType): boolean => traced && (t.k === 'obj' || t.k === 'set' || t.k === 'map' || (t.k === 'list' && listC(t) !== 'es_list' && listC(t) !== 'es_slist'));
             out.push(`struct ${T} {`, '    es_obj es_hdr;', ...fields, '};');
+            if (d.host && hosts) out.push(`static void es_drop_${d.name}(void *es_p, int es_m) { if (es_m != 1) es_host_gone((int32_t)((${T} *)es_p)->id); }`);
             if (refs.length > 0) {
                 out.push(`static void es_drop_${d.name}(void *es_p, int es_m) {`, `    ${T} *es_o = (${T} *)es_p;`, ...(traced ? [] : ['    (void)es_m;']),
                     ...refs.map(([n, t]) => {

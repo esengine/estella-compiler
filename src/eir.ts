@@ -18,6 +18,7 @@
  *          interpreter can use, and the split is where RC insertion and
  *          bounds-check elimination will live.
  */
+import type { HostCall, HostOp } from './host';
 
 /** Every value in EIR carries one of these; there is no `any` to fall back to. */
 export type EirType = (
@@ -233,6 +234,8 @@ export interface StructDef {
     readonly common?: readonly string[];
     /** The classes of the module that extend JS's Error, by number from 1: the name each is exported by, or null. */
     readonly errors?: readonly (string | null)[];
+    /** What stands for an object JS holds: its number (host.ts). */
+    readonly host?: true;
     /** JS's Error, of whichever of its classes `%class` says: only a throw hands one to JS. */
     readonly error?: boolean;
     /** Made for the module's own ends, and no type of the program's: a function's environment, a shared local. */
@@ -606,6 +609,8 @@ export type Expr =
     | { readonly e: 'as'; readonly v: Expr; readonly type: EirType }
     /** `v`, an object, as one of another shape: a function value as its environment, and back. */
     | { readonly e: 'cast'; readonly v: Expr; readonly type: EirType }
+    /** What JS does with an object it holds: only ever all that a `%host` function is (host.ts). */
+    | { readonly e: 'host'; readonly op: HostOp; readonly name?: string; readonly args: readonly Expr[]; readonly type: EirType }
     /** `v` as one of several types: a value of one of them said to be it, or one of fewer of them. */
     | { readonly e: 'mix'; readonly v: Expr; readonly type: EirType }
     /** `v`, one of several types, as the one it is known to be. */
@@ -757,6 +762,8 @@ export interface EirFn {
     readonly locals: readonly Local[];
     readonly body: readonly Stmt[];
     readonly ret: EirType;
+    /** What it asks of JS, where that is all it is (host.ts). */
+    readonly host?: HostCall;
 }
 
 export interface EirSystem {
@@ -915,6 +922,7 @@ function exprText(e: Expr, locals: ReadonlyMap<number, Local>): string {
         case 'state': return 'module';
         case 'seq': return `(${exprText(e.first, locals)}, ${exprText(e.body, locals)})`;
         case 'cast': case 'mix': return exprText(e.v, locals);
+        case 'host': return `host.${e.op} ${e.name ?? ''}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
         case 'pick': return `(${exprText(e.v, locals)} as ${typeName(e.type)})`;
         case 'is': return `(${exprText(e.v, locals)} is ${e.kinds.join('|')})`;
         case 'mop': return `mix.${e.op}(${e.args.map((a) => exprText(a, locals)).join(', ')})`;
@@ -1036,7 +1044,7 @@ export function partsOf(e: Expr): readonly Expr[] {
         case 'select': return [e.cond, e.then, e.otherwise];
         case 'index': return [e.index];
         case 'object': return e.fields.map(([, v]) => v);
-        case 'call': case 'strop': case 'lop': case 'cop': case 'oop': case 'bop': case 'mop': return e.args;
+        case 'call': case 'strop': case 'lop': case 'cop': case 'oop': case 'bop': case 'mop': case 'host': return e.args;
         case 'const': case 'str': case 'read': case 'len': case 'text': case 'svc': case 'nil': case 'state': case 'absent': return [];
     }
 }

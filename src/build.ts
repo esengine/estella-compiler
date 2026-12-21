@@ -21,7 +21,9 @@ import { basename, dirname, extname, join, relative, resolve, sep } from 'node:p
 import ts from 'typescript';
 import { CFLAGS, emitModuleC } from './codegen';
 import { crossesInMemory, inMemoryName, nilNumber } from './codegen/functions';
-import { collKind, heldBy, nativeElem, CTOR_OF, KIND, STATE, type EirFn, type EirType, type StructDef } from './eir';
+import { betterInJs, HOST_ERROR, isHostType } from './host';
+import { inHostMemory } from './codegen/hostC';
+import { withNil, collKind, heldBy, nativeElem, CTOR_OF, KIND, STATE, type EirFn, type EirType, type StructDef } from './eir';
 import { lowerModule, type ModuleLowering } from './frontend';
 import { HOLE_HI, HOLE_LO } from './runtime';
 
@@ -37,6 +39,8 @@ export interface BuildOptions {
     readonly target: BuildTarget;
     /** The emcc to build wasm with; else $EMCC, `emcc` on PATH, or $EMSDK's. */
     readonly emcc?: string;
+    /** Compile what asks something of JS even where JS would be faster (host.ts betterInJs). */
+    readonly asks?: 'all';
 }
 
 export interface BuildReport {
@@ -86,6 +90,7 @@ function crossable(f: EirFn, structs: ReadonlyMap<string, StructDef>): boolean {
             case 'mix': return !t.open && t.of.every((x) => value(x, seen));
             case 'obj': {
                 const def = structs.get(t.name)!;
+                if (def.host) return seen.length === 0;
                 return !def.cls && !def.error && !def.fn && (seen.includes(t.name) || def.fields.every(([, ft]) => value(ft, [...seen, t.name])));
             }
             default: return false;
@@ -106,14 +111,14 @@ function mayFallBack(f: EirFn): boolean {
  * The functions of `fns` to leave to JS, each with the variable that says so. A module variable here is another than
  * the JS module's: so all that may reach one runs here, or none of it does.
  */
-function split(fns: readonly EirFn[], variables: ModuleLowering['variables']): Map<string, string> {
+function split(fns: readonly EirFn[], variables: ModuleLowering['variables'], hosted: ReadonlySet<string>): Map<string, string> {
     const out = new Map<string, string>();
     for (let more = true; more;) {
         more = false;
         for (const v of variables) {
             if (!v.changes) continue;
             const here = fns.filter((f) => v.reach.has(f.name) && !out.has(f.name));
-            const whole = !v.exported && here.length === [...v.reach.values()].filter((open) => open).length && !here.some(mayFallBack);
+            const whole = !v.exported && here.length === [...v.reach.values()].filter((open) => open).length && !here.some((f) => mayFallBack(f) || hosted.has(f.name));
             if (whole) continue;
             for (const f of here) { out.set(f.name, v.name); more = true; }
         }
@@ -175,9 +180,11 @@ function writeJs(files: readonly string[], out: string, written: string[]): stri
 /** Whether `t` is an array of boxed elements. */
 const anyList = (t: EirType): boolean => t.k === 'list' && !nativeElem(t.elem);
 
-function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean, throwsValues: boolean, stateful: ReadonlySet<string>): string {
+function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean, throwsValues: boolean, stateful: ReadonlySet<string>, hosts: readonly EirFn[]): string {
     const boxed = [...structs.values()].filter((d) => d.boxed);
+    const isHost = (t: EirType): boolean => isHostType(withNil(t, 0));
     const shapeOf = (t: EirType): string | null => {
+        if (isHost(t)) return null;
         const o = t.k === 'obj' ? t : t.k === 'list' && t.elem.k === 'obj' ? t.elem : null;
         return o && o.k === 'obj' ? `__estella_shapes.${o.name}` : null;
     };
@@ -198,7 +205,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
     const shapes = Object.fromEntries(boxed.flatMap((d, kind) => (d.cls || d.fn || d.own || d.name === STATE || !shapeCrosses(d.name) ? [] : [[d.name, { kind, ...(d.tuple ? { tuple: true } : {}), 
         ...(d.family ? { members: d.family.map(({ types, ...m }) => (types ? { ...m, kinds: Object.fromEntries(Object.entries(types).map(([n, t]) => [n, boxedKind(t)])) } : m)) } : {}), fields: d.fields.map(([n, t]) => [n, n === KIND ? 'k' : fieldKind(t), t.nil ?? 0, d.optional?.includes(n) ? 1 : 0]) }]])));
     const hasTables = JSON.stringify([fns.map((f) => [f.params, f.ret]), shapes]).match(/"k":"(set|map)"|"T":/) !== null;
-    const hasMix = JSON.stringify([fns.map((f) => [f.params, f.ret]), shapes]).match(/"k":"mix"|"m":/) !== null;
+    const hasMix = hosts.length > 0 || JSON.stringify([fns.map((f) => [f.params, f.ret]), shapes]).match(/"k":"mix"|"m":/) !== null;
     const hasBufs = JSON.stringify([fns.map((f) => [f.params, f.ret]), shapes]).match(/"k":"buf"|\{"b":/) !== null;
     const functions = fns.map((f) => {
         const params = f.params.map((_, i) => `p${i}`);
@@ -223,7 +230,9 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
         for (const i of slists) lines.push(`    if (!__estella_text_list(p${i})${orNone(i)}) ${other}`);
         for (const i of lists) lines.push(`    if (!__estella_plain(p${i})${orNone(i)}) ${other}`);
         // Objects of their shape and nothing else, and arrays of only those: anything else runs as JS.
-        const objs = f.params.flatMap((p, i) => (p.type.k === 'obj' ? [{ i, shape: shapeOf(p.type)! }] : []));
+        const things = f.params.flatMap((p, i) => (isHost(p.type) ? [i] : []));
+        for (const i of things) lines.push(`    if (!__estella_is_thing(p${i})${orNone(i)}) ${other}`);
+        const objs = f.params.flatMap((p, i) => (p.type.k === 'obj' && !isHost(p.type) ? [{ i, shape: shapeOf(p.type)! }] : []));
         const olists = f.params.flatMap((p, i) => (p.type.k === 'list' && p.type.elem.k === 'obj' ? [{ i, shape: shapeOf(p.type)! }] : []));
         for (const o of objs) lines.push(`    if (!__estella_shaped(p${o.i}, ${o.shape})${orNone(o.i)}) ${other}`);
         for (const o of olists) lines.push(`    if (!__estella_shaped_list(p${o.i}, ${o.shape})${orNone(o.i)}) ${other}`);
@@ -240,6 +249,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
         for (const i of lists) lines.push(holding ? `    const m${i} = __estella_nlist_in(p${i}, holding);` : `    const m${i} = __estella_list_in(p${i}, held);`);
         for (const o of objs) lines.push(`    const m${o.i} = __estella_obj_in(p${o.i}, ${o.shape}, holding);`);
         for (const o of olists) lines.push(`    const m${o.i} = __estella_olist_in(p${o.i}, ${o.shape}, holding);`);
+        for (const i of things) lines.push(`    const m${i} = __estella_thing_in(p${i});`);
         for (const b of bufs) lines.push(`    const m${b.i} = __estella_buf_in(p${b.i}, holding);`);
         for (const i of slists) lines.push(`    const m${i} = __estella_slist_in(p${i}, holding);`);
         f.params.forEach((p, i) => { if (anyList(p.type)) lines.push(`    const m${i} = __estella_alist_in(p${i}, ${JSON.stringify(fieldKind(p.type))}, holding);`); });
@@ -258,17 +268,18 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
                 : f.ret.k === 'list' && f.ret.elem.k === 'obj' ? `__estella_olist_out(r, ${retShape}, holding)`
                 : f.ret.k === 'list' && f.ret.elem.k === 'string' ? '__estella_slist_out(r, holding)'
                     : f.ret.k === 'list' ? (holding ? '__estella_nlist_out(r, holding)' : '__estella_list_out(r, held)')
-                        : f.ret.k === 'obj' ? `(holding.owned.push(r >>> 0), __estella_obj_of(r >>> 0, ${retShape}, holding))` : 'r';
+                        : isHost(f.ret) ? '__estella_thing_out(r)' : f.ret.k === 'obj' ? `(holding.owned.push(r >>> 0), __estella_obj_of(r >>> 0, ${retShape}, holding))` : 'r';
         const body = throws
             ? ['const r = ' + call + ';', 'thrown = __estella_thrown();', `if (!thrown) answer = ${answer};`]
             : [`const r = ${call};`, `answer = ${answer};`];
         lines.push('    let answer;', ...(throws ? ['    let thrown = 0;'] : []));
-        if (arrays.length === 0 && texts.length === 0 && lists.length === 0 && !holding) {
+        if (arrays.length === 0 && texts.length === 0 && lists.length === 0 && things.length === 0 && !holding) {
             lines.push(...body.map((l) => `    ${l}`));
         } else {
             lines.push('    try {', ...body.map((l) => `        ${l}`), '    } finally {');
             for (const a of arrays) lines.push(`        __estella_leave(p${a.i}, m${a.i});`);
             for (const i of texts) lines.push(`        __estella_wasm.es_str_drop(m${i});`);
+            for (const i of things) lines.push(`        __estella_wasm.es_obj_drop(m${i});`);
             if (!holding && (lists.length > 0 || f.ret.k === 'list')) lines.push('        __estella_lists_back(held);');
             if (holding) lines.push('        __estella_objects_back(holding);');
             lines.push('    }');
@@ -296,7 +307,8 @@ for (const imp of WebAssembly.Module.imports(__estella_module)) {
         ? () => { throw new Error('${name}.wasm: ' + imp.name); }
         : () => 0;
 }
-const __estella_wasm = (await WebAssembly.instantiate(__estella_module, __estella_imports)).exports;
+${hosts.length > 0 ? `__estella_imports.estella_host = ${hostImports(hosts)};
+` : ''}const __estella_wasm = (await WebAssembly.instantiate(__estella_module, __estella_imports)).exports;
 __estella_wasm._initialize?.();
 
 /** Whether two of the arrays share a byte: copied apart, they would no longer. */
@@ -438,11 +450,101 @@ ${boxed.length > 0 || throws || hasBufs || hasTables || hasMix ? OBJECT_HELPERS 
 ${hasBufs ? bufHelpers(name) : ''}
 ${hasMix ? MIX_HELPERS : ''}
 ${hasTables ? TABLE_HELPERS : ''}
+${hosts.length > 0 ? hostHelpers([...structs.values()].filter((d) => d.boxed).findIndex((d) => d.host)) : ''}
 ${throwsValues ? errorHelpers([...structs.values()].find((d) => d.error)) : throws ? 'const __estella_error_taken = () => undefined;' : ''}
 ${boxed.length > 0 ? `const __estella_shapes = ${JSON.stringify(shapes)};` : ''}
 
 ${functions.join('\n\n')}
 `;
+}
+
+/** The imports `hosts` call, in turn: each asks JS what it says, and throws here what that throws. */
+function hostImports(hosts: readonly EirFn[]): string {
+    const lines = hosts.map((f, k) => {
+        const args = f.params.map((p, i) => (isHostType(withNil(p.type, 0)) ? `__estella_thing(a${i})` : p.type.k === 'mix' ? `__estella_any_get(__estella_host_v + ${8 * i}, ${JSON.stringify({ m: p.type.of.map(scalarKind) })})`
+            : inHostMemory(p.type) ? `__estella_num_get(__estella_host_v + ${8 * i})` : p.type.k === 'bool' ? `__estella_flag_of(a${i})` : p.type.k === 'string' ? `__estella_text_read(a${i})` : `a${i}`));
+        const { op, name } = f.host!;
+        const at = name === undefined ? '' : /^[A-Za-z_$][\w$]*$/.test(name) ? `.${name}` : `[${JSON.stringify(name)}]`;
+        const [on, ...rest] = args;
+        const asks = op === 'get' ? `${on}${name === undefined ? `[${rest[0]}]` : at}` : op === 'set' ? name === undefined ? `${on}[${rest[0]}] = ${rest[1]}` : `${on}${at} = ${rest[0]}`
+            : op === 'call' ? `${on}${at}(${rest.join(', ')})` : op === 'apply' ? `(0, ${on})(${rest.join(', ')})` : op === 'module' ? `__estella_js${at}` : op === 'global' ? `globalThis${at}`
+                : op === 'typeof' ? `typeof ${on}` : `Array.isArray(${on})`;
+        const nil = f.ret.nil ?? 0;
+        const what = JSON.stringify(name ?? op);
+        // Held to its type: a value of another kind is one TypeScript was wrong about.
+        const back = f.ret.k === 'void' ? `${asks};` : isHostType(withNil(f.ret, 0)) ? `return __estella_thing_from(${asks}, ${nil}, ${what});`
+            : f.ret.k === 'mix' ? `const v = ${asks}; if (!${JSON.stringify(f.ret.of.map((t) => typeOfs[t.k]))}.includes(typeof v) && !__estella_none(v, ${nil})) __estella_unlike(v, ${what}); __estella_any_put(__estella_host_v, v, ${JSON.stringify({ m: f.ret.of.map(scalarKind) })}, null, true);`
+                : `const v = ${asks}; if (typeof v !== '${typeOfs[f.ret.k]!}'${nil ? ` && !__estella_none(v, ${nil})` : ''}) __estella_unlike(v, ${what}); ${inHostMemory(f.ret) ? '__estella_num_put(__estella_host_v, v);' : f.ret.k === 'bool' ? 'return __estella_flag(v);' : f.ret.k === 'string' ? 'return __estella_text_in(v);' : 'return v;'}`;
+        const params = f.params.flatMap((p, i) => (inHostMemory(p.type) ? [] : [`a${i}`]));
+        return `    h${k}: (${params.join(', ')}) => { try { ${back} } catch (e) { __estella_threw(e); return 0; } },`;
+    });
+    return `{\n    gone: (id) => __estella_thing_gone(id),\n${lines.join('\n')}\n}`;
+}
+const typeOfs: Readonly<Record<string, string>> = { f64: 'number', bool: 'boolean', string: 'string' };
+const scalarKind = (t: EirType): string => (t.k === 'f64' ? 'n' : t.k === 'bool' ? 'b' : 's');
+
+/** The wrapper's half of the objects JS holds: `kind` is the place of what stands for one among the shapes. */
+function hostHelpers(kind: number): string {
+    return `/** The objects compiled code has something standing for, by number; and where that is, for each: one for one, so two are the same where they are. */
+const __estella_things = [];
+const __estella_things_free = [];
+const __estella_things_at = new Map();
+const __estella_host_v = __estella_wasm.es_host_slots() >>> 0;
+const __estella_is_thing = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function' || typeof v === 'symbol';
+const __estella_thing = (id) => (id >= 0 ? __estella_things[id] : id === -1 ? undefined : null);
+function __estella_thing_in(v) {
+    if (v === undefined || v === null) return __estella_nil_at(v);
+    const known = __estella_things_at.get(v);
+    if (known !== undefined) { new Uint32Array(__estella_wasm.memory.buffer, known, 1)[0]++; return known; }
+    const at = __estella_wasm.es_obj_new(1, ${kind}) >>> 0;
+    const id = __estella_things_free.length > 0 ? __estella_things_free.pop() : __estella_things.length;
+    __estella_things[id] = v;
+    __estella_things_at.set(v, at);
+    new Float64Array(__estella_wasm.memory.buffer, at + 16, 1)[0] = id;
+    return at;
+}
+const __estella_thing_of = (at) => (at <= 16 ? __estella_nil_of(at) : __estella_things[new Float64Array(__estella_wasm.memory.buffer, at + 16, 1)[0]]);
+/** One a call answered, which it let go of. */
+function __estella_thing_out(r) {
+    const v = __estella_thing_of(r >>> 0);
+    __estella_wasm.es_obj_drop(r);
+    return v;
+}
+function __estella_thing_gone(id) {
+    __estella_things_at.delete(__estella_things[id]);
+    __estella_things[id] = undefined;
+    __estella_things_free.push(id);
+}
+function __estella_unlike(v, name) { throw new TypeError(\`\${name} is a \${v === null ? 'null' : typeof v}, which is not what its type says\`); }
+function __estella_thing_from(v, nil, name) {
+    if (!__estella_is_thing(v) && !__estella_none(v, nil)) __estella_unlike(v, name);
+    return __estella_thing_in(v);
+}
+/** What JS threw, thrown in the module: an Error that keeps it, or a number, a string or a boolean as it is. */
+function __estella_threw(e) {
+    if (!__estella_is_thing(e) || typeof e === 'symbol') {
+        __estella_any_put(__estella_host_v, e, { m: ['n', 'b', 's'] }, null, true);
+        __estella_wasm.es_host_throw_any(__estella_host_v);
+        return;
+    }
+    const cls = ['TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'Error'].find((c) => e instanceof globalThis[c]) ?? '';
+    const texts = [cls, String(e.name), String(e.message)].map(__estella_text_in);
+    const own = __estella_thing_in(e);
+    const at = __estella_wasm.es_host_error(...texts, own) >>> 0;
+    const kind = __estella_errors.findIndex((c, k) => k > 0 && c && e.constructor === __estella_js[c]);
+    if (kind > 0) {
+        __estella_num_put(at + 40, kind);
+        for (const [n, k, j] of __estella_error_fields) {
+            const slot = at + 16 + 8 * j;
+            if (k === 'n') __estella_num_put(slot, e[n]);
+            else if (k === 'b') new Int32Array(__estella_wasm.memory.buffer, slot, 2).set([__estella_flag(e[n]), 0]);
+            else { const s = __estella_text_in(e[n]); __estella_wasm.es_obj_put_str(at, j, s); __estella_wasm.es_str_drop(s); }
+        }
+    }
+    texts.forEach((s) => __estella_wasm.es_str_drop(s));
+    __estella_wasm.es_obj_drop(own);
+    __estella_wasm.es_host_throw(at);
+}`;
 }
 
 /** The fields of the module's own errors that cross, numbers, booleans and strings, each by its place in the shape. */
@@ -454,7 +556,7 @@ function errorFields(error: StructDef | undefined): (readonly [string, string, n
 }
 
 /** The wrapper's half of what the module throws of its own. */
-const errorHelpers = (error: StructDef | undefined): string => `/** The module's own classes of error, as they are exported, by number from 1; and their fields. */
+const errorHelpers = (error: StructDef | undefined, kept = error?.fields.findIndex(([n]) => n === HOST_ERROR) ?? -1): string => `/** The module's own classes of error, as they are exported, by number from 1; and their fields. */
 const __estella_errors = ${JSON.stringify([null, ...(error?.errors ?? [])])};
 const __estella_error_fields = ${JSON.stringify(errorFields(error))};
 const __estella_thrown_at = __estella_wasm.malloc(8) >>> 0;
@@ -467,7 +569,10 @@ function __estella_error_taken() {
     let out;
     if (tag === 0xfff9) {
         // Its class, its name and its message, eight bytes each after the head.
-        const [cls, , name, , message] = new Uint32Array(__estella_wasm.memory.buffer, lo + 16, 5);
+        ${kept < 0 ? '' : `// What JS threw is given back as it was.
+        const was = new Uint32Array(__estella_wasm.memory.buffer, lo + ${16 + 8 * kept}, 1)[0];
+        if (was > 16) { const own = __estella_thing_of(was); __estella_wasm.es_any_drop(__estella_thrown_at); return own; }
+        `}const [cls, , name, , message] = new Uint32Array(__estella_wasm.memory.buffer, lo + 16, 5);
         out = new globalThis[__estella_text_read(cls)](__estella_text_read(message));
         const named = __estella_text_read(name);
         if (out.name !== named) out.name = named;
@@ -1103,7 +1208,21 @@ export function build(options: BuildOptions): BuildReport {
         kept.push({ name: f.name, why: 'it takes or returns an object of a fixed shape no array holds, an instance of a class, a Set or a Map, which the wrapper does not pass to wasm' });
         return false;
     });
-    const apart = split(wasmFns, lowered.variables);
+    // JS called from inside a call sees the caller's own objects, which a copy here may have moved on from.
+    for (const f of [...wasmFns]) {
+        if (!lowered.hosted.has(f.name)) continue;
+        const copied = f.params.some((p) => ['array', 'buf', 'list', 'map', 'set'].includes(p.type.k) || (p.type.k === 'obj' && !isHostType(withNil(p.type, 0))) || (p.type.k === 'mix' && p.type.of.some((t) => !['f64', 'bool', 'string'].includes(t.k))));
+        if (!copied) continue;
+        kept.push({ name: f.name, why: 'it asks something of JS while it has copies of what JS handed it' });
+        wasmFns.splice(wasmFns.indexOf(f), 1);
+    }
+    for (const f of options.asks === 'all' ? [] : [...wasmFns]) {
+        const why = lowered.hosted.has(f.name) ? betterInJs(lowered.fns, lowered.hosted, f.name) : null;
+        if (!why) continue;
+        kept.push({ name: f.name, why });
+        wasmFns.splice(wasmFns.indexOf(f), 1);
+    }
+    const apart = split(wasmFns, lowered.variables, lowered.hosted);
     for (const [name, v] of apart) {
         kept.push({ name, why: `it may reach the module variable '${v}', which code left to JS may reach too` });
         wasmFns.splice(wasmFns.findIndex((f) => f.name === name), 1);
@@ -1138,6 +1257,7 @@ export function build(options: BuildOptions): BuildReport {
         ...(bufs ? ['_es_buf_make', '_es_buf_data', '_es_buf_length', '_es_buf_owner', '_es_buf_drop', '_es_obj_put_buf', '_es_take_thrown', '_es_thrown_name'] : []),
         ...(objectLists ? ['_es_olist_alloc', '_es_olist_put', '_es_olist_data', '_es_olist_size', '_es_olist_props', '_es_olist_prop_key',
             '_es_olist_prop_value', '_es_olist_drop'] : []),
+        ...(c.hosts.length > 0 ? ['_es_host_slots', '_es_host_error', '_es_host_throw', '_es_host_throw_any', '_es_obj_new', '_es_obj_drop'] : []),
         ...wasmFns.map((f) => `_${crossesInMemory(f) ? inMemoryName(f.name) : f.name}`)];
     const args = [
         ...CFLAGS, '--no-entry', '-sSTANDALONE_WASM', '-sALLOW_MEMORY_GROWTH=1',
@@ -1151,7 +1271,7 @@ export function build(options: BuildOptions): BuildReport {
     written.push(wasmFile);
     const entry = writeJs(files, out, written);
     write(`${name}.js`, wrapper(name, entry, wasmFns, lowered.structs, c.decls.includes('es_take_thrown'), c.decls.includes('es_thrown_take'),
-        new Set(wasmFns.filter((f) => lowered.variables.some((v) => v.changes && v.reach.has(f.name))).map((f) => f.name))));
+        new Set(wasmFns.filter((f) => lowered.variables.some((v) => v.changes && v.reach.has(f.name))).map((f) => f.name)), c.hosts));
     write(`${name}.d.ts`, `// GENERATED by @estella/compiler — do not edit.\nexport * from '${entry}';\n`);
     return { name, target: 'wasm', compiled: wasmFns.map((f) => f.name), kept, written };
 }

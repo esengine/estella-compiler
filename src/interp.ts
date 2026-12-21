@@ -14,6 +14,7 @@
  *          place for a bug to hide from the backend it exists to check.
  */
 import { engine, withAnyEngine } from './engine';
+import { HOST_ERROR, hostDone, hostThrown } from './host';
 import { ERROR_CLASS, CTOR_OF, mixKind, withNil, START, STR_RECEIVER_OPS, type ArrayElem, type MixKind, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
@@ -296,6 +297,10 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
         case 'mop': return mixOp(e.op, e.args.map((a) => evalExpr(a, frame, fns, host, owners) as unknown)) as boolean;
         case 'absent': return undefined as unknown as number;
         case 'cast': case 'view': return evalExpr(e.v, frame, fns, host, owners);
+        case 'host': {
+            const a = e.args.map((x) => evalExpr(x, frame, fns, host, owners) as unknown);
+            try { return hostDone(e, a, e.type) as number; } catch (x) { throw new Thrown(hostThrown(x)); }
+        }
         case 'nil': return (e.which === 1 ? undefined : null) as unknown as number;
         case 'seq': evalExpr(e.first, frame, fns, host, owners); return evalExpr(e.body, frame, fns, host, owners);
         case 'state': return stateOf(fns) as unknown as number;
@@ -441,6 +446,7 @@ export function caughtOf(e: unknown): unknown {
 /** `v`, thrown out of the module, as JS is given it: an Error of its class, or the value. */
 export function errorOf(v: unknown): unknown {
     if (typeof v !== 'object' || v === null) return v;
+    if ((v as Record<string, unknown>)[HOST_ERROR] !== undefined) return (v as Record<string, unknown>)[HOST_ERROR];
     const { name, message, [ERROR_CLASS]: cls } = v as Record<string, string>;
     const made = new ((globalThis as unknown as Record<string, ErrorConstructor>)[cls!]!)(message);
     if (made.name !== name) made.name = name!;
