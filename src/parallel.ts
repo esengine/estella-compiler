@@ -14,7 +14,7 @@
  *          emitter tests that they do not overlap before it runs the passes on
  *          several threads, and runs the loop as written when they do.
  */
-import type { Expr, Stmt } from './eir';
+import { isRef, type Expr, type Stmt } from './eir';
 import { invariant, isStep, offsetOf, written } from './loops';
 
 export interface ParallelLoop {
@@ -67,7 +67,7 @@ export function parallelLoop(
     const expr = (e: Expr): void => {
         if (!ok) return;
         // A string's or an array's count is not atomic: no thread may share one, read, written or made.
-        if (e.type.k === 'string' || e.type.k === 'list' || e.type.k === 'obj') { ok = false; return; }
+        if (isRef(e.type)) { ok = false; return; }
         switch (e.e) {
             case 'call':
                 if (e.target.k === 'fn') {
@@ -150,7 +150,7 @@ export function parallelRows(s: Stmt & { s: 'rowLoop' }): ParallelRows | null {
     const expr = (e: Expr): void => {
         if (!ok) return;
         // A string's or an array's count is not atomic: no thread may share one, read, written or made.
-        if (e.type.k === 'string' || e.type.k === 'list' || e.type.k === 'obj') { ok = false; return; }
+        if (isRef(e.type)) { ok = false; return; }
         switch (e.e) {
             case 'call': if (e.target.k === 'fn') ok = false; else e.args.forEach(expr); break;
             case 'bin': case 'logic': expr(e.l); expr(e.r); break;

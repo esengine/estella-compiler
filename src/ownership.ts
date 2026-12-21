@@ -20,10 +20,8 @@
  *          Liveness is over the SSA (ssa.ts, whose `hold` marks each write to such a local), found to a fixpoint:
  *          a local that cannot borrow owns, and its writes then may let go of what others borrowed.
  */
-import type { EirFn, EirType, Expr, Stmt, StructDef } from './eir';
+import { heldBy, isRef, type EirFn, type EirType, type Expr, type Stmt, type StructDef } from './eir';
 import type { SsaFn, SsaInst, ValueId } from './ssa';
-
-const isRef = (t: { k: string }): boolean => t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map';
 
 /** What a borrowing local may take: what something else holds while it is read. */
 function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<number>): boolean {
@@ -56,6 +54,8 @@ const REPLACES: ReadonlySet<string> = new Set(['set', 'pop', 'setLength', 'fill'
 function keyOf(t: EirType): string {
     if (t.k === 'list') return `list(${keyOf(t.elem)})`;
     if (t.k === 'obj') return `obj:${t.name}`;
+    if (t.k === 'set') return `set(${keyOf(t.key)})`;
+    if (t.k === 'map') return `map(${keyOf(t.key)},${keyOf(t.value)})`;
     return t.k;
 }
 
@@ -64,8 +64,7 @@ function reach(t: EirType, structs: ReadonlyMap<string, StructDef>, out = new Se
     const k = keyOf(t);
     if (out.has(k)) return out;
     out.add(k);
-    if (t.k === 'list') reach(t.elem, structs, out);
-    if (t.k === 'obj') for (const [, ft] of structs.get(t.name)?.fields ?? []) if (isRef(ft)) reach(ft, structs, out);
+    for (const h of heldBy(t, structs)) if (isRef(h)) reach(h, structs, out);
     return out;
 }
 
@@ -86,9 +85,8 @@ function letsGo(f: SsaFn, inst: SsaInst, owners: ReadonlySet<number>, pure: (fn:
             // What a collection lets go of when one of its entries is replaced, deleted or cleared.
             if (inst.fn !== 'set' && inst.fn !== 'delete' && inst.fn !== 'clear') return null;
             const coll = f.values[inst.args[0]!]!.type;
-            const held = coll.k === 'map' ? [coll.key, coll.value] : coll.k === 'set' ? [coll.key] : [];
             const out = new Set<string>();
-            for (const t of held) if (isRef(t)) for (const k of reach(t, structs)) out.add(k);
+            for (const t of heldBy(coll, structs)) if (isRef(t)) for (const k of reach(t, structs)) out.add(k);
             return out.size > 0 ? out : null;
         }
         case 'oop': {

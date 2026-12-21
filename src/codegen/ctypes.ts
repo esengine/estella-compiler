@@ -5,7 +5,9 @@
  * @brief   EIR names and types as C: identifiers, declarations, the runtime helpers each operation is.
  */
 
-import type { ArrayElem, BitOp, EirFn, EirType, LeafEnc, ListOp, Local, MathFn, StructDef } from '../eir';
+import { isRef, type ArrayElem, type BitOp, type EirFn, type EirType, type LeafEnc, type ListOp, type Local, type MathFn, type StructDef } from '../eir';
+
+export { isRef };
 
 /** A C identifier from an EIR name. The id keeps distinct locals distinct even
  *  after the inliner has minted two temporaries from the same parameter. */
@@ -71,17 +73,12 @@ export function cType(t: EirType): string {
 type Repr = 'double' | 'int' | 'uint32_t' | 'address';
 
 function repr(t: EirType): Repr {
-    return t.k === 'comp' || t.k === 'res' || t.k === 'array' || t.k === 'struct' || t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map'
+    return t.k === 'comp' || t.k === 'res' || t.k === 'array' || t.k === 'struct' || isRef(t)
         ? 'address' : (cType(t) as Repr);
 }
 
 /** The array operations that change the array they are given. */
 export const MUTATES: ReadonlySet<ListOp> = new Set<ListOp>(['set', 'setLength', 'push', 'pop', 'fill']);
-
-/** A value C counts by reference: a string, an array, an object held by reference. */
-export function isRef(t: EirType): boolean {
-    return t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map';
-}
 
 /** A Set's or a Map's C type: by its key (`n` a number, `s` a string) and a Map's value (`o` an object). */
 export function collC(t: EirType): string {

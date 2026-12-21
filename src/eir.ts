@@ -117,6 +117,25 @@ export const STRING: EirType = { k: 'string' };
 export const NUMBERS: EirType = { k: 'list', elem: { k: 'f64' } };
 
 /** Whether two types are one: the same kind, shape, element type. */
+/**
+ * A value held by reference and counted: a string, an array, an object, a Set, a Map. The one answer every pass asks,
+ * so a kind added here is owned, let go of and kept off threads everywhere at once.
+ */
+export function isRef(t: EirType): boolean {
+    return t.k === 'string' || t.k === 'list' || t.k === 'obj' || t.k === 'set' || t.k === 'map';
+}
+
+/** The types a counted value of type `t` holds directly, and so may let go of: elements, keys, values, fields. */
+export function heldBy(t: EirType, structs: ReadonlyMap<string, StructDef>): readonly EirType[] {
+    switch (t.k) {
+        case 'list': return [t.elem];
+        case 'set': return [t.key];
+        case 'map': return [t.key, t.value];
+        case 'obj': return (structs.get(t.name)?.fields ?? []).map(([, f]) => f);
+        default: return [];
+    }
+}
+
 export function sameType(a: EirType, b: EirType): boolean {
     if (a.k !== b.k) return false;
     if ((a.k === 'struct' || a.k === 'obj') && (b.k === 'struct' || b.k === 'obj')) return a.name === b.name;

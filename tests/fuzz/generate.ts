@@ -511,10 +511,24 @@ class Generator {
     private collStmt(sc: Scope): string[] {
         const all = [...sc.sets, ...sc.maps];
         if (all.length === 0 || this.chance(0.15)) {
+            // A Map of objects, one put in and read out: the object read stays after its Map is let go of.
+            if (this.objects && this.chance(0.4)) {
+                const m = this.fresh('O');
+                const q = this.fresh('q');
+                const k = this.collKey(sc);
+                const lines = [`let ${m} = new Map<number, Pt>();`, `${m}.set(${k}, { x: ${this.expr(sc, 1)}, y: ${this.expr(sc, 1)}, on: ${this.cond(sc, 1)} });`,
+                    `const ${q} = ${m}.get(${k})!;`];
+                const end = this.pick(['repoint', 'delete', 'clear', 'keep']);
+                if (end === 'repoint') lines.push(`${m} = new Map<number, Pt>();`);
+                if (end === 'delete') lines.push(`${m}.delete(${k});`);
+                if (end === 'clear') lines.push(`${m}.clear();`);
+                sc.items.push(q);
+                return [...lines, ...(sc.writes.length > 0 ? [`${this.pick(sc.writes)} = ${q}.x + ${m}.size;`] : [])];
+            }
             const map = this.chance(0.45);
             const c = this.fresh(map ? 'M' : 'S');
             (map ? sc.maps : sc.sets).push(c);
-            return [`const ${c} = new ${map ? 'Map<number, number>' : 'Set<number>'}();`];
+            return [`let ${c} = new ${map ? 'Map<number, number>' : 'Set<number>'}();`];
         }
         const c = this.pick(all);
         const map = sc.maps.includes(c);
@@ -522,7 +536,7 @@ class Generator {
         const roll = this.r();
         if (roll < 0.4 && !walked) return [map ? `${c}.set(${this.collKey(sc)}, (${this.expr(sc, 1)}) | 0);` : `${c}.add(${this.collKey(sc)});`];
         if (roll < 0.6) return [`${c}.delete(${this.collKey(sc)});`];
-        if (roll < 0.65) return [`${c}.clear();`];
+        if (roll < 0.65) return [walked || this.chance(0.5) ? `${c}.clear();` : `${c} = new ${map ? 'Map<number, number>' : 'Set<number>'}();`];
         if (roll < 0.85 && sc.depth < 2) {
             // A walk over it: what the body deletes ahead is passed over; nothing adds to it while it is walked.
             const v = this.fresh('e');

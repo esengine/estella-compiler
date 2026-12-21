@@ -16,7 +16,7 @@
  *
  *          The analyses read this; the C is still emitted from the EIR.
  */
-import { STR_RECEIVER_OPS, type ArrayElem, type BinOp, type EirFn, type EirType, type Expr, type MathFn, type Place, type Stmt,
+import { isRef, STR_RECEIVER_OPS, type ArrayElem, type BinOp, type EirFn, type EirType, type Expr, type MathFn, type Place, type Stmt,
     type StrOp, type ListOp, type ObjOp, type CollOp } from './eir';
 
 export type ValueId = number;
@@ -331,10 +331,10 @@ class Builder {
         return v;
     }
 
-    /** `v` as local `id` takes it: a `hold` where the local holds a string, an array or an object. */
+    /** `v` as local `id` takes it: a `hold` where the local holds a counted value. */
     private held(id: number, v: ValueId): ValueId {
         const t = this.types.get(id);
-        return t && (t.k === 'string' || t.k === 'list' || t.k === 'obj') ? this.emit({ op: 'hold', local: id, args: [v] }, t) : v;
+        return t && isRef(t) ? this.emit({ op: 'hold', local: id, args: [v] }, t) : v;
     }
 
     /** Checks made in the expression being lowered, each a local's value from the end of it (see `settle`). */

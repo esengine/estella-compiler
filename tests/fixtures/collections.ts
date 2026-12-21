@@ -105,3 +105,33 @@ export function shared(n: number): number {
     m.delete(2);
     return out * 10 + m.size;
 }
+
+/** An object read from a Map outlives the Map its local let go of. */
+export function outlives(n: number): number {
+    let m = new Map<number, Hit>();
+    m.set(1, { at: n, w: 7 });
+    const h = m.get(1)!;
+    m = new Map<number, Hit>();
+    return h.w * 10 + m.size;
+}
+
+/** A key read in a walk outlives the Set it came from. */
+export function keptKey(s: string): string {
+    let seen = new Set<string>();
+    seen.add(`${s}!`);
+    let last = '';
+    for (const k of seen) last = k;
+    seen = new Set<string>();
+    return last;
+}
+
+/** A Map handed to another local, and the first let go of. */
+export function handed(n: number): number {
+    let a = new Map<string, Hit>();
+    a.set('x', { at: n, w: 3 });
+    const b = a;
+    a = new Map<string, Hit>();
+    const h = b.get('x')!;
+    b.delete('x');
+    return h.w + b.size * 10 + a.size;
+}
