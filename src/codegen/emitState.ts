@@ -23,6 +23,7 @@ import { C_TYPE, isInt, Reprs, type Held, type Repr as NumRepr } from '../reprs'
 import type { FnFacts, Region } from '../facts';
 import type { Range } from '../ranges';
 import type { AbiLayout } from '../abi';
+import type { Affine } from '../loops';
 import { STR_RECEIVER_OPS, BUF_THROWS, BUF_WRITES, COLL_WRITES, type ArrayElem, type BufOp, type CollOp, type EirType, type Expr, type ListOp, type Local, type Place, type Stmt, type StructDef } from '../eir';
 import { nothingYet, ARRAY_C, cName, cType, decl, MUTATES, refFns, zeroOf } from './ctypes';
 
@@ -61,6 +62,8 @@ export interface FastFrame {
     /** Set when `k` is the counter (an int64 local, or a parallel loop's own), which its step moves. */
     readonly own: boolean;
     readonly arrays: ReadonlySet<number>;
+    /** Each index the entry tested, as `a * v + c`. */
+    readonly at: ReadonlyMap<Expr, Affine>;
 }
 
 /** The facts a plan of locals is made from. */

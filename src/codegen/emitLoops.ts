@@ -5,7 +5,7 @@
  * @brief   Loops: a counted loop's fast copy, a region's speculated copy and its guarded writes, a loop run on
  *          several threads.
  */
-import { countedLoop } from '../loops';
+import { countedLoop, type CountedLoop, type Term } from '../loops';
 import { parallelLoop, type ParallelLoop } from '../parallel';
 import type { Region } from '../facts';
 import { GUARD_BOUND } from '../ranges';
@@ -138,13 +138,15 @@ export abstract class LoopEmitter extends RefEmitter {
         }
         const i = this.read({ p: 'local', id: loop.v }, F64);
         const bound = coerce(this.expr(loop.bound), loop.bound.type, F64);
-        const least = Math.min(...[...loop.uses.values()].map((u) => u.min));
-        const tests = [`es_isidx(${i})`];
-        if (least < 0) tests.push(`${i} - ${num(-least)} >= 0.0`);
-        for (const [id, u] of loop.uses) {
+        const tests = this.integerTests(loop) ?? [`es_isidx(${i})`];
+        for (const [id, u] of tests.length > 1 ? [] : loop.uses) {
             const a = cName(this.local(id));
-            const end = u.max === 0 ? `(${bound})` : `(${bound}) + ${num(u.max)}`;
-            tests.push(`${end} ${loop.op === '<' ? '<=' : '<'} (double)${a}_len`);
+            const sum = this.termTests(u.terms, tests);
+            if (u.min < 0 || sum) tests.push(u.a === 1 && !sum ? `${i} - ${num(-u.min)} >= 0.0` : `${u.a}.0 * ${i}${sum} + ${num(u.min)} >= 0.0`);
+            // The last pass's i is below the bound (`<`) or at most it, and whole: with a above 1 that is what is tested.
+            const last = loop.op === '<' ? `(ceil(${bound}) - 1.0)` : `floor(${bound})`;
+            tests.push(u.a === 1 && !sum ? `${u.max === 0 ? `(${bound})` : `(${bound}) + ${num(u.max)}`} ${loop.op === '<' ? '<=' : '<'} (double)${a}_len`
+                : `${u.a}.0 * ${last}${sum} + ${num(u.max)} < (double)${a}_len`);
         }
         // An int64 counter indexes as it is: one induction variable, which a
         // vectorising compiler follows; a double one gets a uint32_t beside it.
@@ -153,7 +155,7 @@ export abstract class LoopEmitter extends RefEmitter {
         this.line(indent, `if (${tests.join(' && ')}) {`);
         if (!own) this.line(indent + 1, `uint32_t ${k} = (uint32_t)${i};`);
         this.line(indent + 1, cond);
-        this.fast.push({ v: loop.v, k, own, arrays: new Set(loop.uses.keys()) });
+        this.fast.push({ v: loop.v, k, own, arrays: new Set(loop.uses.keys()), at: loop.at });
         this.stmts(s.body, indent + 2);
         this.fast.pop();
         this.line(indent + 1, '}');
@@ -162,6 +164,36 @@ export abstract class LoopEmitter extends RefEmitter {
         this.stmts(s.body, indent + 2);
         this.line(indent + 1, '}');
         this.line(indent, '}');
+    }
+
+    /**
+     * The entry tests in int64 where the counter, the bound and every term are held as integers: what a loop of a
+     * few passes, entered often, can afford. Each value is first held within 2^32, so no product overflows. Else null.
+     */
+    protected integerTests(loop: CountedLoop): string[] | null {
+        const wide = (x: string | null): string | null => (x === null ? null : `es_w64(${x})`);
+        const [k, b] = [this.intLocal(loop.v) ? wide(this.lname(loop.v)) : null, wide(this.intExpr(loop.bound))];
+        const uses = [...loop.uses];
+        const terms = new Map(uses.flatMap(([, u]) => u.terms).map((t) => [t.e, wide(this.intExpr(t.e))] as const));
+        if (!k || !b || [...terms.values()].some((t) => t === null)) return null;
+        const small = (x: string): string => `${x} >= -4294967296LL && ${x} <= 4294967296LL`;
+        const tests = [`${k} >= 0`, `${k} <= 4294967295LL`, small(b), ...[...terms.values()].map((t) => small(t!))];
+        const last = loop.op === '<' ? `(${b} - 1LL)` : `${b}`;
+        for (const [id, u] of uses) {
+            const sum = u.terms.map((t) => ` + ${t.k}LL * ${terms.get(t.e)!}`).join('');
+            if (u.min < 0 || sum) tests.push(`${u.a}LL * ${k}${sum} + ${u.min}LL >= 0`);
+            tests.push(`${u.a}LL * ${last}${sum} + ${u.max}LL < es_w64(${cName(this.local(id))}_len)`);
+        }
+        return tests;
+    }
+
+    /** Tests that each term is whole and within 2^32, pushed on `tests`; their sum as a double, ` + ...`, or ''. */
+    protected termTests(terms: readonly Term[], tests: string[]): string {
+        return terms.map((t) => {
+            const d = coerce(this.expr(t.e), t.e.type, F64);
+            tests.push(`es_guard_whole(${d})`, `${d} >= -4294967296.0`, `${d} <= 4294967296.0`);
+            return ` + ${t.k}.0 * ${d}`;
+        }).join('');
     }
 
     /**
@@ -247,9 +279,10 @@ export abstract class LoopEmitter extends RefEmitter {
         const ranges: string[] = [];
         if (counted) {
             // Every pass's lowest index is in the array too: a loop may start below 0 (for (i = -6; ...)).
-            const least = Math.min(...[...counted.uses.values()].map((u) => u.min));
-            if (counted.uses.size > 0) ranges.push(`${lo} + ${least}LL >= 0`);
-            for (const [id, u] of counted.uses) ranges.push(`${top} + ${u.max}LL <= (int64_t)${arrays(id)}_len`);
+            for (const [id, u] of counted.uses) {
+                const sum = this.termTests(u.terms, ranges);
+                ranges.push(`${u.a}.0 * (double)${lo}${sum} + ${num(u.min)} >= 0.0`, `${u.a}.0 * (double)(${top} - 1LL)${sum} + ${num(u.max)} < (double)${arrays(id)}_len`);
+            }
         }
         const min = par.nested ? 'ES_PARALLEL_MIN_NESTED' : 'ES_PARALLEL_MIN';
         const privates = [...par.privates].map((id) => this.lname(id));
@@ -263,7 +296,7 @@ export abstract class LoopEmitter extends RefEmitter {
         this.line(indent + 2, `for (int64_t ${i} = ${lo}; ${i} < ${top}; ${i}++) {`);
         this.line(indent + 3, `${v} = ${i};`);
         this.inParallel = true;
-        if (counted) this.fast.push({ v: par.v, k: i, own: true, arrays: new Set(counted.uses.keys()) });
+        if (counted) this.fast.push({ v: par.v, k: i, own: true, arrays: new Set(counted.uses.keys()), at: counted.at });
         this.stmts(s.body.slice(0, -1), indent + 3);
         if (counted) this.fast.pop();
         this.inParallel = false;

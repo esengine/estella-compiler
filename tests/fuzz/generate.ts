@@ -530,6 +530,7 @@ class Generator {
         }
         if (roll < 0.45) return [`${this.pick(sc.writes)}${this.pick(['++', '--'])};`];
         if (roll < 0.55 && sc.arrays.length > 0) {
+            if (sc.depth < 2 && this.chance(0.4)) return this.strided(sc);
             const a = this.pick(sc.arrays);
             return [`${a}[${this.index(sc)}] ${this.pick(['=', '=', '+=', '*='])} ${this.expr(sc, 0)};`];
         }
@@ -546,6 +547,24 @@ class Generator {
         if (roll < 0.75) return [`if (${this.cond(sc, 0)}) return ${this.answer(sc)};`];
         if (roll < 0.9 && sc.depth < 2 && sc.counters.length < 2) return this.loop(sc);
         return [`${this.pick(sc.writes)} = ${this.module ? this.known(sc, 0) : this.expr(sc, 0)};`];
+    }
+
+    /** A loop of a few passes over arrays by a step, from a place it does not change: whole or not, in the array or past it. */
+    private strided(sc: Scope): string[] {
+        this.hasLoop = true;
+        const m = this.fresh('m'), i = this.fresh('i'), o = this.fresh('o'), at = this.fresh('at');
+        const [a, b] = [this.pick(sc.arrays), this.pick(sc.arrays)];
+        const whole = (): string => this.pick(['0', '1', '2', '3', '-1']);
+        const from = this.pick([`((${this.expr(sc, 1)}) | 0) % 4`, `((${this.expr(sc, 1)}) & 3) * 2`, `${this.expr(sc, 1)}`, whole(), '0.5', '4294967296']);
+        const step = this.pick(['1', '2', '3', '4']);
+        const start = this.pick([`(${i} + ${at}) * ${step}`, `${i} * ${step} + ${at}`, `${at} * 2 + ${i} * ${step} - ${whole()}`, `${step} * ${i} - ${at}`, `${i} + ${at} - ${at}`, `${i} * ${step}`]);
+        const w = this.pick(sc.writes);
+        return [`const ${m} = Math.min(${this.chance(0.5) ? this.pick(['2', '3', '4', '2.5']) : this.expr(sc, 1)}, 6), ${at} = ${from};`,
+            `for (let ${i} = ${this.pick(['0', '0', '0', '1', '-2'])}; ${i} ${this.pick(['<', '<', '<='])} ${m}; ${i}++) {`,
+            `    const ${o} = ${start};`,
+            `    ${a}[${o} + ${whole()}] = ${this.known({ ...sc, reads: [...sc.reads, i] }, 1)};`,
+            ...(this.chance(0.5) ? [`    ${a}[${o}] = ${i};`] : []),
+            `    ${w} += (${b}[${this.pick([o, `${o} + 1`, `${i} * ${step} + ${whole()}`, `(${at} + ${i}) * ${step} + 1`])}] ?? 0.5);`, '}'];
     }
 
     private answer(sc: Scope): string {

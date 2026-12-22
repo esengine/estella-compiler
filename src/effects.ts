@@ -9,7 +9,7 @@
  *          only when every call in it does neither (no thread may write what another reads, or leave by a
  *          throw). Each function's own effects, then its callers', to a fixpoint: calls may go around a cycle.
  */
-import { BUF_THROWS, BUF_WRITES, COLL_WRITES, partsOf, STR_RECEIVER_OPS, type EirFn, type Expr, type Stmt } from './eir';
+import { bodiesOf, BUF_THROWS, BUF_WRITES, COLL_WRITES, exprsOf, partsOf, STR_RECEIVER_OPS, type EirFn, type Expr, type Place, type Stmt } from './eir';
 
 /** The functions of a module that may write memory a caller sees, that may throw, and that do neither. */
 export interface Effects {
@@ -118,4 +118,54 @@ function walkExpr(e: Expr, visit: (x: Expr) => void): void {
         case 'call': case 'strop': case 'lop': case 'cop': case 'oop': e.args.forEach(visit); break;
         default: break;
     }
+}
+
+/** Of each operation on a typed array, the arguments it only reads: the array and, for `setAll`, its source. */
+const BUF_READS: Readonly<Record<string, readonly number[]>> = { get: [0], length: [0], copy: [0], slice: [0], same: [0, 1], setAll: [1] };
+
+/**
+ * The parameters of each function that hold an array it never writes, nor lets anything else write: each use of
+ * one reads an element or the length, compares it, returns it, or hands it to a parameter of the same kind. What a
+ * wrapper copied in need not be copied back. Any other use, an alias in a local, a field or a closure among them,
+ * takes the parameter out.
+ */
+export function readOnlyParams(fns: ReadonlyMap<string, EirFn>): Map<string, Set<number>> {
+    // While callees are asked, one that returns its parameter does not count: its caller may write what it is given back.
+    const ro = new Map([...fns].map(([n, f]) => [n, new Set(f.params.flatMap((p, i) => (p.type.k === 'array' || p.type.k === 'buf' ? [i] : [])))]));
+    for (let shrank = true; shrank;) {
+        shrank = false;
+        for (const [n, f] of fns) {
+            for (const i of [...ro.get(n)!]) {
+                if (readsOnly(f, f.params[i]!.id, ro, false)) continue;
+                ro.get(n)!.delete(i);
+                shrank = true;
+            }
+        }
+    }
+    return new Map([...fns].map(([n, f]) => [n, new Set(f.params.flatMap((p, i) => ((p.type.k === 'array' || p.type.k === 'buf') && readsOnly(f, p.id, ro, true) ? [i] : [])))]));
+}
+
+function readsOnly(f: EirFn, id: number, ro: ReadonlyMap<string, ReadonlySet<number>>, returned: boolean): boolean {
+    const mine = (p: Place): boolean => (p.p === 'local' ? p.id === id : mine(p.base));
+    /** Whether `e` uses the array only as said, `allowed` where `e` itself may be it. */
+    const expr = (e: Expr, allowed: boolean): boolean => {
+        if (e.e === 'read') return !mine(e.place) || allowed;
+        if (e.e === 'as' || e.e === 'view') return expr(e.v, allowed);
+        const parts = partsOf(e);
+        const may = (k: number): boolean => {
+            if (e.e === 'isnil' || e.e === 'nileq') return true;
+            if (e.e === 'bop') return BUF_READS[e.op]?.includes(k) ?? false;
+            if (e.e === 'call') return e.target.k === 'fn' && (ro.get(e.target.name)?.has(k) ?? false);
+            return false;
+        };
+        return parts.every((x, k) => expr(x, may(k)));
+    };
+    const list = (stmts: readonly Stmt[]): boolean => stmts.every((s) => {
+        if (s.s === 'store' && mine(s.arr)) return false;
+        if (s.s === 'assign' && mine(s.target)) return false;
+        if (s.s === 'random' || s.s === 'emit' || s.s === 'rowLoop') return false;
+        const ok = s.s === 'return' && s.value ? expr(s.value, returned) : exprsOf(s).every((e) => expr(e, false));
+        return ok && bodiesOf(s).every(list);
+    });
+    return list(f.body);
 }

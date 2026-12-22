@@ -39,6 +39,9 @@ describe('what is made faster', () => {
         expect(fast('flipped')).not.toMatch(/double est/);
         expect(fast('boxed')).toMatch(/int64_t row_\d+_s/);
         expect(fast('boxed')).not.toMatch(/double est/);
+        // A step and a row's start in the index: tested once, before the inner loop, then no more.
+        expect(body('fits')).toMatch(/\[\(2LL \* \w+ \+ 2LL \* \(int64_t\)|\(2LL \* \w+ \+ 2LL/);
+        expect(body('rowsOf')).toMatch(/3LL \* \w+ \+ 1LL/);
         for (const small of ['step', 'mix', 'sign']) expect(c).not.toContain(`es_fn_${small}(`);
         expect(body('deeper')).toContain('es_fn_deep(');
     });

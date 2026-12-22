@@ -25,6 +25,7 @@ import { betterInJs, HOST_ERROR, isHostType } from './host';
 import { inHostMemory } from './codegen/hostC';
 import { withNil, collKind, heldBy, nativeElem, CTOR_OF, KIND, STATE, type EirFn, type EirType, type StructDef } from './eir';
 import { lowerModule, type ModuleLowering } from './frontend';
+import { readOnlyParams } from './effects';
 import { HOLE_HI, HOLE_LO } from './runtime';
 
 export type BuildTarget = 'c' | 'wasm';
@@ -180,7 +181,7 @@ function writeJs(files: readonly string[], out: string, written: string[]): stri
 /** Whether `t` is an array of boxed elements. */
 const anyList = (t: EirType): boolean => t.k === 'list' && !nativeElem(t.elem);
 
-function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean, throwsValues: boolean, stateful: ReadonlySet<string>, hosts: readonly EirFn[]): string {
+function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean, throwsValues: boolean, stateful: ReadonlySet<string>, hosts: readonly EirFn[], readOnly: ReadonlyMap<string, ReadonlySet<number>>): string {
     const boxed = [...structs.values()].filter((d) => d.boxed);
     const isHost = (t: EirType): boolean => isHostType(withNil(t, 0));
     const shapeOf = (t: EirType): string | null => {
@@ -250,7 +251,8 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
         for (const o of objs) lines.push(`    const m${o.i} = __estella_obj_in(p${o.i}, ${o.shape}, holding);`);
         for (const o of olists) lines.push(`    const m${o.i} = __estella_olist_in(p${o.i}, ${o.shape}, holding);`);
         for (const i of things) lines.push(`    const m${i} = __estella_thing_in(p${i});`);
-        for (const b of bufs) lines.push(`    const m${b.i} = __estella_buf_in(p${b.i}, holding);`);
+        const only = (i: number): boolean => readOnly.get(f.name)?.has(i) ?? false;
+        for (const b of bufs) lines.push(`    const m${b.i} = __estella_buf_in(p${b.i}, holding${only(b.i) ? ', true' : ''});`);
         for (const i of slists) lines.push(`    const m${i} = __estella_slist_in(p${i}, holding);`);
         f.params.forEach((p, i) => { if (anyList(p.type)) lines.push(`    const m${i} = __estella_alist_in(p${i}, ${JSON.stringify(fieldKind(p.type))}, holding);`); });
         f.params.forEach((p, i) => { if (p.type.k === 'map' || p.type.k === 'set') lines.push(`    const m${i} = __estella_table_in(p${i}, ${JSON.stringify(fieldKind(p.type))}, holding);`); });
@@ -277,7 +279,7 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
             lines.push(...body.map((l) => `    ${l}`));
         } else {
             lines.push('    try {', ...body.map((l) => `        ${l}`), '    } finally {');
-            for (const a of arrays) lines.push(`        __estella_leave(p${a.i}, m${a.i});`);
+            for (const a of arrays) lines.push(only(a.i) ? `        __estella_wasm.free(m${a.i});` : `        __estella_leave(p${a.i}, m${a.i});`);
             for (const i of texts) lines.push(`        __estella_wasm.es_str_drop(m${i});`);
             for (const i of things) lines.push(`        __estella_wasm.es_obj_drop(m${i});`);
             if (!holding && (lists.length > 0 || f.ret.k === 'list')) lines.push('        __estella_lists_back(held);');
@@ -828,10 +830,13 @@ function __estella_apart(held, apart) {
     return all.size + apart.length > 1 && __estella_shared(...all, ...apart);
 }
 
-function __estella_buf_in(a, held) {
+function __estella_buf_in(a, held, read) {
     if (a === undefined || a === null) return __estella_nil_at(a);
     const known = held.bufs.get(a);
+    // Held once to be written, it is copied back, however else it is held.
+    if (!read) held.read.delete(a);
     if (known !== undefined) return known;
+    if (read) held.read.add(a);
     const at = __estella_wasm.es_buf_make(__estella_buf_kinds.findIndex((k) => a instanceof globalThis[k]), a.length) >>> 0;
     if (!at) throw new Error('${name}: no memory for a typed array');
     held.bufs.set(a, at);
@@ -857,8 +862,8 @@ function __estella_buf_of(at, held, kind) {
         const whole = __estella_buf_of(owner, held, kind);
         a = new T(whole.buffer, whole.byteOffset + ((__estella_wasm.es_buf_data(at) >>> 0) - (__estella_wasm.es_buf_data(owner) >>> 0)), n);
     } else {
-        a = new T(n);
-        __estella_buf_into(a, at);
+        // One copy, where a new array and a set would write it twice.
+        a = new T(__estella_wasm.memory.buffer.slice(__estella_wasm.es_buf_data(at) >>> 0, (__estella_wasm.es_buf_data(at) >>> 0) + n * T.BYTES_PER_ELEMENT));
     }
     held.byAt.set(at, a);
     return a;
@@ -950,7 +955,7 @@ function __estella_text_list(a) {
 
 /** What a call holds, each JS object and array once, both ways round, and what it must let go of. */
 function __estella_holding() {
-    return { objects: new Map(), bufs: new Map(), shapes: new Map(), nlists: new Map(), olists: new Map(), slists: new Map(), listShapes: new Map(), byAt: new Map(), made: [], owned: [], texts: [], tables: new Map(), tablesMade: [], alists: new Map(), alistsMade: [] };
+    return { objects: new Map(), bufs: new Map(), read: new Set(), shapes: new Map(), nlists: new Map(), olists: new Map(), slists: new Map(), listShapes: new Map(), byAt: new Map(), made: [], owned: [], texts: [], tables: new Map(), tablesMade: [], alists: new Map(), alistsMade: [] };
 }
 
 /** A JS array of strings into wasm memory, once however often it is held. */
@@ -1142,7 +1147,7 @@ function __estella_objects_back(held) {
     for (const [o, { at, k }] of held.tables) __estella_table_into(o, at, k, held);
     for (const [a, { at, k }] of held.alists) __estella_alist_into(a, at, k, held);
     for (const [a, at] of held.nlists) __estella_list_into(a, at);
-    for (const [a, at] of held.bufs) __estella_buf_into(a, at);
+    for (const [a, at] of held.bufs) if (!held.read.has(a)) __estella_buf_into(a, at);
     for (const [a, at] of held.olists) __estella_olist_into(a, at, held.listShapes.get(a), held);
     for (const [a, at] of held.slists) __estella_slist_into(a, at);
     for (const at of held.nlists.values()) __estella_wasm.es_list_drop(at);
@@ -1274,7 +1279,7 @@ export function build(options: BuildOptions): BuildReport {
     written.push(wasmFile);
     const entry = writeJs(files, out, written);
     write(`${name}.js`, wrapper(name, entry, wasmFns, lowered.structs, c.decls.includes('es_take_thrown'), c.decls.includes('es_thrown_take'),
-        new Set(wasmFns.filter((f) => lowered.variables.some((v) => v.changes && v.reach.has(f.name))).map((f) => f.name)), c.hosts));
+        new Set(wasmFns.filter((f) => lowered.variables.some((v) => v.changes && v.reach.has(f.name))).map((f) => f.name)), c.hosts, readOnlyParams(lowered.fns)));
     write(`${name}.d.ts`, `// GENERATED by @estella/compiler — do not edit.\nexport * from '${entry}';\n`);
     return { name, target: 'wasm', compiled: wasmFns.map((f) => f.name), kept, written };
 }

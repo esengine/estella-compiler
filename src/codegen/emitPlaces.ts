@@ -5,7 +5,6 @@
  * @brief   Numbers and places: an expression in a representation, a field or an array element, operands in
  *          JS's order, a call to a module function.
  */
-import { offsetOf } from '../loops';
 import { C_TYPE, wholeConst, type Repr as NumRepr } from '../reprs';
 import type { FieldOffsets, Leaf } from '../abi';
 import { num } from '../runtime';
@@ -200,12 +199,21 @@ export abstract class PlaceEmitter extends EmitterState {
         for (let f = this.fast.length - 1; f >= 0; f--) {
             const frame = this.fast[f]!;
             if (!frame.arrays.has(arr.id)) continue;
-            const c = offsetOf(index, frame.v);
-            if (c === null) continue;
-            if (frame.own) return c === 0 ? frame.k : `(${frame.k} + ${c}LL)`;
-            return c === 0 ? frame.k : c > 0 ? `(${frame.k} + ${c}u)` : `(${frame.k} - ${-c}u)`;
+            const form = frame.at.get(index);
+            if (!form) continue;
+            const { a, c, terms } = form;
+            // Within the array, so below 2^32: in uint32_t arithmetic a product that wraps comes back by the sum.
+            const [k, unit] = [a === 1 ? frame.k : frame.own ? `${a}LL * ${frame.k}` : `${a}u * ${frame.k}`, frame.own ? 'LL' : 'u'];
+            // Each term the entry checked whole and within 2^32.
+            const rest = terms.map((t) => ` + ${t.k}${unit} * (${frame.own ? 'int64_t' : 'uint32_t'})${this.termC(t.e)}`).join('');
+            return c === 0 && !rest ? (a === 1 ? k : `(${k})`) : c >= 0 || frame.own ? `(${k}${rest} + ${c}${unit})` : `(${k}${rest} - ${-c}${unit})`;
         }
         return null;
+    }
+
+    /** A term of a counted loop's index, which the loop does not change: as an integer where it is held as one. */
+    protected termC(e: Expr): string {
+        return this.intExpr(e) ?? `(int64_t)${coerce(this.expr(e), e.type, F64)}`;
     }
 
     /** `{ .x = 1.0, .pos = { ... } }` — the fields in the shape's order, nested literals as braces. */

@@ -435,3 +435,37 @@ it.skipIf(!findEmcc())('turns numbers into integers in wasm as JavaScript does, 
         expect([m.least!(a, b), m.most!(a, b)], `${a} ${b}`).toEqual([Math.min(a, b), Math.max(a, b)]);
     }
 }, 120_000);
+
+it.skipIf(!findEmcc())('copies back a typed array wherever it may have been written, and only there', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'estella-wasm-back-'));
+    const file = join(dir, 'back.ts');
+    writeFileSync(file, `
+interface Held { xs: Float32Array }
+function same(xs: Float32Array): Float32Array { return xs; }
+function put(xs: Float32Array, v: number): void { xs[1] = v; }
+export function reads(xs: Float32Array): number { let s = 0; for (let i = 0; i < xs.length; i++) s += xs[i]!; return s; }
+export function gives(xs: Float32Array): Float32Array { return xs; }
+export function writes(xs: Float32Array): void { xs[0] = 7; }
+export function through(xs: Float32Array): void { put(xs, 8); }
+export function returned(xs: Float32Array): void { const ys = same(xs); ys[2] = 9; }
+export function aliased(xs: Float32Array): void { const ys = xs; ys[0] = 3; }
+export function viewed(xs: Float32Array): void { const ys = xs.subarray(1); ys[0] = 4; }
+export function twice(h: Held, xs: Float32Array): number { h.xs[0] = 5; return xs[0]!; }
+export function other(xs: Float32Array, h: Held): number { h.xs[0] = 6; return xs[0]!; }
+`);
+    const report = build({ files: [file], out: join(dir, 'out'), target: 'wasm', all: true });
+    expect(report.kept).toEqual([]);
+    const js = readFileSync(join(dir, 'out', `${report.name}.js`), 'utf8');
+    const text = (name: string): string => { const at = js.indexOf(`export function ${name}(`); return js.slice(at, js.indexOf('\n}\n', at)); };
+    expect(text('reads')).not.toContain('__estella_leave');
+    const m = await import(pathToFileURL(join(dir, 'out', `${report.name}.js`)).href) as Record<string, (...x: unknown[]) => unknown>;
+    const made = (): Float32Array => Float32Array.of(1, 2, 3);
+    const after = (name: string): number[] => { const xs = made(); m[name]!(xs); return [...xs]; };
+    expect(m.reads!(made())).toBe(6);
+    const one = made();
+    expect(m.gives!(one)).toBe(one);
+    expect(['reads', 'writes', 'through', 'returned', 'aliased', 'viewed'].map(after)).toEqual([[1, 2, 3], [7, 2, 3], [1, 8, 3], [1, 2, 9], [3, 2, 3], [1, 4, 3]]);
+    // One array handed over two ways, one of which writes it.
+    const [a, b] = [made(), made()];
+    expect([m.twice!({ xs: a }, a), a[0], m.other!(b, { xs: b }), b[0]]).toEqual([5, 5, 6, 6]);
+}, 120_000);

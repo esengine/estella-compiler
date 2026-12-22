@@ -15,7 +15,8 @@ npx estella-compile kernels.ts --out native --target c       # C and a header
 The wasm target writes `kernels.wasm` beside `kernels.js` and `kernels.d.ts`.
 Import the wrapper as you imported `kernels.ts`: it has the same exports and
 types. Each function the compiler covers runs as wasm, its typed arrays copied
-into wasm memory and back, so what it writes is in your arrays, and its
+into wasm memory, and back where it may have written one, so what it writes is
+in your arrays, and its
 strings copied in and out by code unit, and its `number[]` arrays copied in
 and back out into your own arrays (length, holes and keys that are not
 indices included; an array passed twice is one copy, and one handed back is
@@ -308,7 +309,9 @@ without changing a result (`src/loops.ts`):
 
 - a counted loop (`for (i = a; i < X; i++)`, `X` unchanged in it) tests once at
   entry that every `arr[i + c]` is inside its array, and runs a copy whose
-  accesses skip their own test, indexed by a `uint32_t`;
+  accesses skip their own test, indexed by a `uint32_t`. So with a step and with
+  what the loop does not change, `arr[(row + i) * 4 + c]`, also through a `const`
+  of the body: the entry tests that each such part is whole and within 2^32;
 - a local that only carries an element between arrays of one type is held as
   that element's C type (`reprs.ts`).
 
@@ -333,7 +336,7 @@ interpreter and C emitter.
 | `reprs.ts` | representation inference: whether each number is computed as an int32, a uint32, an int64 or a double, and how each local is held; the emitter converts only at the edges |
 | `codegen/` | `emitModuleC` (language, `functions.ts`) and `emitC` (ECS, `systems.ts`) share one emitter and one runtime. The emitter is layered, each layer a class over the one before: `emitState.ts` (lines, locals, temps, throws), `emitPlaces.ts` (numbers, fields, array elements, operand order, calls), `emitRefs.ts` (strings, arrays, objects, borrowed or owned), `emitLoops.ts` (fast copies, speculated regions, parallel loops), `emitFn.ts` (expressions, statements, a module function), `emitSystem.ts` (row loops, commands, events); `ctypes.ts` names EIR types in C, `walk.ts` asks questions of statements |
 | `ownership.ts` | which locals of strings, arrays and objects borrow what they hold (no count): ones that take only what something else holds, live across nothing that could let go of it (liveness over the SSA, by type) |
-| `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask |
+| `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask; and which array parameters are only read, which the wrapper does not copy back |
 | `lib/text.ts`, `lib.ts` | methods of strings and arrays written in the language, kept lowered in `src/lib.generated.ts`: `ESTELLA_LIB_WRITE=1` with `tests/lib.test.ts` writes it again |
 | `runtime/*.h`, `runtime.ts` | the runtime the emitted C runs on (Math, strings, arrays, objects), as C files; `runtime.ts` puts the parts a module needs together, from the copy `node tools/embed-runtime.mjs` writes into `src/runtime.generated.ts` |
 | `engine.ts`, `abi.ts`, `builtins.ts`, `moduleState.ts` | ECS dialect only |
