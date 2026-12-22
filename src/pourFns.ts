@@ -12,6 +12,8 @@ import { BOOL, F64, heldElem, VOID, type EirFn, type EirType, type Expr, type Lo
 
 /** Which part of each entry is taken: a list's and a Set's elements are their `keys`. */
 export type Taken = 'keys' | 'values' | 'entries';
+/** What a `for…of` takes in turn: those, an array's places, or its elements each with its place. */
+export type Walked = Taken | 'places' | 'placed';
 
 const STRING: EirType = { k: 'string' };
 

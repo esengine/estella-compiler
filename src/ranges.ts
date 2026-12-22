@@ -435,6 +435,7 @@ export function analyzeRanges(
                 // uint32_t a C string's length is, or a code unit, NaN outside the string.
                 if (i.fn === 'length') return interval(0, 4294967295, { bounds: [{ arr: sameString(f, i.args[0]!), off: 0 }] });
                 if (i.fn === 'indexOf' || i.fn === 'lastIndexOf') return interval(-1, 4294967295);
+                if (i.fn === 'toNumber' || i.fn === 'parseFloat' || i.fn === 'parseInt') return TOP;
                 if (i.fn === 'charCodeAt') return interval(0, 65535, { nan: !insideArray(a[1]!, sameString(f, i.args[0]!)) });
                 if (i.fn === 'at') return { ...NONE, undef: !insideArray(a[1]!, sameString(f, i.args[0]!)) };
                 return NONE;
@@ -667,18 +668,14 @@ export function sameString(f: SsaFn, id: ValueId): ValueId {
 /**
  * The first `a + b` (StrOp 'plus') JS might add as numbers, or null: JS joins only when a side is a
  * string when it runs, and a string here may be undefined (an array's element that was not there).
- * A side made from a number or a boolean is no string; a side that is a string and cannot be undefined
+ * A side made one here, of a number or a boolean, is no string; a side that is a string and cannot be undefined
  * makes it a join.
  */
 export function undefinedPlus(f: SsaFn, r: Ranges): ValueId | null {
     for (let id = 0; id < f.values.length; id++) {
         const inst = f.values[id]!;
         if (inst.op !== 'strop' || inst.fn !== 'plus' || !r.reachable.has(inst.block)) continue;
-        const string = (a: ValueId): boolean => {
-            const v = f.values[a]!;
-            return !(v.op === 'strop' && (v.fn === 'fromNumber' || v.fn === 'fromBool')) && !r.of(a).undef;
-        };
-        if (!inst.args.some((a, k) => k !== inst.made && string(a))) return id;
+        if (!inst.args.some((a, k) => k !== inst.made && !r.of(a).undef)) return id;
     }
     return null;
 }
@@ -771,7 +768,7 @@ export function undefinedText(f: SsaFn, r: Ranges): ValueId | null {
         const inst = f.values[id]!;
         if (inst.op !== 'strop' || !r.reachable.has(inst.block)) continue;
         const end = inst.fn === 'slice' || inst.fn === 'substring' || inst.fn === 'endsWith' ? inst.args[2] : undefined;
-        const shown = inst.fn === 'fromNumber' || inst.fn === 'fromBool' ? inst.args[0] : undefined;
+        const shown = inst.fn === 'fromNumber' || inst.fn === 'fromBool' || inst.fn === 'toFixed' || inst.fn === 'toRadix' ? inst.args[0] : undefined;
         if ((end !== undefined && gone(r.of(end))) || (shown !== undefined && gone(r.of(shown)))) return id;
     }
     return null;

@@ -1358,7 +1358,7 @@ export function build(options: BuildOptions): BuildReport {
         writeFileSync(join(out, file), text);
         written.push(join(out, file));
     };
-    const lowered = lowerModule(files, { jsMath: options.target === 'wasm' });
+    const lowered = lowerModule(files, { besideJs: options.target === 'wasm' });
     const kept = [...lowered.refused];
 
     if (options.target === 'c') {

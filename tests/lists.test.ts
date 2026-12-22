@@ -51,11 +51,11 @@ export function fine(xs: number[], k: number): number { xs[k | 0] = 1; xs.length
 `);
         const l = lowerModule([file]);
         const why = Object.fromEntries(l.diagnostics.map((d) => [d.message.split(':')[0], d.message]));
-        expect(Object.keys(why).sort()).toEqual(['badLength', 'nanKey', 'sliceToHole']);
+        expect(Object.keys(why).sort()).toEqual(['nanKey', 'sliceToHole']);
         // An element that is not there, stored or looked for among numbers, throws.
         expect([...l.guarded].sort()).toEqual(['looksForHole', 'storesHole']);
         expect(why.nanKey).toMatch(/key that may be NaN/);
-        expect(why.badLength).toMatch(/JS throws/);
-        expect(l.exports).toContain('fine');
+        // A length that is none throws, as in JS.
+        expect(l.exports).toEqual(['storesHole', 'looksForHole', 'badLength', 'fine']);
     });
 });

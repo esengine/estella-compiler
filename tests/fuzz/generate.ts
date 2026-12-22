@@ -87,6 +87,14 @@ class Coded extends Error { constructor(readonly code: number, m?: string) { sup
 function caughtCode(n: number): number { try { if (n > 0) throw new Coded(n > 9 ? 9 : 3, 'c'); if (n < -50) throw new RangeError('low'); return 0; } catch (e) { return e instanceof Coded ? e.code + e.message.length : e instanceof RangeError ? 100 : -1; } }
 class Keep { all: unknown[] = []; by: Record<string, unknown> = {}; put(v: unknown): this { this.by['k' + this.all.length] = v; this.all.push(v); return this; } total(): number { let t = 0; for (const v of this.all) t += gauge(v); for (const k in this.by) t += this.by[k] === this.all[0] ? 1 : 0; return t; } }
 function gauge(v: unknown): number { if (typeof v === 'number') return v > -1e6 && v < 1e6 ? v : 1; if (typeof v === 'string') return v.length; if (v === null || v === undefined) return v === null ? 2 : 3; if (typeof v === 'boolean') return v ? 4 : 5; if (typeof v === 'function') return 6; if (v instanceof Keep) return v.all.length + 10; return Array.isArray(v) ? 7 : 8; }
+enum Tone { Low, Mid = 4, High = Mid * 2 }
+enum Word { A = 'a', B = 'bb' }
+interface Opts { readonly k?: number; readonly s?: string; readonly p?: Pt }
+function opted(n: number, o: Opts = {}): number { return n * (o.k ?? 2) + (o.s?.length ?? 1) + (o.p ? o.p.x : 0); }
+interface Runner { readonly n: number; run(x: number): number; end?(): void }
+function ran(r: Runner, x: number): number { const y = r.run(x) + r.n; r.end?.(); return y; }
+const TONES: Record<Tone, number> = { [Tone.Low]: 0.5, [Tone.Mid]: 7, [Tone.High]: -3 };
+function toned(t: Tone): number { let v: number; switch (t) { case Tone.Low: v = 1; break; case Tone.Mid: v = t; break; case Tone.High: v = -t; break; } return v; }
 function safe<T>(f: () => T, d: T): T { try { return f(); } catch { return d; } }
 function mixText(m: Mix): string { switch (typeof m) { case 'number': case 'string': return ('' + m).slice(0, 20); case 'boolean': return m ? 'T' : 'F'; default: return typeof m; } }`;
 
@@ -327,6 +335,7 @@ class Generator {
 
     /** A string expression. */
     text(sc: Scope, depth: number): string {
+        if (this.forms && depth < 3 && this.chance(0.25)) return this.formText(sc, depth);
         const roll = this.r();
         if (sc.words.length > 0 && roll < 0.12) return `${this.pick(sc.words)}[${this.index(sc)}]!`;
         if (depth >= 3 || roll < 0.3) return sc.texts.length > 0 && this.chance(0.6) ? this.pick(sc.texts) : this.lit();
@@ -396,7 +405,9 @@ class Generator {
      */
     constructor(private readonly r: () => number, private readonly collections = false, private readonly nothing = false,
         /** What the program's module variables are named after, or null where it has none and uses no class. */
-        private readonly module: string | null = null, private readonly several = false, private readonly keyed = false, private readonly deep = false, private readonly risky = false) {
+        private readonly module: string | null = null, private readonly several = false, private readonly keyed = false, private readonly deep = false, private readonly risky = false,
+        /** Whether it writes the forms of tests/fixtures/forms.ts. */
+        private readonly forms = false) {
         this.strings = r() < 0.5;
         this.arrays = r() < 0.4;
         this.objects = r() < 0.35;
@@ -447,6 +458,7 @@ class Generator {
         if (this.keyed && this.chance(0.2)) return this.tableNumber(sc, depth);
         if (this.deep && this.chance(0.2)) return this.deepNumber(sc, depth);
         if (this.risky && this.chance(0.12)) return this.genericNumber(sc, depth);
+        if (this.forms && this.chance(0.2)) return this.formNumber(sc, depth);
         if (this.module && depth < 3 && this.chance(0.1)) return this.viaFunction(sc, depth);
         if (this.module && this.chance(0.15)) return this.stateNumber(sc, depth);
         if (this.nothing && this.chance(0.2)) return this.nilNumber(sc, depth);
@@ -524,6 +536,7 @@ class Generator {
         if (this.keyed && this.chance(0.3)) return this.tableStmt(sc);
         if (this.deep && this.chance(0.3)) return this.deepStmt(sc);
         if (this.risky && this.chance(0.25)) return this.riskyStmt(sc);
+        if (this.forms && this.chance(0.3)) return this.formStmt(sc);
         if (this.module && this.chance(0.2)) return this.functionStmt(sc);
         if (this.module && this.chance(0.3)) return this.stateStmt(sc);
         if (this.nothing && this.chance(0.3)) return this.nilStmt(sc);
@@ -613,6 +626,69 @@ class Generator {
         if (w && pt) out.push(`${w} += (${k} as Pt).x;`, `(${k} as Pt).y = ${this.known(sc, 1)};`);
         if (this.chance(0.4)) out.push(`if (${this.pick([`${k} instanceof Keep`, `Array.isArray(${k})`, `${k} === null`, `typeof ${k} === 'object'`, `!${k}`])}) {`, ...this.block(inner, 1).map((l) => `    ${l}`), '}');
         return out;
+    }
+
+    /** A number read out of a text or written as it, an enum's member, an object made where it is handed over, a spread. */
+    private formNumber(sc: Scope, depth: number): string {
+        const text = (): string => (this.chance(0.4) ? this.pick([`'12'`, `' 0x1f '`, `'-7.25e2'`, `'1e400'`, `'.5px'`, `'Infinity'`, `''`]) : this.text(sc, depth + 1));
+        const list = (): string => (sc.lists.length > 0 && this.chance(0.6) ? this.pick(sc.lists) : `[${this.expr(sc, depth + 1)}, ${this.known(sc, depth + 1)}]`);
+        const tone = (): string => this.pick(['Tone.Low', 'Tone.Mid', `(${this.cond(sc, 2)} ? Tone.High : Tone.Low)`]);
+        switch (this.pick(['read', 'read', 'read', 'base', 'extreme', 'enum', 'options', 'options', 'written', 'point', 'array', 'runner'])) {
+            case 'read': return this.pick([`Number(${text()})`, `(+${text()})`, `parseFloat(${text()})`, `Number(${this.cond(sc, 2)})`, `Number(${this.expr(sc, depth + 1)})`]);
+            case 'base': return this.chance(0.3) ? `parseInt(${text()})` : `parseInt(${text()}, ${this.pick(['10', '16', '2', '36', '7', '1', this.known(sc, 2)])})`;
+            case 'extreme': return `Math.${this.pick(['max', 'min'])}(${this.pick([`...${list()}`, `${this.known(sc, 2)}, ...${list()}`, `...${list()}, ...${list()}, 3`])})`;
+            case 'enum': return this.pick([tone(), `TONES[${tone()}]`, `({ [Word.A]: ${this.known(sc, 2)}, [Word.B]: 2 } as Record<Word, number>)[${this.cond(sc, 2)} ? Word.A : Word.B]`, `toned(${tone()})`, `(${tone()} === Tone.High ? 1 : Word.B.length)`]);
+            case 'options': return `opted(${this.known(sc, 2)}${this.pick(['', ', {}', `, { k: ${this.known(sc, 2)} }`, `, { s: ${this.lit()}, p: { x: ${this.known(sc, 2)}, y: 1, on: true } }`, `, ${this.cond(sc, 2)} ? { s: 'opt' } : {}`])})`;
+            case 'written': return `${this.formText(sc, depth + 1)}.length`;
+            case 'point': return `(${this.lit()}.codePointAt(${this.small(sc)}) ?? ${this.known(sc, 2)})`;
+            case 'array': return `new Array<number>(${this.small(sc)}).${this.pick(['length', `fill(${this.known(sc, 2)}).length`, `fill(${this.known(sc, 2)})[1]!`])}`;
+            default: return `ran({ n: ${this.known(sc, 2)}, run(x) { return x * ${this.known(sc, 2)}; } }, ${this.known(sc, 2)})`;
+        }
+    }
+
+    /** A text of those. */
+    private formText(sc: Scope, depth: number): string {
+        const x = this.known(sc, depth);
+        return this.pick([`${x}.toFixed(${this.pick(['', '0', '1', '2', '7', this.small(sc)])})`, `${x}.toString()`, `${x}.toString(${this.pick(['16', '2', '36', '3', '10'])})`, `(${this.cond(sc, 2)}).toString()`,
+            'Word.B', `(${this.cond(sc, 2)} ? Word.A : 'c')`, `String.fromCodePoint((${x} & 0xffff) + ${this.pick(['0', '0x10000'])})`]);
+    }
+
+    /** A `let` given its value later, a walk of an array written there, of a text or of entries(), an array of so many places. */
+    private formStmt(sc: Scope): string[] {
+        const indent = (lines: readonly string[]): string[] => lines.map((l) => `    ${l}`);
+        const inner: Scope = { ...sc, depth: sc.depth + 1 };
+        if (sc.writes.length === 0 || sc.depth >= 2 || this.chance(0.4)) {
+            if (this.chance(0.3) && this.arrays) {
+                const l = this.fresh('l');
+                const line = `const ${l}: number[] = new Array(${this.small(sc)})${this.chance(0.7) ? `.fill(${this.known(sc, 1)})` : ''};`;
+                sc.lists.push(l);
+                return [line];
+            }
+            const v = this.fresh('v'), p = this.fresh('p');
+            const point = (): string => `{ x: ${this.known(sc, 2)}, y: ${this.known(sc, 2)}, on: ${this.cond(sc, 2)} }`;
+            const out = [`let ${v}: number, ${p}: Pt;`, `if (${this.cond(sc, 1)}) {`, ...(sc.depth < 2 ? indent(this.block({ ...inner, loop: null }, 1)) : []), `    ${v} = ${this.known(sc, 1)};`, `    ${p} = ${point()};`,
+                `} else { ${v} = ${this.known(sc, 1)}; ${p} = ${point()}; }`];
+            sc.reads.push(v, `${p}.x`);
+            sc.writes.push(v, `${p}.y`);
+            return out;
+        }
+        this.hasLoop = true;
+        const w = this.pick(sc.writes), a = this.fresh('a'), b = this.fresh('b');
+        const loop = (reads: readonly string[], texts: readonly string[] = []): string[] => {
+            const s: Scope = { ...inner, depth: 2, loop: 'for', reads: [...sc.reads, ...reads], counters: [...sc.counters, ...reads.slice(0, 1)], texts: [...sc.texts, ...texts] };
+            return indent([...(this.chance(0.3) ? [`if (${this.cond(s, 1)}) continue;`] : []), ...this.block(s, 1)]);
+        };
+        switch (this.pick(['text', 'pairs', 'words', 'entries', 'tuple'])) {
+            case 'text': return [`for (const ${a} of ${sc.texts.length > 0 ? `${this.pick(sc.texts)}.slice(0, 12)` : this.lit()}) {`, ...loop([], [a]), `    ${w} += ${a}.${this.pick(['length', 'codePointAt(0)! & 15'])};`, '}'];
+            case 'pairs': return [`for (const [${a}, ${b}] of [[${this.known(sc, 1)}, 1], [${this.known(sc, 1)}, ${this.known(sc, 1)}]] as const) {`, ...loop([a, b]), `    ${w} += ${a} - ${b};`, '}'];
+            case 'tuple': {
+                const t = this.fresh('t'), placed = this.chance(0.5);
+                return [`const ${t}: [number, number, number] = [${this.known(sc, 1)}, ${this.known(sc, 1)}, 4];`, `for (const ${placed ? `[${b}, ${a}]` : a} of ${t}${placed ? '.entries()' : ''}) {`,
+                    ...loop([a]), `    ${t}[${this.pick(['0', '1', '2'])}] += ${a};`, `    ${w} += ${a}${placed ? ` * ${b}` : ''};`, '}'];
+            }
+            case 'words': return [`for (const ${a} of ['', 'q', 'left'] as const) {`, ...loop([], [a]), `    ${w} += ${a}.length;`, '}'];
+            default: return [`for (const [${a}, ${b}] of ${sc.lists.length > 0 ? `${this.pick(sc.lists)}.slice(0, 9)` : `[1, ${this.known(sc, 1)}]`}.entries()) {`, ...loop([a]), `    ${w} += ${a} * ${b};`, '}'];
+        }
     }
 
     /** A `try`, what it catches and does last, a throw, or a jump past a loop by its name. */
@@ -1236,7 +1312,7 @@ export function generateModule(seed: number, programs: number): { source: string
     for (let p = 0; p < programs; p++) {
         const at = Math.floor(r() * 2 ** 31);
         const g = new Generator(stream(at), stream(at ^ 0x2545f491)() < 0.35, stream(at ^ 0x6c078965)() < 0.4,
-            stream(at ^ 0x1b873593)() < 0.4 ? `M${p}_` : null, stream(at ^ 0x5bd1e995)() < 0.4, stream(at ^ 0x27d4eb2f)() < 0.4, stream(at ^ 0x165667b1)() < 0.4, stream(at ^ 0x38b34ae5)() < 0.4);
+            stream(at ^ 0x1b873593)() < 0.4 ? `M${p}_` : null, stream(at ^ 0x5bd1e995)() < 0.4, stream(at ^ 0x27d4eb2f)() < 0.4, stream(at ^ 0x165667b1)() < 0.4, stream(at ^ 0x38b34ae5)() < 0.4, stream(at ^ 0x51ed270b)() < 0.4);
         const count = 1 + Math.floor(r() * 3);
         for (let k = 0; k < count; k++) {
             const f = g.fn(`f${p}_`);

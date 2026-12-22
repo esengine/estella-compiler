@@ -9,7 +9,7 @@
  */
 import {
     allocRuntime, anyListRuntime, anyRuntime, collRuntime, errorRuntime, bufRuntime, cycleKinds, cycleRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
-    stringListRuntime, stringRuntime, caseRuntime, type CollKey, type CollVal,
+    stringListRuntime, stringRuntime, caseRuntime, strnumRuntime, type CollKey, type CollVal,
 } from '../runtime';
 import { collKind, heldBy, nativeElem, cyclicShapes, type EirFn, type EirType, type StructDef } from '../eir';
 
@@ -18,6 +18,8 @@ export interface RefParts {
     readonly strings: boolean;
     /** A string is made of another in the other case. */
     readonly cases: boolean;
+    /** Whether a number is read out of a text, or written as more than its own text. */
+    readonly numbers: boolean;
     readonly lists: boolean;
     readonly objects: boolean;
     readonly objectLists: boolean;
@@ -55,6 +57,7 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
     return {
         // One of several types is made a string by the runtime that says which it is.
         strings: shown.includes('"k":"string"') || mixes,
+        numbers: /"op":"(?:toNumber|parseFloat|parseInt|toFixed|toRadix)"/.test(shown),
         cases: shown.includes('"op":"toUpperCase"') || shown.includes('"op":"toLowerCase"'),
         mixes,
         // What JS throws is thrown here.
@@ -134,6 +137,7 @@ export function refRuntimeOf(p: RefParts): string {
         p.cycles ? cycleRuntime() : '',
         p.strings ? stringRuntime() : '',
         p.cases ? caseRuntime() : '',
+        p.numbers ? strnumRuntime() : '',
         p.lists ? listRuntime() : '',
         mayThrow(p) ? objectRuntime() : '',
         p.objectLists ? objectListRuntime() : '',

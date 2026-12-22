@@ -108,6 +108,64 @@ export function repeat(s: string, times: number): string {
     return out;
 }
 
+/** The RangeError of a number of digits, or a radix, that is none. */
+export function noDigits(): string {
+    return `${new Uint8Array(-1).length}`;
+}
+
+/** The RangeError of a length that is none. */
+export function noLength(): number {
+    return new Uint8Array(-1).length;
+}
+
+/** Where the code point at `i` ends: past two units where they are a pair. */
+export function pointEnd(s: string, i: number): number {
+    const c = s.charCodeAt(i);
+    if (c < 0xd800 || c >= 0xdc00 || i + 1 >= s.length) return i + 1;
+    const d = s.charCodeAt(i + 1);
+    return d >= 0xdc00 && d < 0xe000 ? i + 2 : i + 1;
+}
+
+/** `s.codePointAt(i)`. */
+export function pointAt(s: string, at: number): number | undefined {
+    const i = at !== at ? 0 : Math.trunc(at);
+    if (i < 0 || i >= s.length) return undefined;
+    const c = s.charCodeAt(i);
+    return pointEnd(s, i) === i + 1 ? c : (c - 0xd800) * 1024 + (s.charCodeAt(i + 1) - 0xdc00) + 0x10000;
+}
+
+/** `String.fromCodePoint(c)`. */
+export function fromPoint(c: number): string {
+    if (!(c >= 0 && c <= 0x10ffff && Math.trunc(c) === c)) return noDigits();
+    return c < 0x10000 ? String.fromCharCode(c) : String.fromCharCode(0xd800 + ((c - 0x10000) >> 10), 0xdc00 + ((c - 0x10000) & 1023));
+}
+
+/** `[...s]`: each code point. */
+export function points(s: string): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < s.length;) {
+        const end = pointEnd(s, i);
+        out.push(s.slice(i, end));
+        i = end;
+    }
+    return out;
+}
+
+/** `Math.max(...xs)`. */
+export function largest(xs: number[]): number {
+    // Infinity, written as the file this is kept in can hold it.
+    let out = -1 / 0;
+    for (let i = 0; i < xs.length; i++) out = Math.max(out, xs[i]!);
+    return out;
+}
+
+/** `Math.min(...xs)`. */
+export function least(xs: number[]): number {
+    let out = 1 / 0;
+    for (let i = 0; i < xs.length; i++) out = Math.min(out, xs[i]!);
+    return out;
+}
+
 /** `s.at(i)`, from the end where `i` is negative. */
 export function charFrom(s: string, i: number): string | undefined {
     const k = i !== i ? 0 : Math.trunc(i);

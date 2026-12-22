@@ -804,9 +804,9 @@ ${refs.mixes ? `                else if (p[1] == 'm') { pend_any[npendany] = (es
         }
     }
     /* The arrays objects' fields hold, from "A,count,(n|o,len,e0,...)*", then each field that holds one or an object set. */
-    static void *arr[256];
-    static char arrkind[256];
-    static int narr;
+    static __attribute__((unused)) void *arr[256];
+    static __attribute__((unused)) char arrkind[256];
+    static __attribute__((unused)) int narr;
     static __attribute__((unused)) char *pend_tab[256];
 ${tableKinds().map((K, i) => `    /* "n,key,value,..." into the table arr[at]. */
     static __attribute__((unused)) void filltab_${i}(int at) {

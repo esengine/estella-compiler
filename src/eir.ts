@@ -507,6 +507,14 @@ export type StrOp =
     | 'length'
     /** (string, number) -> number: NaN outside the string */
     | 'charCodeAt'
+    /** (string) -> number: Number(s) */
+    | 'toNumber'
+    /** (string) -> number, (string[, number]) -> number: the number it starts with */
+    | 'parseFloat' | 'parseInt'
+    /** (number, number) -> string: x.toFixed(digits), digits a whole number from 0 to 100 or NaN */
+    | 'toFixed'
+    /** (number, number) -> string: x.toString(radix), radix a whole number from 2 to 36 */
+    | 'toRadix'
     /** (string, number) -> string: '' outside the string */
     | 'charAt'
     /** (string, number) -> string: `s[i]`, undefined where there is no such unit */

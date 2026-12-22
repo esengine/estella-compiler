@@ -37,9 +37,10 @@ const HEADERS: readonly [string, string][] = [
     ['arrays of numbers', moduleHeader(null, { lists: true })],
     ['objects', moduleHeader(null, { objects: true })],
     ['arrays of objects', moduleHeader(null, { objects: true, objectLists: true })],
+    ['numbers from text', moduleHeader(null, { strings: true, numbers: true })],
     ['arrays of strings', moduleHeader(null, { strings: true, stringLists: true })],
     ['everything', moduleHeader(fixtureEngine.exact.coefficients,
-        { strings: true, lists: true, objects: true, objectLists: true, stringLists: true })],
+        { strings: true, numbers: true, lists: true, objects: true, objectLists: true, stringLists: true })],
 ];
 
 /**

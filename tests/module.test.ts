@@ -9,7 +9,8 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
 import { callFn, findHostCC, lowerModule, printFn, verifyFn } from '../src/index';
 import * as source from './fixtures/functions';
 import { differential, type Native } from './differential';
@@ -56,36 +57,46 @@ describe('a module of plain functions, with no engine installed', () => {
         expect(r.diagnostics[0]!.message).toMatch(/^gap: /);
     });
 
-    it('refuses what would make a copy of an object differ from the object', () => {
+    it('copies no object where one differs from its copy: held by value one is refused, and by reference it is itself', async () => {
         const dir = mkdtempSync(join(tmpdir(), 'estella-module-'));
-        const file = join(dir, 'objects.ts');
-        writeFileSync(file, [
+        const text = [
             'interface P { x: number; y: number }',
             'interface Q { p: P; m: number }',
-            'export function viaLet(a: P): number { let b = a; return b.x; }',
             'export function handsBack(a: P): P { return a; }',
             'export function part(q: Q): P { return q.p; }',
             'export function replace(a: P, b: P): number { a = b; return a.x; }',
-            'export function inner(q: Q, b: P): number { q.p = b; return q.p.x; }',
+            'export function inner(q: Q, b: P): number { q.p = b; b.x = 5; return q.p.x; }',
             'export function shared(a: P): Q { return { p: a, m: 1 }; }',
-            'export function literalArg(a: P): number { return dot(a, { x: 1, y: 2 }); }',
-            'function dot(a: P, b: P): number { return a.x * b.x + a.y * b.y; }',
             'export function same(a: P, b: P): boolean { return a === b; }',
             'export function fine(q: Q): P { const r = { x: q.p.x, y: q.m }; return r; }',
-        ].join('\n'));
+        ];
+        const file = join(dir, 'objects.ts');
+        writeFileSync(file, text.join('\n'));
         const r = lowerModule([file]);
         expect(r.exports).toEqual(['fine']);
         const why = Object.fromEntries(r.diagnostics.map((d) => d.message.split(': ')).map(([n, ...m]) => [n, m.join(': ')]));
         expect(why).toEqual({
-            viaLet: 'an object is held by a const, not a let',
             handsBack: 'a function returns an object it made, not one it was given or a part of one',
             part: 'a function returns an object it made, not one it was given or a part of one',
             replace: 'an object is not replaced whole; assign its fields',
             inner: 'an object is not replaced whole; assign its fields',
             shared: "field 'p' holds an object, and is given a new one: `{ ... }`",
-            literalArg: "a new object stands only as a const's value, a return value or a field of another new object",
             same: "operator '==' applied to an object",
         });
+        // Beside JS every object is held by reference; so is one here, once a `let` holds it or it is made for an argument.
+        const more = [...text, 'export function viaLet(a: P): number { let b = a; b.y = 3; b = { x: 1, y: a.y }; return b.x + b.y; }',
+            'function dot(a: P, b: P): number { return a.x * b.x + a.y * b.y; }', 'export function literalArg(a: P): number { return dot(a, { x: 1, y: 2 }); }'].join('\n');
+        const held = join(dir, 'held.ts');
+        writeFileSync(held, more);
+        const js = join(dir, 'held.mjs');
+        writeFileSync(js, ts.transpileModule(more, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText);
+        const native = await import(pathToFileURL(js).href) as Native;
+        for (const whole of [lowerModule([held]), lowerModule([file], { besideJs: true })]) {
+            expect(whole.diagnostics).toEqual([]);
+            const d = differential(whole, native, whole.exports, { calls: 60, seed: 3 });
+            expect([d.build, d.run]).toEqual([null, null]);
+            expect([...d.interpreted, ...d.compiled].slice(0, 3)).toEqual([]);
+        }
     });
 
     it('refuses comparing two values that may both be a read from outside an array', () => {

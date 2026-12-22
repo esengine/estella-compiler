@@ -124,6 +124,8 @@ export abstract class RefEmitter extends PlaceEmitter {
                     switch (e.op) {
                         case 'fromNumber': return `es_num_str(${a[0]})`;
                         case 'fromBool': return `es_bool_str(${a[0]})`;
+                        case 'toFixed': return `es_span_str(es_span_fixed(${a[0]}, ${a[1]}, ${this.units('ES_FIXED_UNITS')}))`;
+                        case 'toRadix': return `es_radix_str(${a[0]}, ${a[1]})`;
                         case 'show': return `es_retain(es_str_real(${a[0]}))`;
                         case 'fromCharCode': return n === 0 ? 'ES_STR_EMPTY' : `es_from_codes((const double[]){ ${a.join(', ')} }, ${n}u)`;
                         default: return null;
@@ -578,7 +580,7 @@ export abstract class RefEmitter extends PlaceEmitter {
     }
 
     /** Units of the statement's own, `n` of them, for a span to be written in. */
-    private units(n: number | 'ES_NUM_UNITS'): string {
+    private units(n: number | 'ES_NUM_UNITS' | 'ES_FIXED_UNITS'): string {
         const b = this.temp('b');
         this.decls.push(`uint16_t ${b}[${n}];`);
         return b;
@@ -599,6 +601,7 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'at': return shown(this.cutOf(e));
             case 'charAt': case 'slice': case 'substring': return this.cutOf(e);
             case 'fromNumber': return `es_span_num(${coerce(this.expr(e.args[0]!), e.args[0]!.type, F64)}, ${this.units('ES_NUM_UNITS')})`;
+            case 'toFixed': return `es_span_fixed(${this.strArgs(e).vals.join(', ')}, ${this.units('ES_FIXED_UNITS')})`;
             case 'fromCharCode': {
                 if (n === 0 || n > 16) return null;
                 const { vals } = this.strArgs(e);
@@ -664,10 +667,24 @@ export abstract class RefEmitter extends PlaceEmitter {
         return e.op === 'ne' ? `(!es_span_eq(${a}, ${b}))` : `es_span_${e.op}(${a}, ${b})`;
     }
 
+    /** `Number(s)`, `parseInt(s, radix)`: the number a string's text is, which of nothing is the word for it but to Number. */
+    private numberRead(e: Expr & { e: 'strop' }): string {
+        const text = e.op !== 'toNumber';
+        const fn = e.op === 'toNumber' ? 'es_to_number' : e.op === 'parseFloat' ? 'es_parse_float' : 'es_parse_int';
+        const last = e.op === 'parseInt' && e.args.length < 2 ? ', 0.0' : '';
+        if (!this.writes(e)) {
+            const { pre, vals } = this.ordered(e.args.slice(1), (c, x) => coerce(c, x.type, F64), true);
+            return seq(pre, `${fn}(${[this.span(e.args[0]!, text), ...vals].join(', ')}${last})`);
+        }
+        const { pre, vals: [s, ...rest] } = this.strArgs(e);
+        return seq(pre, `${fn}(${[`${text ? 'es_span_of' : 'es_span_val'}(${s})`, ...rest].join(', ')}${last})`);
+    }
+
     /** A string operation that answers a number or a boolean. */
     protected strValue(e: Expr & { e: 'strop' }): string {
         const spans = this.compared(e);
         if (spans) return spans;
+        if (e.op === 'toNumber' || e.op === 'parseFloat' || e.op === 'parseInt') return this.numberRead(e);
         // What is looked for is only read.
         const seeks = SEEKS.has(e.op) && !this.writes(e) ? this.span(e.args[1]!, true) : null;
         const of = seeks === null ? e : { ...e, args: [e.args[0]!, { e: 'const', value: 0, type: F64 } as Expr, ...e.args.slice(2)] };

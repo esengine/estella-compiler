@@ -60,13 +60,16 @@ functions it calls beside it. A function the layer does not cover yet is left
 out with a diagnostic saying why; the rest still compile. The layer covers:
 
 - `number` (`double`), `boolean` (`int`), and functions that return nothing (`void`);
-- `const`/`let`, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue`, `return`;
+- `const`/`let`, one declared `let x: T;` and given its value later included, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue`, `return`;
 - the integer operators (`| & ^ ~ << >> >>>`) with JS's ToInt32 wrapping, and
   `Math.imul`, `Math.clz32`, `Math.fround` beside the other `Math` operations
   ECMAScript specifies exactly; `Math.min`/`max` with any number of arguments. The
   rest (`sin`, `hypot`, `pow`, `log`, ...) each JS answers its own way: a wasm build
   imports them from the JS it runs beside, to the bit what that JS answers, and C,
-  which has none to ask, refuses them (`lowerModule`'s `jsMath`);
+  which has none to ask, refuses them (`lowerModule`'s `besideJs`). `Math.max(...xs)`;
+- `enum`, `const enum` and those of texts: a member is its value where it stands, and
+  may name a field (`{ [Side.Left]: 3 }`, `by[side]`). The enum itself, as a value, is
+  not there;
 - typed array parameters (`Float64Array` … `Uint8ClampedArray`, passed as a
   pointer and a length): reads, writes and `.length`, an index outside the array
   reading NaN (JS: undefined) and writing nothing, a store converting as the
@@ -77,17 +80,21 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   (JS writes "undefined") or take one as `slice`'s, `substring`'s or
   `endsWith`'s end (JS reads no end); a function that returns one returns NaN;
 - objects of numbers, booleans and such objects, held by reference as JS holds
-  them (a parameter is `Shape *`). A new object stands only where nothing else
-  can hold it yet — a `const`'s value, a `return`, a field of another new
-  object — and a function returns only an object it made, so the copy C makes
-  is the object;
+  them. In C, a shape a module holds nowhere longer than a call (in no array, no
+  `let`, no union, made for no argument) is a plain struct, a parameter `Shape *`:
+  a new one stands only where nothing else can hold it yet — a `const`'s value, a
+  `return`, a field of another new object — and a function returns only an object it
+  made, so the copy C makes is the object. A wasm build holds every shape by
+  reference. A method written in an object (`{ run(x) { ... } }`) is a field that
+  holds a function; one that uses `this` is refused, as are getters;
 - `string`, as JS has it: UTF-16 code units (a lone surrogate stays one),
   immutable, `es_str *` in C and counted by reference. Literals, template
   strings, `+` and `+=` with numbers and booleans written as `String(x)` writes
   them (the shortest digits that read back, then JS's plain, fraction or
   exponent form), `.length`, `charCodeAt`, `charAt`, `s[i]`, `slice`, `substring`,
   `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`,
-  `String.fromCharCode`, and `=== !== < <= > >=` by code unit, each with
+  `String.fromCharCode`, `codePointAt`, `fromCodePoint`, `for (const ch of s)` and
+  `[...s]` by code point, and `=== !== < <= > >=` by code unit, each with
   ECMAScript's index rules. A parameter is borrowed unless the function writes it, a returned string is the
   caller's; a caller outside C makes one with `es_str_make`/`es_str_data` and
   lets go of one with `es_str_drop`. `at`, `split`, `replace` and
@@ -103,15 +110,20 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   (`s[i] === ','`, `w = s.slice(a, b)` compared or joined, a number's text) is no
   string at all but a span: where its units are and how many. A number is written
   by the shortest-digits algorithm (Schubfach), bit for bit as `String(x)`;
+- **Numbers from text and back**: `Number(x)` and `+x` of a number, a boolean, a
+  string or nothing, `parseFloat`, `parseInt`, `x.toFixed(d)`, `x.toString(radix)`
+  (`runtime/strnum.h`), to the bit what V8 answers. Where ECMAScript leaves the
+  digits open (`parseInt` past 2^53 in a radix that is neither ten nor a power of
+  two, `toString` past the point or past 2^53) another engine may differ in the last;
 - `number[]`, as JS has it: `es_list *` in C, counted by reference and held
   by reference (two names for one array see each other's writes). Literals,
   `a[k]` read and written, `.length` read and written, `push`, `pop`,
-  `slice`, `indexOf`, `includes`, `fill`. A write past the end leaves holes,
+  `slice`, `indexOf`, `includes`, `fill`, `new Array(n)`. A write past the end leaves holes,
   a key that is not an index (`a[-1]`, `a[1.5]`) is kept beside the elements
   as JS keeps it, and a compound write (`a[f()] += 1`) takes its array and
   key once. Undefined (a hole, a missing key, `pop` of an empty array) reads
-  as NaN; writing at a key that may be NaN, an end that may be one, and a length
-  JS would throw at are refused. An element that may not be there is stored, or
+  as NaN; writing at a key that may be NaN, and an end that may be one, are refused; a length that is
+  none throws a RangeError. An element that may not be there is stored, or
   looked for, where TypeScript says it is: where it is not that throws a TypeError
   (`ModuleLowering.guarded`), as JS would put undefined among the numbers. Another
   difference: a write far past the end
@@ -233,7 +245,8 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   `values()` and `entries()` in a `for...of`, a spread or `Array.from`;
 - **More of arrays**: `join`, `concat`, `reverse`, `splice`, `shift`, `unshift`,
   `at`, `Array.from({ length: n }, (_, i) => ...)`. Copied so, a hole is undefined,
-  which an array of numbers cannot hold: a TypeError;
+  which an array of numbers cannot hold: a TypeError. A `for...of` walks an array
+  written there (`['x', 'y'] as const`) or a tuple, and `xs.entries()` as `[i, x]`;
 - **`o[k]`** of an object with fields, `k` of a type that names some of them;
 - **`x ** 2`** and constant powers of two; ECMAScript leaves the last bit of any
   other to the engine, so it is asked of JS or refused, as `Math.pow` is;
@@ -404,6 +417,7 @@ pnpm typecheck
 - `tuples.test.ts`, `bufs.test.ts` — tuples and patterns, and typed arrays held by reference, the three ways;
 - `classes.test.ts` — module variables and classes through a sequence of calls, the three ways;
 - `nested.test.ts` — collections of anything, the three ways; `constants.test.ts` — which module constants code run as the module loads may read too;
+- `forms.test.ts` — enums, a `let` given its value later, numbers from text and back (held to JS's own over thousands of each), objects made for an argument, arrays walked where they are written, `Math.max(...xs)`, methods in an object, `new Array(n)`;
 - `tables.test.ts`, `lib.test.ts` — objects used as tables, spreads, and the methods written in the language, the three ways and beside JS's own;
 - `errors.test.ts` — `throw`, `try`, `finally` and labels, what leaves the module compared; `generics.test.ts` — generic functions and classes, the three ways;
 - `hosts.test.ts` — objects JS holds: as TypeScript, interpreted, over the SSA and as WebAssembly, comparing answers, throws and what the objects saw in turn, with nothing left standing;

@@ -53,7 +53,7 @@ import { buildSsa, type SsaFn } from './ssa';
 import { hoistViews } from './hoist';
 import { libFns } from './lib';
 import { listFn, listOfLength, reversedFn, splicedFn, type Called, type ListMethod } from './listFns';
-import { pourFn, type Taken } from './pourFns';
+import { pourFn, type Taken, type Walked } from './pourFns';
 import { BoundChecker, type Binding } from './bound';
 import { Uses } from './uses';
 import { crossesToHost, HOST, HOST_ERROR, HOST_SHAPE, hostFn, isHostType, type HostCall } from './host';
@@ -460,7 +460,7 @@ const UNBOUND = '%unbound ';
 type FnShape = NonNullable<StructDef['fn']>;
 /** An object used as a table, lowered. */
 type Table = Expr & { readonly type: { readonly k: 'map'; readonly key: EirType; readonly value: EirType } };
-type Written = ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration;
+type Written = ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration | ts.MethodDeclaration;
 
 /** The module's variables, as the object they are fields of. */
 const MODULE: Expr = { e: 'state', type: { k: 'obj', name: STATE } };
@@ -654,7 +654,7 @@ class SystemLowerer {
         if (node.asteriskToken || ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) throw new NotInSubset(node, 'an async function or a generator');
         if (!ts.isArrowFunction(node) && usesThis(node.body!)) throw new NotInSubset(node, 'this in a function that is no method');
         if (!this.closures) throw new NotInSubset(node, 'a function as a value');
-        const ctx = ts.isFunctionDeclaration(node) ? undefined : checker.getContextualType(node);
+        const ctx = ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) ? undefined : checker.getContextualType(node);
         const asked = ctx ? this.types!.held(checker.getNonNullableType(ctx)) : null;
         const type = (given ?? (this.fnOf(asked) ? asked : null) ?? this.types!.of(checker.getTypeAtLocation(node))) as EirType & { k: 'obj' };
         const shape = this.fnOf(type);
@@ -2375,10 +2375,10 @@ throw new NotInSubset(p.type ?? p, this.types
 
     private stmtBody(node: ts.Statement): Stmt[] {
         if (ts.isForOfStatement(node)) {
-            const elements = this.names ? this.forOfElements(node) : null;
+            const elements = this.names ? this.forOfElements(node) ?? this.forOfText(node) : null;
             if (elements) return elements;
             const walked = this.types ? this.valuesOf(node.expression) : null;
-            if (walked) return this.forOfValues(node, walked.from, walked.taken);
+            if (walked) return this.forOfValues(node, walked.from, walked.taken, undefined, walked.elem);
             return [this.inLoop([], () => this.rowLoop(node))];
         }
         if (this.names && ts.isForInStatement(node)) return this.forIn(node);
@@ -2462,8 +2462,11 @@ throw new NotInSubset(p.type ?? p, this.types
             const said = this.types ? this.types.checker.getTypeAtLocation(d.name) : null;
             const holds = said && (this.types!.nilOf(said) !== 0) ? this.types!.of(said) : null;
             if (!d.initializer) {
-                if (!holds || !((holds.nil ?? 0) & 1)) throw new NotInSubset(d, 'a local must be initialized where it is declared');
-                return this.bind(d.name, { e: 'nil', which: 1, type: holds }, false);
+                if (holds && (holds.nil ?? 0) & 1) return this.bind(d.name, { e: 'nil', which: 1, type: holds }, false);
+                const type = said && this.names ? holds ?? this.types!.of(said) : null;
+                if (!type || type.k === 'array' || type.k === 'struct' || isHostType(type)) throw new NotInSubset(d, 'a local must be initialized where it is declared');
+                // Undefined until it is given a value, which TypeScript sees to but where a function inside reads it.
+                return this.bind(d.name, { e: 'nil', which: 1, type: withNil(type, 1) }, false);
             }
             const viewed = this.resourceGet(d.initializer);
             if (viewed) {
@@ -2732,10 +2735,78 @@ throw new NotInSubset(p.type ?? p, this.types
         });
     }
 
+    /** `for (const ch of s)`: each code point, as a part of the string. */
+    private forOfText(node: ts.ForOfStatement): Stmt[] | null {
+        const text = this.textOf(node.expression);
+        if (!text) return null;
+        return this.scoped(() => {
+            const of = this.define(`%of${this.next}`, STRING), at = this.define(`%at${this.next}`, F64), end = this.define(`%end${this.next}`, F64);
+            const read = (l: Local): Expr => ({ e: 'read', place: { p: 'local', id: l.id }, type: l.type });
+            const step: Stmt = { s: 'assign', target: { p: 'local', id: at.id }, value: read(end) };
+            const decl = ts.isVariableDeclarationList(node.initializer) ? node.initializer.declarations[0] : undefined;
+            if (!decl || !ts.isIdentifier(decl.name)) throw new NotInSubset(node, 'a for…of declares what it binds: `for (const ch of text)`');
+            const name = decl.name;
+            const body = this.inLoop([step], () => this.scoped(() => [
+                ...this.bind(name, { e: 'strop', op: 'slice', args: [read(of), read(at), read(end)], type: STRING }, false), ...this.stmt(node.statement)]));
+            return [
+                { s: 'let', id: of.id, value: text },
+                { s: 'let', id: at.id, value: { e: 'const', value: 0, type: F64 } },
+                {
+                    s: 'while', cond: { e: 'bin', op: '<', l: read(at), r: { e: 'strop', op: 'length', args: [read(of)], type: F64 }, type: BOOL },
+                    body: [{ s: 'let', id: end.id, value: this.lib(node, 'pointEnd', [read(of), read(at)], F64) }, ...body, step],
+                },
+            ];
+        });
+    }
+
+    /** An array written where it is walked (`['x', 'y'] as const`), or a tuple, and what each element is held as; else null. */
+    private walkedTuple(node: ts.Expression): { readonly from: Expr; readonly elem: EirType } | null {
+        const { checker } = this.types!;
+        const t = this.kindAt(node);
+        if (!checker.isTupleType(t)) return null;
+        let made: ts.Expression = node;
+        while (ts.isParenthesizedExpression(made) || ts.isAsExpression(made) || ts.isSatisfiesExpression(made)) made = made.expression;
+        const each = checker.getIndexTypeOfType(t, ts.IndexKind.Number);
+        const elem = each && this.types!.of(each);
+        if (!elem || !mayHold(elem)) return null;
+        const type: EirType & { k: 'list' } = { k: 'list', elem };
+        if (ts.isArrayLiteralExpression(made)) {
+            const spread = made.elements.some((x) => ts.isSpreadElement(x) || ts.isOmittedExpression(x));
+            return { from: spread ? this.spreadList(made.elements, type) : { e: 'lop', op: 'make', args: made.elements.map((x) => this.listValue(x, elem, 'an array element')), type }, elem };
+        }
+        const from = this.tupleAt(node) && this.objOf(node);
+        return from && { from, elem };
+    }
+
+    /** Element `at` of the tuple `o`, a whole number inside it, as an `elem`: halved down to, so a long one is no long search. */
+    private placeOf(node: ts.Node, o: Expr, at: Expr, elem: EirType): Expr {
+        const { fields } = this.tupleOf(o.type)!;
+        const from = (lo: number, hi: number): Expr => {
+            const mid = (lo + hi) >> 1;
+            if (mid === lo) return this.fit(node, { e: 'oop', op: 'get', args: [o], field: fields[lo]![0], type: fields[lo]![1] }, elem, 'an array element');
+            return { e: 'select', cond: { e: 'bin', op: '<', l: at, r: { e: 'const', value: mid, type: F64 }, type: BOOL }, then: from(lo, mid), otherwise: from(mid, hi), type: elem };
+        };
+        return from(0, fields.length);
+    }
+
+    /** `xs.entries()` and the like of an array, walked where it stands: its elements with their places, or their places. */
+    private walkedPlaces(node: ts.Expression): { readonly from: Expr; readonly taken: Walked; readonly elem?: EirType } | null {
+        while (ts.isParenthesizedExpression(node)) node = node.expression;
+        if (!ts.isCallExpression(node) || node.arguments.length > 0 || !ts.isPropertyAccessExpression(node.expression)) return null;
+        const { name, expression: on } = node.expression;
+        const taken = name.text === 'entries' ? 'placed' : name.text === 'keys' ? 'places' : name.text === 'values' ? 'keys' : null;
+        const tuple = taken && this.walkedTuple(on);
+        if (tuple) return { ...tuple, taken };
+        const from = taken && this.listOf(on);
+        return from && { from, taken };
+    }
+
     /** What a `for…of` walks when it is no query: an array, a Set or a Map, lowered; else null. */
-    private valuesOf(node: ts.Expression): { readonly from: Expr; readonly taken: Taken } | null {
+    private valuesOf(node: ts.Expression): { readonly from: Expr; readonly taken: Walked; readonly elem?: EirType } | null {
         if (ts.isIdentifier(node) && this.tryLookup(node.text)?.type.k === 'query') return null;
-        const walked = this.walkedOf(node);
+        const tuple = this.names ? this.walkedTuple(node) : null;
+        if (tuple) return { ...tuple, taken: 'keys' };
+        const walked = (this.names ? this.walkedPlaces(node) : null) ?? this.walkedOf(node);
         if (walked) return walked;
         const from = this.names ? null : this.listOf(node) ?? this.collOf(node);
         return from && { from, taken: from.type.k === 'map' ? 'entries' : 'keys' };
@@ -2755,9 +2826,9 @@ throw new NotInSubset(p.type ?? p, this.types
     /**
      * `for (const x of xs)`, `for (const k of set)`, `for (const [k, v] of map)`: a walk by place, as JS's
      * iterator walks — the array's length and the collection's entries read again each step, so what is added
-     * during the walk is reached, and a deleted entry is passed over.
+     * during the walk is reached, and a deleted entry is passed over. A tuple's elements are each taken as an `elem`.
      */
-    private forOfValues(node: ts.ForOfStatement | ts.ForInStatement, values: Expr, taken: Taken, still?: Expr): Stmt[] {
+    private forOfValues(node: ts.ForOfStatement | ts.ForInStatement, values: Expr, taken: Walked, still?: Expr, elem?: EirType): Stmt[] {
         return this.scoped(() => {
             const t = values.type;
             // An object's keys are listed in an order of their own, as they stood when it was asked.
@@ -2766,7 +2837,8 @@ throw new NotInSubset(p.type ?? p, this.types
             const i = this.define(`%at${this.next}`, F64);
             const read = (l: Local): Expr => ({ e: 'read', place: { p: 'local', id: l.id }, type: l.type });
             const step: Stmt = { s: 'assign', target: { p: 'local', id: i.id }, value: { e: 'bin', op: '+', l: read(i), r: { e: 'const', value: 1, type: F64 }, type: F64 } };
-            const bound: Expr = t.k === 'list' ? { e: 'lop', op: 'length', args: [read(of)], type: F64 } : { e: 'cop', op: 'slots', args: [read(of)], type: F64 };
+            const tuple = this.tupleOf(t);
+            const bound: Expr = tuple ? { e: 'const', value: tuple.fields.length, type: F64 } : t.k === 'list' ? { e: 'lop', op: 'length', args: [read(of)], type: F64 } : { e: 'cop', op: 'slots', args: [read(of)], type: F64 };
             const cond: Expr = { e: 'bin', op: '<', l: read(i), r: bound, type: BOOL };
             const decl = ts.isVariableDeclarationList(node.initializer) ? node.initializer.declarations[0] : undefined;
             if (!decl || node.initializer.kind !== ts.SyntaxKind.VariableDeclarationList) {
@@ -2779,27 +2851,34 @@ throw new NotInSubset(p.type ?? p, this.types
                     if (!ts.isIdentifier(name)) { binds.push(...this.takeApart(name, value)); return; }
                     binds.push(...this.bind(name, value, false));
                 };
-                if (t.k === 'list') bind(decl.name, t.elem.k === 'f64' && !t.elem.nil ? this.element({ e: 'lop', op: 'get', args: [read(of), read(i)], type: t.elem }) : heldElem(read(of), read(i)));
+                // `[k, v]`, `[, v]` or `[k]`: a place left empty binds nothing.
+                const pair = (pattern: ts.BindingName, what: string): readonly (ts.BindingName | null)[] => {
+                    if (!ts.isArrayBindingPattern(pattern) || pattern.elements.length < 1 || pattern.elements.length > 2
+                        || pattern.elements.some((x) => ts.isBindingElement(x) && (x.dotDotDotToken || x.initializer))) throw new NotInSubset(pattern, what);
+                    return pattern.elements.map((x) => (ts.isBindingElement(x) ? x.name : null));
+                };
+                if (t.k === 'list' || tuple) {
+                    const element = t.k !== 'list' ? this.placeOf(node, read(of), read(i), elem!) : t.elem.k === 'f64' && !t.elem.nil ? this.element({ e: 'lop', op: 'get', args: [read(of), read(i)], type: t.elem }) : heldElem(read(of), read(i));
+                    if (taken === 'placed') {
+                        const [k, v] = pair(decl.name, 'a for…of over entries() binds [index, element]');
+                        if (k) bind(k, read(i));
+                        if (v) bind(v, element);
+                    } else bind(decl.name, taken === 'places' ? read(i) : element);
+                }
                 else if (t.k === 'set') bind(decl.name, at('keyAt', t.key));
                 else if (t.k === 'map' && taken === 'keys') {
                     const key = at('keyAt', t.key);
                     bind(decl.name, t.table && t.key.k === 'f64' ? { e: 'strop', op: 'fromNumber', args: [key], type: STRING } : key);
                 } else if (t.k === 'map' && taken === 'values') bind(decl.name, at('valueAt', t.value));
                 else if (t.k === 'map') {
-                    const pattern = decl.name;
-                    // `[k, v]`, `[, v]` or `[k]`: a place left empty binds nothing.
-                    if (!ts.isArrayBindingPattern(pattern) || pattern.elements.length < 1 || pattern.elements.length > 2
-                        || pattern.elements.some((x) => ts.isBindingElement(x) && (x.dotDotDotToken || x.initializer))) {
-                        throw new NotInSubset(decl.name, 'a for…of over a Map binds [key, value]');
-                    }
-                    const [k, v] = pattern.elements;
-                    if (k && ts.isBindingElement(k)) bind(k.name, t.table && t.key.k === 'f64' ? { e: 'strop', op: 'fromNumber', args: [at('keyAt', F64)], type: STRING } : at('keyAt', t.key));
-                    if (v && ts.isBindingElement(v)) bind(v.name, at('valueAt', t.value));
+                    const [k, v] = pair(decl.name, 'a for…of over a Map binds [key, value]');
+                    if (k) bind(k, t.table && t.key.k === 'f64' ? { e: 'strop', op: 'fromNumber', args: [at('keyAt', F64)], type: STRING } : at('keyAt', t.key));
+                    if (v) bind(v, at('valueAt', t.value));
                 }
                 return [...binds, ...this.stmt(node.statement)];
             }));
             // An entry deleted is passed over, the place still counted.
-            const skip: Stmt[] = t.k === 'list' ? [] : [{
+            const skip: Stmt[] = t.k === 'list' || tuple ? [] : [{
                 s: 'if', cond: { e: 'not', v: still ? { e: 'cop', op: 'has', args: [still, at('keyAt', (t as { key: EirType }).key)], type: BOOL } : { e: 'cop', op: 'liveAt', args: [read(of), read(i)], type: BOOL }, type: BOOL },
                 then: [structuredClone(step), { s: 'continue' }], otherwise: [],
             }];
@@ -3332,6 +3411,22 @@ throw new NotInSubset(p.type ?? p, this.types
         return t && (t.k === 'struct' || t.k === 'obj') ? t : null;
     }
 
+    /** The name a field is written under: `name`, `'name'`, `3`, `[Side.Left]`, `[KEY]`; null for one known only as it runs. */
+    private keyOf(name: ts.PropertyName | undefined): string | null {
+        if (!name) return null;
+        if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text;
+        if (ts.isNumericLiteral(name)) return String(Number(name.text));
+        if (!ts.isComputedPropertyName(name) || !(ts.isIdentifier(name.expression) || ts.isStringLiteralLike(name.expression) || this.enumMember(name.expression))) return null;
+        const t = this.kindAt(name.expression);
+        return t.isStringLiteral() || t.isNumberLiteral() ? String(t.value) : null;
+    }
+
+    /** `{ run(x) { ... } }`: the field `name`, a function that has no use for the object it is called on. */
+    private methodMade(node: ts.MethodDeclaration, name: string, want: EirType): Expr {
+        const as = withNil(want, 0);
+        return this.fit(node, this.closure(node, this.fnOf(as) ? as : null, { name }).value, want, `field '${name}'`);
+    }
+
     /** `{ x: a, y: b }` as a new object of its shape; each field holding an object is given a new one. */
     private objectLiteral(node: ts.ObjectLiteralExpression): Expr {
         const table = this.tableWanted(node);
@@ -3349,14 +3444,16 @@ throw new NotInSubset(p.type ?? p, this.types
         const member = def.family ? this.types!.memberOf(def.name, this.types!.checker.getTypeAtLocation(node)) : -1;
         if (def.family) given.set(KIND, { e: 'const', value: member, type: F64 });
         for (const prop of node.properties) {
-            const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : null;
-            if (!name || !(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) {
+            const name = this.keyOf(prop.name);
+            const method = ts.isMethodDeclaration(prop) && prop.body ? prop : null;
+            if (!name || !(method || ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) {
                 throw new NotInSubset(prop, 'an object literal field must be `name: value` or `name`');
             }
             const slot = def.family ? slotOf(def.family[member]!, name) : name;
             const field = def.fields.find(([n]) => n === slot);
             if (!field) throw new NotInSubset(prop, `'${name}' is not a field of ${def.name}`);
-            const init = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+            if (method) { given.set(slot, this.methodMade(method, name, field[1])); continue; }
+            const init = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name as ts.Identifier;
             let value: Expr;
             if (field[1].k === 'struct') {
                 let inner: ts.Expression = init;
@@ -3475,7 +3572,7 @@ throw new NotInSubset(p.type ?? p, this.types
                 if (either) {
                     const cond = hold(this.cond(either.cond));
                     const arms = [either.then, either.otherwise].map((arm) => new Map((arm?.properties ?? []).map((p): [string, ts.Expression] => {
-                        const n = p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : null;
+                        const n = this.keyOf(p.name);
                         if (n === null || !(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p))) throw new NotInSubset(p, 'a field spread where a test holds must be `name: value` or `name`');
                         return [n, ts.isPropertyAssignment(p) ? p.initializer : p.name];
                     })));
@@ -3510,8 +3607,9 @@ throw new NotInSubset(p.type ?? p, this.types
                 }
                 continue;
             }
-            const name = prop.name && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) ? prop.name.text : null;
+            const name = this.keyOf(prop.name);
             const want = name === null ? undefined : def.fields.find(([n]) => n === slot(name))?.[1];
+            if (name && want && ts.isMethodDeclaration(prop) && prop.body) { given.set(slot(name), hold(this.methodMade(prop, name, want))); continue; }
             if (!name || !want || !(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))) throw new NotInSubset(prop, 'an object literal field must be `name: value` or `name`');
             given.set(slot(name), hold(this.valueFor(ts.isPropertyAssignment(prop) ? prop.initializer : prop.name, want, `field '${name}'`)));
         }
@@ -3641,7 +3739,7 @@ throw new NotInSubset(p.type ?? p, this.types
         if (l.type.k === 'f64' && !l.type.nil && by === 2) return this.reading(l, (x) => ({ e: 'bin', op: '*', l: x, r: x, type: F64 }));
         if (l.e === 'const' && l.value === 2 && typeof by === 'number' && Number.isInteger(by)) return { e: 'const', value: 2 ** by, type: F64 };
         // By the same algorithm as Math.pow, whichever that is.
-        if (jsMath && l.type.k === 'f64' && r.type.k === 'f64') return { e: 'call', target: { k: 'math', fn: 'js.pow' }, args: [l, r], type: F64 };
+        if (besideJs && l.type.k === 'f64' && r.type.k === 'f64') return { e: 'call', target: { k: 'math', fn: 'js.pow' }, args: [l, r], type: F64 };
         throw new NotInSubset(node, "'**' but for a square and a constant power of two is not exactly specified by ECMAScript, so a compiled build may disagree with the engine: write the product");
     }
 
@@ -3789,6 +3887,8 @@ throw new NotInSubset(p.type ?? p, this.types
             const from = walk && node.arguments.length === 0 ? this.collOf(on) : null;
             if (from) return { from, taken: from.type.k === 'set' ? 'keys' : walk! };
         }
+        const text = this.closures ? this.textOf(node) : null;
+        if (text) return { from: this.lib(node, 'points', [text], { k: 'list', elem: STRING }), taken: 'keys' };
         const from = this.listOf(node) ?? this.collOf(node);
         return from && { from, taken: from.type.k === 'map' ? 'entries' : 'keys' };
     }
@@ -4242,6 +4342,10 @@ throw new NotInSubset(p.type ?? p, this.types
                 return this.lib(node, name, [receiver, n, by], STRING);
             }
             case 'repeat': arity(1, 1); return this.lib(node, 'repeat', [receiver, ...nums(0)], STRING);
+            case 'codePointAt': {
+                arity(0, 1);
+                return this.lib(node, 'pointAt', [receiver, ...(node.arguments.length === 0 ? [{ e: 'const', value: 0, type: F64 } as Expr] : nums(0))], withNil(F64, 1));
+            }
             case 'at': arity(1, 1); return this.lib(node, 'charFrom', [receiver, ...nums(0)], withNil(STRING, 1));
             default:
                 throw new NotInSubset(node, `string method '${name}' is not in this layer`);
@@ -4284,6 +4388,156 @@ throw new NotInSubset(p.type ?? p, this.types
             if (v.type.k !== 'f64') return no;
             return v.type.nil ? both({ e: 'not', v: { e: 'isnil', which: 3, v, type: BOOL }, type: BOOL }, test({ e: 'as', v, type: F64 })) : test(v);
         });
+    }
+
+    /** `Number(x)`, `+x`: a number as it is, true 1 and false 0, the number a string's text is, undefined NaN and null 0. */
+    private toNumber(node: ts.Node, e: Expr): Expr {
+        const num = (value: number): Expr => ({ e: 'const', value, type: F64 });
+        // What TypeScript takes to be there is still read as the nothing it may be.
+        if (e.e === 'as' && e.v.type.nil && e.v.e !== 'nil') return this.toNumber(node, e.v);
+        if (e.type.k === 'f64') return e.e === 'const' ? e : { e: 'bin', op: '*', l: e.type.nil ? { e: 'as', v: e, type: F64 } : e, r: num(1), type: F64 };
+        const plain = (v: Expr): Expr => {
+            if (v.type.k === 'f64') return v;
+            if (v.type.k === 'bool') return { e: 'select', cond: v, then: num(1), otherwise: num(0), type: F64 };
+            if (v.type.k === 'string') return { e: 'strop', op: 'toNumber', args: [v], type: F64 };
+            throw new NotInSubset(node, `a ${typeName(v.type)} made a number`);
+        };
+        const nil = e.type.nil ?? 0;
+        if (!nil && e.type.k !== 'mix') return plain(e);
+        if (e.type.k === 'mix' && e.type.open) throw new NotInSubset(node, `a ${typeName(e.type)} made a number`);
+        return this.reading(e, (v) => {
+            const none = (which: 1 | 2, value: number, rest: Expr): Expr => (nil & which ? { e: 'select', cond: { e: 'isnil', which, v, type: BOOL }, then: num(value), otherwise: rest, type: F64 } : rest);
+            const some = v.type.k !== 'mix' ? plain({ e: 'as', v, type: withNil(v.type, 0) })
+                : v.type.of.map((t) => [mixKind(t)!, plain({ e: 'pick', v, type: t })] as const)
+                    .reduceRight<Expr | null>((rest, [kind, x]) => (rest ? { e: 'select', cond: { e: 'is', kinds: [kind], v, type: BOOL }, then: x, otherwise: rest, type: F64 } : x), null)!;
+            return none(1, NaN, none(2, 0, some));
+        });
+    }
+
+    /** A number for toFixed or toString, from `lo` to `hi`: as it is where that is known, and tested where it is not. */
+    private digits(node: ts.Expression, lo: number, hi: number, body: (n: Expr) => Expr): Expr {
+        const e = this.listNumber(node, 'a number of digits');
+        if (e.e === 'const' && Math.trunc(e.value as number) >= lo && Math.trunc(e.value as number) <= hi) return body(e);
+        const whole = (v: Expr): Expr => ({ e: 'call', target: { k: 'math', fn: 'trunc' }, args: [v], type: F64 });
+        const num = (value: number): Expr => ({ e: 'const', value, type: F64 });
+        return this.reading(whole(e), (n) => {
+            const is = (op: BinOp, l: Expr, r: Expr): Expr => ({ e: 'bin', op, l, r, type: BOOL });
+            const inside: Expr = { e: 'logic', op: '&&', l: is('>=', n, num(lo)), r: is('<=', n, num(hi)), type: BOOL };
+            // NaN is 0.
+            return { e: 'select', type: STRING, then: body(n), otherwise: this.lib(node, 'noDigits', [], STRING), cond: lo > 0 ? inside : { e: 'logic', op: '||', l: is('!=', n, n), r: inside, type: BOOL } };
+        });
+    }
+
+    /** `Number(x)`, `parseInt(s, 16)`, `x.toFixed(2)`, `x.toString()`, `String.fromCodePoint(c)`; or null for another call. */
+    private numberCall(node: ts.CallExpression): Expr | null {
+        const callee = node.expression;
+        const [first, second] = node.arguments;
+        const n = node.arguments.length;
+        const global = (x: ts.Expression, name: string): boolean => ts.isIdentifier(x) && x.text === name && !this.tryLookup(name) && !this.fns.has(this.fnName(x));
+        const on = ts.isPropertyAccessExpression(callee) ? callee.expression : null;
+        const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : '';
+        if (global(callee, 'Number') && n <= 1) return first ? this.toNumber(node, this.asked(first)) : { e: 'const', value: 0, type: F64 };
+        if ((name === 'parseFloat' || name === 'parseInt') && (on ? global(on, 'Number') : global(callee, name)) && n >= 1 && n <= (name === 'parseInt' ? 2 : 1)) {
+            const text = this.expr(first!);
+            if (text.type.k !== 'string') throw new NotInSubset(first!, `${name} of a ${typeName(text.type)}`);
+            return { e: 'strop', op: name, args: second ? [text, this.listNumber(second, 'a radix')] : [text], type: F64 };
+        }
+        if (!on) return null;
+        if (name === 'fromCodePoint' && global(on, 'String') && n >= 1) {
+            return node.arguments.map((a) => this.lib(a, 'fromPoint', [this.listNumber(a, 'a code point')], STRING)).reduce((l, r) => concat(l, r));
+        }
+        if (name !== 'toFixed' && name !== 'toString') return null;
+        const kind = this.types!.of(this.kindAt(on));
+        if (!kind || !(kind.k === 'f64' || (name === 'toString' && n === 0 && (kind.k === 'bool' || kind.k === 'string')))) return null;
+        if (n > 1) throw new NotInSubset(node, `${name} takes 1 argument`);
+        // Of nothing it throws, before its argument is taken.
+        let of = this.nilExpr(on);
+        if (of.e === 'as' && of.v.type.nil && of.v.e !== 'nil') of = of.v;
+        if (of.type.nil || (of.type.k === 'string' && this.mayLack(of))) of = { e: 'needs', v: of, name, type: withNil(of.type, 0) };
+        if (!first && name === 'toString') return shown(this.toText(node, of));
+        return this.reading(of, (v) => {
+            if (!first) return { e: 'strop', op: 'toFixed', args: [v, { e: 'const', value: 0, type: F64 }], type: STRING };
+            return this.digits(first, name === 'toFixed' ? 0 : 2, name === 'toFixed' ? 100 : 36, (d) => ({ e: 'strop', op: name === 'toFixed' ? 'toFixed' : 'toRadix', args: [v, d], type: STRING }));
+        });
+    }
+
+    /** The value of the enum member `node` names (`Level.Error`), which is what stands there; null for anything else. */
+    private enumMember(node: ts.Expression): Expr | null {
+        if (!this.types || !(ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))) return null;
+        const { checker } = this.types;
+        // `xs[Level.Error]` is no member: what is asked for one is the enum itself.
+        let of = checker.getSymbolAtLocation(node.expression);
+        if (of && of.flags & ts.SymbolFlags.Alias) of = checker.getAliasedSymbol(of);
+        const name = ts.isPropertyAccessExpression(node) ? node.name.text : ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : null;
+        const decl = of && name !== null && of.flags & ts.SymbolFlags.Enum ? of.exports?.get(ts.escapeLeadingUnderscores(name))?.valueDeclaration : undefined;
+        const value = decl && ts.isEnumMember(decl) ? checker.getConstantValue(decl) : undefined;
+        return value === undefined ? null : typeof value === 'string' ? { e: 'text', value, type: STRING } : { e: 'const', value, type: F64 };
+    }
+
+    /** `Math.max(...xs)`, `Math.min(0, ...xs)`. */
+    private extreme(node: ts.CallExpression, fn: 'min' | 'max'): Expr {
+        const of = (x: ts.Expression): Expr => {
+            if (!ts.isSpreadElement(x)) {
+                const e = this.expr(x);
+                if (e.type.k !== 'f64') throw new NotInSubset(x, `Math.${fn} takes numbers, not a ${typeName(e.type)}`);
+                return e;
+            }
+            const list = this.listOf(x.expression);
+            return this.lib(node, fn === 'max' ? 'largest' : 'least', [list && sameType(list.type, NUMBERS) ? list : this.spreadList([x], NUMBERS as EirType & { k: 'list' })], F64);
+        };
+        return node.arguments.map(of).reduce((l, r): Expr => ({ e: 'call', target: { k: 'math', fn }, args: [l, r], type: F64 }));
+    }
+
+    /** `n` as an array's length: as it is where that is known, else what throws where it is none. */
+    private lengthGiven(node: ts.Node, n: Expr): Expr {
+        const most = 4294967295;
+        if (n.e === 'const' && Number.isInteger(n.value) && (n.value as number) >= 0 && (n.value as number) <= most) return n;
+        const num = (value: number): Expr => ({ e: 'const', value, type: F64 });
+        const is = (op: BinOp, l: Expr, r: Expr): Expr => ({ e: 'bin', op, l, r, type: BOOL });
+        const both = (l: Expr, r: Expr): Expr => ({ e: 'logic', op: '&&', l, r, type: BOOL });
+        return this.reading(n, (v) => ({
+            e: 'select', then: v, otherwise: this.lib(node, 'noLength', [], F64), type: F64,
+            cond: both(both(is('>=', v, num(0)), is('<=', v, num(most))), is('==', { e: 'call', target: { k: 'math', fn: 'trunc' }, args: [v], type: F64 }, v)),
+        }));
+    }
+
+    /** `new Array(n)`, n places with nothing in them, `new Array()`, and `new Array(a, b)`, which is `[a, b]`; or null. */
+    private newArray(node: ts.NewExpression | ts.CallExpression): Expr | null {
+        if (!this.names || !ts.isIdentifier(node.expression) || node.expression.text !== 'Array' || this.tryLookup('Array') || this.fns.has(this.fnName(node.expression))) return null;
+        const { checker } = this.types!;
+        const list = (t: ts.Type | undefined): (EirType & { k: 'list' }) | null => {
+            const some = t && checker.getNonNullableType(t);
+            const x = some && checker.isArrayType(some) && !(checker.getTypeArguments(some as ts.TypeReference)[0]!.flags & ts.TypeFlags.Any) ? this.types!.of(some) : null;
+            return x?.k === 'list' ? x : null;
+        };
+        // `new Array(n).fill(0)`: of what the whole is wanted as, or of what fills it.
+        const p = node.parent, call = p.parent;
+        const fills = ts.isPropertyAccessExpression(p) && p.name.text === 'fill' && ts.isCallExpression(call) && call.expression === p && call.arguments[0] ? call : null;
+        const filler = fills && this.types!.of(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(fills.arguments[0]!)));
+        const type = list(checker.getContextualType(node)) ?? list(checker.getTypeAtLocation(node)) ?? (fills && list(checker.getContextualType(fills)))
+            ?? (filler && !filler.nil && mayHold(filler) ? { k: 'list', elem: filler } as EirType & { k: 'list' } : null);
+        if (!type) throw new NotInSubset(node, 'an array whose elements have no type written (`new Array<number>(n)`)');
+        const given = node.arguments ?? [];
+        const made: Expr = { e: 'lop', op: 'make', args: [], type };
+        if (given.length === 0) return made;
+        if (given.length > 1) return given.some(ts.isSpreadElement) ? this.spreadList(given, type) : { ...made, args: given.map((x) => this.listValue(x, type.elem, 'an array element')) };
+        const n = this.lengthGiven(node, this.listNumber(given[0]!, 'an array\'s length'));
+        const local: Local = { id: this.next++, name: `%a${this.next}`, type };
+        this.locals.push(local);
+        const xs: Expr = { e: 'read', place: { p: 'local', id: local.id }, type };
+        return { e: 'bind', id: local.id, v: made, body: { e: 'seq', first: { e: 'lop', op: 'setLength', args: [xs, n], type: VOID }, body: xs, type }, type };
+    }
+
+    /** `args` with each tuple spread among them as what it holds. */
+    private apart(args: readonly ts.Expression[], body: (xs: readonly Expr[]) => Expr, done: readonly Expr[] = []): Expr {
+        const [a, ...rest] = args;
+        if (!a) return body(done);
+        if (!ts.isSpreadElement(a)) return this.reading(this.expr(a), (v) => this.apart(rest, body, [...done, v]));
+        const tuple = this.tupleAt(a.expression);
+        const of = tuple && this.objOf(a.expression);
+        if (!of) throw new NotInSubset(a, 'a spread of an array of no known length');
+        return this.reading(of, (o) => tuple.fields.reduceRight<(xs: readonly Expr[]) => Expr>((next, [n, type]) => (xs) => this.reading({ e: 'oop', op: 'get', args: [o], field: n, type }, (v) => next([...xs, v])),
+            (xs) => this.apart(rest, body, xs))(done));
     }
 
     /** `o[k]` of an object of fields, `k` of a type naming some of them: whichever it is; null for any other. */
@@ -4435,7 +4689,7 @@ throw new NotInSubset(p.type ?? p, this.types
         const reads = unary || (ts.isBinaryExpression(node) && node.operatorToken.kind !== ts.SyntaxKind.EqualsToken);
         const xs = reads ? this.once(list, pre) : list;
         const value = this.writtenValue(node, unary, { e: 'lop', op: 'length', args: [xs], type: F64 }, 'a length');
-        return [...pre, { s: 'do', value: { e: 'lop', op: 'setLength', args: [xs, value], type: VOID } }];
+        return [...pre, { s: 'do', value: { e: 'lop', op: 'setLength', args: [xs, this.closures ? this.lengthGiven(node, value) : value], type: VOID } }];
     }
 
     /** What `x += v` or `x++` writes, `current` what `x` is now: joined where it is a string. */
@@ -4908,7 +5162,7 @@ throw new NotInSubset(p.type ?? p, this.types
         const callee = node.expression;
         const error = this.errorClass(callee);
         if (error) return this.newError(node, error);
-        const array = this.arrayTest(node) ?? this.objectCall(node) ?? (this.names ? this.numberTest(node) : null);
+        const array = this.arrayTest(node) ?? this.objectCall(node) ?? (this.names ? this.numberTest(node) ?? this.numberCall(node) ?? this.newArray(node) : null);
         if (array) return array;
         const text = this.types ? this.textCall(node) : null;
         if (text) return text;
@@ -4965,7 +5219,7 @@ throw new NotInSubset(p.type ?? p, this.types
         const fn = (callee as ts.PropertyAccessExpression).name.text as MathFn;
         if (receiver === 'Math' && (fn as string) === 'random' && node.arguments.length === 0) return this.randomDraw(node);
         const specified = EXACT_FNS.includes(fn);
-        const asked = receiver === 'Math' && jsMath && !(specified && engine().exact.replacesMath) ? (JS_MATH as Record<string, number | undefined>)[fn] : undefined;
+        const asked = receiver === 'Math' && besideJs && !(specified && engine().exact.replacesMath) ? (JS_MATH as Record<string, number | undefined>)[fn] : undefined;
         if (asked !== undefined) return this.askedOf(node, fn as keyof typeof JS_MATH, asked);
         const arity = (MATH_FNS as Record<string, number | undefined>)[fn];
         // The two namespaces divide by who specifies the answer, and the message
@@ -4986,6 +5240,7 @@ throw new NotInSubset(p.type ?? p, this.types
                 'permanent');
         }
         const variadic = fn === 'min' || fn === 'max';
+        if (variadic && this.names && node.arguments.some(ts.isSpreadElement)) return this.extreme(node, fn);
         if (node.arguments.length !== arity && !(variadic && node.arguments.length >= 1)) {
             throw new NotInSubset(node, `Math.${fn} takes ${arity} argument(s), not ${node.arguments.length}`);
         }
@@ -5003,6 +5258,12 @@ throw new NotInSubset(p.type ?? p, this.types
 
     /** `Math.cos(x)` and the rest of JS_MATH, asked of the JS beside what is compiled; one takes `takes` numbers, or any. */
     private askedOf(node: ts.CallExpression, fn: keyof typeof JS_MATH, takes: number): Expr {
+        if (takes === -1 && node.arguments.some(ts.isSpreadElement)) {
+            return this.apart(node.arguments, (args) => {
+                if (args.some((a) => a.type.k !== 'f64' || a.type.nil)) throw new NotInSubset(node, `Math.${fn} takes numbers`);
+                return { e: 'call', target: { k: 'math', fn: `js.${fn}` }, args, type: F64 };
+            });
+        }
         if (takes !== -1 && node.arguments.length !== takes) throw new NotInSubset(node, `Math.${fn} takes ${takes} argument(s), not ${node.arguments.length}`);
         const args = node.arguments.map((a) => this.expr(a));
         for (const a of args) if (a.type.k !== 'f64') throw new NotInSubset(node, `Math.${fn} takes numbers, not a ${a.type.k}`);
@@ -5087,6 +5348,8 @@ throw new NotInSubset(p.type ?? p, this.types
             return inner;
         }
         if (ts.isNumericLiteral(node)) return { e: 'const', value: Number(node.text), type: F64 };
+        const member = this.enumMember(node);
+        if (member) return member;
         if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
             return this.types ? { e: 'text', value: node.text, type: STRING } : stringLiteral(node, node.text);
         }
@@ -5111,6 +5374,7 @@ throw new NotInSubset(p.type ?? p, this.types
             return { e: 'bin', op: '^', l: v, r: { e: 'const', value: -1, type: F64 }, type: F64 };
         }
         if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.PlusToken) {
+            if (this.names) return this.toNumber(node, this.asked(node.operand));
             const v = this.expr(node.operand);
             if (v.type.k !== 'f64') throw new NotInSubset(node, `unary '+' applied to a ${v.type.k}`);
             return v;
@@ -5338,6 +5602,8 @@ throw new NotInSubset(p.type ?? p, this.types
         }
         if (this.names && ts.isNewExpression(node) && ts.isIdentifier(node.expression) && Object.hasOwn(ARRAY_CTORS, node.expression.text) && !this.tryLookup(node.expression.text)) return this.newBuf(node);
         if (this.names && ts.isNewExpression(node)) {
+            const array = this.newArray(node);
+            if (array) return array;
             const cls = this.errorClass(node.expression);
             if (cls) return this.newError(node, cls);
             const made = this.names.maker(node.expression);
@@ -6140,28 +6406,32 @@ function refuseUndefinedComparisons(
         const refused = [...ssa].flatMap(([n, f]) => { const w = why(n, f); return w ? [[n, w] as const] : []; });
         if (refused.length === 0) return;
         const redone = new Set<string>(), waiting = new Set<string>();
-        /** The functions that hand `name` a value that may not be there, of their own reading, through whatever hands it on. */
+        /** The functions that hand `name` a number or a string that may not be there, of their own reading, through whatever hands it on. */
         const givers = (name: string): Set<string> => {
-            const out = new Set<string>(), to = [name];
-            for (const at of to) {
+            const out = new Set<string>();
+            // Which parameter of which function: beside one that may not be there, another says nothing.
+            const to = (ssa.get(name)?.params ?? []).flatMap((id, k) => (['f64', 'string'].includes(ssa.get(name)!.values[id]!.type.k) ? [[name, k] as const] : []));
+            const seen = new Set(to.map(String));
+            for (const [at, k] of to) {
                 for (const [g, f] of ssa) {
                     const r = ranges.get(g)!;
                     for (const i of f.values) {
-                        if (i.op !== 'call' || i.fn !== at || !r.reachable.has(i.block)) continue;
-                        for (const a of i.args) {
-                            const v = f.values[a]!;
-                            if (v.type.nil || !(r.of(a).undef || r.of(a).nul)) continue;
-                            if (v.op !== 'param') out.add(whole(g)); else if (!to.includes(g)) to.push(g);
-                        }
+                        const a = i.op === 'call' && i.fn === at && r.reachable.has(i.block) ? i.args[k] : undefined;
+                        const v = a === undefined ? null : f.values[a]!;
+                        if (!v || v.type.nil || !(r.of(a!).undef || r.of(a!).nul)) continue;
+                        if (v.op !== 'param') out.add(whole(g));
+                        else if (!seen.has(String([g, v.index]))) { seen.add(String([g, v.index])); to.push([g, v.index]); }
                     }
                 }
             }
             return out;
         };
         for (const [n, w] of refused) {
-            // One of the layer's own helpers is many functions': each that hands it what may not be there is the one to answer.
+            // One of the layer's own helpers is many functions': each that hands it what may not be there is the one to answer,
+            // or, where that is what a function it was given answers, each that calls it.
             if (n.startsWith('%') && !n.startsWith(CALL)) {
-                const from = [...givers(n)].filter((g) => !redone.has(g) && fns.has(g));
+                const handed = givers(n);
+                const from = [...(handed.size > 0 ? handed : [...ssa].flatMap(([g, f]) => (f.values.some((i) => i.op === 'call' && i.fn === n) ? [whole(g)] : [])))].filter((g) => !redone.has(g) && fns.has(g));
                 for (const g of from) {
                     const f = (tried.get(g) ?? 0) > 1 ? null : precisely(g, true);
                     tried.set(g, 2);
@@ -6909,7 +7179,7 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
         const key = props ? keyOf(t) : null;
         if (!props || !key) return null;
         shaped.add(find(key));
-        const held = boxed.has(key);
+        const held = boxed.has(key) || (names !== null && besideJs);
         const was = byKey.get(key);
         if (was) return held ? { k: 'obj', name: was } : { k: 'struct', name: was };
         if (refusedKeys.has(key)) return null;
@@ -7090,6 +7360,12 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
         return ts.isFunctionDeclaration(node) || (ts.isVariableDeclaration(p) && ts.isSourceFile(p.parent.parent.parent))
             || (ts.isVariableDeclaration(node) && ts.isSourceFile(node.parent.parent.parent));
     };
+    /** Whether a new object at `node` is a const's, an answer, or a field of another: where one held by value has a place. */
+    const placed = (node: ts.Expression): boolean => {
+        const p = node.parent;
+        if (ts.isParenthesizedExpression(p) || ts.isSatisfiesExpression(p) || ts.isAsExpression(p) || ts.isNonNullExpression(p)) return placed(p);
+        return ts.isVariableDeclaration(p) || ts.isReturnStatement(p) || ts.isPropertyAssignment(p) || (ts.isArrowFunction(p) && p.body === node);
+    };
     const callable = (node: ts.Node): boolean => checker.getSignaturesOfType(checker.getTypeAtLocation(node), ts.SignatureKind.Call).length > 0;
     const walk = (node: ts.Node): void => {
         if (names?.taken.has(node) && !callable(node)) hold(checker.getTypeAtLocation(node));
@@ -7099,6 +7375,11 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
             if (asked && anything(split(asked).t)) hold(checker.getTypeAtLocation(node));
             if (ts.isAsExpression(node) && anything(split(checker.getTypeAtLocation(node.expression)).t)) hold(checker.getTypeFromTypeNode(node.type));
         }
+        // One a `let` may be given another of, or made where an argument or an operand goes, is held by reference.
+        if (names && ((ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent) && !(node.parent.flags & ts.NodeFlags.Const) && !callable(node))
+            || (ts.isObjectLiteralExpression(node) && !placed(node)))) hold(ts.isExpression(node) ? checker.getContextualType(node) ?? checker.getTypeAtLocation(node) : checker.getTypeAtLocation(node));
+        // Its fields picked by a key, it is asked for them as one held by reference is.
+        if (names && ts.isElementAccessExpression(node)) hold(checker.getTypeAtLocation(node.expression));
         const t = names && noValue(node) && callable(node) ? null : ts.isTypeNode(node) ? checker.getTypeFromTypeNode(node)
             : ts.isExpression(node) || ts.isParameter(node) || ts.isVariableDeclaration(node) ? checker.getTypeAtLocation(node) : null;
         // One type, said in many places, holds what it holds once.
@@ -7206,12 +7487,15 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
 }
 
 export interface LowerOptions {
-    /** Take what ECMAScript leaves of Math to the implementation: what is compiled has a JS beside it to ask (eir.ts JS_MATH). */
-    readonly jsMath?: boolean;
+    /**
+     * What is compiled runs beside JS, as a wasm build does: it may ask it for what ECMAScript leaves of Math to each
+     * (eir.ts JS_MATH), and every object is held by reference, as it is on the other side and as it is handed over.
+     */
+    readonly besideJs?: boolean;
 }
 
-/** LowerOptions.jsMath of the module being lowered. */
-let jsMath = false;
+/** LowerOptions.besideJs of the module being lowered. */
+let besideJs = false;
 
 /**
  * The language layer's front door: the functions a program declares at module
@@ -7220,12 +7504,12 @@ let jsMath = false;
  * points a backend makes callable.
  */
 export function lowerModule(files: readonly string[], options: LowerOptions = {}): ModuleLowering {
-    const was = jsMath;
-    jsMath = options.jsMath ?? false;
+    const was = besideJs;
+    besideJs = options.besideJs ?? false;
     try {
         return lowered(files);
     } finally {
-        jsMath = was;
+        besideJs = was;
     }
 }
 

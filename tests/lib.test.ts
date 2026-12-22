@@ -49,9 +49,15 @@ describe('the library written in the language', () => {
             }
             for (const n of [0, 1, 2, 3.9, 7, NaN]) expect(text.repeat(s, n)).toBe(s.repeat(n));
             for (const n of [-1, Infinity]) expect(() => text.repeat(s, n)).toThrow(RangeError);
-            for (const i of [0, 1, -1, 1.5, NaN, 9, -9, -0]) expect(text.charFrom(s, i)).toBe(s.at(i));
+            for (const i of [0, 1, -1, 1.5, NaN, 9, -9, -0]) expect([text.charFrom(s, i), text.pointAt(s, i)]).toEqual([s.at(i), s.codePointAt(i)]);
+            expect(text.points(s)).toEqual([...s]);
         }
         for (const xs of [[], ['a'], ['a', 'b', 'c'], ['', '', ''], [undefined, 'x', null]] as string[][]) for (const by of ['', ',', '--']) expect(text.join(xs, by)).toBe(xs.join(by));
+        for (const c of [0, 65, 0xd800, 0xffff, 0x10000, 0x1f600, 0x10ffff]) expect(text.fromPoint(c)).toBe(String.fromCodePoint(c));
+        for (const c of [-1, 1.5, NaN, 0x110000]) expect(() => text.fromPoint(c)).toThrow(RangeError);
+        expect(() => text.noDigits()).toThrow(RangeError);
+        expect(() => text.noLength()).toThrow(RangeError);
+        for (const xs of [[], [1], [3, -0, 0, 7], [NaN, 1], [-0, 0]]) expect([text.largest(xs), text.least(xs)]).toEqual([Math.max(...xs), Math.min(...xs)]);
         expect(text.joinNumbers([1, NaN, -0, 1e21], ',')).toBe([1, NaN, -0, 1e21].join(','));
     });
 });

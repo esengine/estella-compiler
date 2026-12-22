@@ -772,6 +772,11 @@ export function textOp(op: StrOp, a: readonly unknown[]): unknown {
         case 'concat': case 'plus': return s + (a[1] as string);
         case 'fromNumber': return String(a[0] as number);
         case 'fromBool': return String(a[0] as boolean);
+        case 'toNumber': return Number(a[0]);
+        case 'parseFloat': return parseFloat(s);
+        case 'parseInt': return has(1) ? parseInt(s, n(1)) : parseInt(s);
+        case 'toFixed': return (a[0] as number).toFixed(n(1));
+        case 'toRadix': return (a[0] as number).toString(n(1));
         case 'show': return String(a[0]);
         case 'fromCharCode': return String.fromCharCode(...(a as number[]));
         case 'length': return s.length;

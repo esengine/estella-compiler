@@ -18,6 +18,7 @@ import {
 } from '../src/index';
 import { main } from '../src/cli';
 import { answerOf, codec, copyArgs, isArray, type Native } from './differential';
+import * as forms from './fixtures/forms';
 import * as source from './fixtures/functions';
 
 uninstallEngine();
@@ -53,8 +54,9 @@ describe('build', () => {
         const out = mkdtempSync(join(tmpdir(), 'estella-build-wasm-'));
         const report = build({ files: [FIXTURE], out, target: 'wasm', all: true });
         expect(report.compiled).toContain('sum');
-        // Objects stay JS behind the wrapper; the C target compiles them.
-        expect(report.kept.map((k) => k.name)).toEqual(expect.arrayContaining(['add', 'label']));
+        // Objects cross as what they are, in and out.
+        expect(report.compiled).toEqual(expect.arrayContaining(['add', 'length']));
+        expect(report.kept.map((k) => k.name)).toEqual(['label']);
         const wrapped = (await import(pathToFileURL(join(out, 'functions.js')).href)) as Native;
         const lowered = lowerModule([FIXTURE]);
         const { tuples, decode, encode } = codec(lowered, { calls: 60, seed: 41 });
@@ -589,7 +591,7 @@ it('is refused in C, what ECMAScript leaves of Math to each JS', () => {
     const file = join(mkdtempSync(join(tmpdir(), 'estella-math-')), 'math.ts');
     writeFileSync(file, MATH_TEXT);
     expect(lowerModule([file]).exports).toEqual([]);
-    const asked = lowerModule([file], { jsMath: true });
+    const asked = lowerModule([file], { besideJs: true });
     expect([asked.diagnostics, asked.exports]).toEqual([[], ['one', 'two', 'mixed', 'waves']]);
     // One that only asks is no faster for being compiled.
     expect(['mixed', 'waves'].map((n) => betterInJs(asked.fns, asked.hosted, n) !== null)).toEqual([false, true]);
@@ -612,5 +614,38 @@ it.skipIf(!findEmcc())('answers with its JS\'s own Math, to the bit', async () =
     for (let k = 0; k <= 22; k++) for (const x of xs) if (!Object.is(wasm.one!(k, x), plain.one!(k, x))) wrong.push(`${k} ${x}: ${String(wasm.one!(k, x))}, not ${String(plain.one!(k, x))}`);
     for (const x of xs.slice(0, 60)) for (const y of xs.slice(0, 60)) if (wasm.two!(x, y) !== plain.two!(x, y)) wrong.push(`${x} ${y}: ${String(wasm.two!(x, y))}, not ${String(plain.two!(x, y))}`);
     for (const n of [0, 1, 7, 1000, 2.5]) for (const f of ['mixed', 'waves']) if (!Object.is(wasm[f]!(n), plain[f]!(n))) wrong.push(`${f} ${n}`);
+    expect(wrong.slice(0, 5)).toEqual([]);
+}, 120_000);
+
+it.skipIf(!findEmcc())('answers everyday forms as TypeScript does, as WebAssembly', async () => {
+    const file = resolve(FIXTURE, '../forms.ts');
+    const dir = mkdtempSync(join(tmpdir(), 'estella-wasm-forms-'));
+    const report = build({ files: [file], out: join(dir, 'out'), target: 'wasm', all: true });
+    expect(report.kept).toEqual([]);
+    type Fns = Record<string, (...x: unknown[]) => unknown>;
+    const wasm = await import(pathToFileURL(join(dir, 'out', `${report.name}.js`)).href) as Fns, plain = forms as unknown as Fns;
+    const xs = [0, -0, 1, -1.5, 2.5, 7, 100, 1e-7, 123.456, 1e21, 2 ** 53, -(2 ** 60), 5e-324, 1.7976931348623157e308, NaN, Infinity];
+    const texts = ['', '12', ' 0x1f ', '-7.25e2', '.5px', 'Infinity', 'zz', '9007199254740993', '\ud83d\ude00b', '\ud800', `4503599627370496.5${'0'.repeat(900)}1`];
+    const lists = [[], [1], [3, -2, 0.5], [5, 5, NaN], [1e9, 2, 7, 8, 9]];
+    const wrong: string[] = [];
+    const one = (n: string, ...args: unknown[]): void => {
+        const [a, b] = [wasm, plain].map((m) => { try { return m[n]!(...args.map((x) => (Array.isArray(x) ? [...x] : x))); } catch (e) { return `threw ${(e as Error).name}`; } });
+        if (!Object.is(a, b)) wrong.push(`${n}(${args.map((x) => JSON.stringify(x) ?? String(x)).join(', ')}): ${String(a)}, not ${String(b)}`);
+    };
+    for (const x of xs) {
+        for (const n of ['enums', 'laterSwitch', 'readAny', 'fixed', 'shown', 'based', 'made', 'walked', 'corners', 'changing', 'methods']) one(n, x);
+        for (const d of [0, 3, 16, 36, 100, 101, NaN]) { one('fixedAt', x, d); one('basedAt', x, d); }
+        for (const y of xs) { one('size', x, y); one('hexOf', x, y); }
+        for (const l of lists) one('mostOf', l, x);
+        for (const s of texts.slice(0, 4)) one('later', x, s);
+    }
+    for (const n of [0, 1, 5, 12]) { one('options', n); one('filled', n); one('sizedArray', n); one('cutTo', [1, 2, 3], n); }
+    for (const n of [-1, 1.5, NaN]) { one('sizedArray', n); one('cutTo', [1, 2, 3], n); }
+    for (const s of texts) for (const n of ['read', 'readPlus', 'readFloat', 'readInt', 'readHex', 'readAny', 'letters', 'points', 'unpaired']) one(n, s);
+    for (const s of texts) for (const r of [2, 10, 16, 36, 37, 0]) one('readBase', s, r);
+    for (const l of lists) for (const s of ['', 'long']) one('enumIndex', l, s);
+    for (const l of lists) for (const n of ['enumFields', 'laterInLoop', 'placed', 'most']) one(n, l);
+    for (const x of [true, false, null, undefined]) one('readAny', x);
+    one('readEach', texts); one('readFlag', true); one('readMaybe', undefined); one('readMaybe', 4);
     expect(wrong.slice(0, 5)).toEqual([]);
 }, 120_000);

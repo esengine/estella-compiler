@@ -32,6 +32,18 @@ describe('what JS holds', () => {
         expect(lowered.hosted.has('counts')).toBe(true);
     });
 
+    it('makes only the function that hands on what may not be there throw, and none that calls the same callback', () => {
+        const file = join(mkdtempSync(join(tmpdir(), 'estella-hosts-')), 'module.ts');
+        writeFileSync(file, `export interface World { has(id: number): boolean; ready: Promise<void> }
+type Is = (id: number) => boolean;
+export function firstFree(start: number, taken: Is): number { let id = start; while (taken(id)) { id = (id + 1) % 100; if (id === start) throw new Error('none'); } return id; }
+export function some(xs: number[], is: Is): boolean { return is(xs[3]!); }
+export function free(w: World, xs: number[]): number { const is: Is = (id) => w.has(id); return some(xs, is) ? firstFree(xs.length, is) : -1; }
+`);
+        const l = lowerModule([file], { besideJs: true });
+        expect([l.diagnostics, l.exports, [...l.guarded]]).toEqual([[], ['firstFree', 'some', 'free'], ['some']]);
+    });
+
     it('leaves to JS what asks in a loop, and what does little', () => {
         const file = join(mkdtempSync(join(tmpdir(), 'estella-hosts-')), 'module.ts');
         writeFileSync(file, 'class D { f: Function[] = []; n = 1; get(i: number): number { return i; } }\n'
