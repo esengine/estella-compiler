@@ -52,6 +52,7 @@ type Ret = 'number' | 'string' | 'number[]' | 'Pt' | 'Pt[]';
 /** The one shape a generated module keeps in arrays. */
 // The function keeps Pt in an array, so the module holds it by reference wherever it appears.
 export const SHAPE = 'interface Pt { x: number; y: number; on: boolean }\nfunction ptKeep(ps: Pt[]): Pt[] { return ps; }\n'
+    + 'function ptAdd(a: Pt, b: Pt): Pt { return { x: a.x + b.x, y: a.y - b.y, on: a.on && b.on }; }\nfunction ptTurn(a: Pt, k: number): Pt { if (a.on) return { y: a.x * k, x: a.y, on: k > 1 }; return a; }\nfunction ptSum(a: Pt): number { return a.x + a.y * 2; }\n'
     + 'interface Bag { n: number; xs: number[]; pts: Pt[]; head: Pt; tag: string }\n'
     + `class Acc {
     n: number; log: number[] = []; last: Pt | null = null; cb: ((x: number) => number) | null = null; private tag = 'a';
@@ -172,6 +173,7 @@ class Generator {
 
     /** An object expression: an element (which may not be there), a local, a new one. */
     item(sc: Scope, depth: number): string {
+        if (depth < 2 && this.chance(0.18)) return this.chance(0.6) ? `ptAdd(${this.item(sc, depth + 1)}, ${this.item(sc, depth + 1)})` : `ptTurn(${this.item(sc, depth + 1)}, ${this.known(sc, depth + 1)})`;
         const roll = this.r();
         if (sc.items.length > 0 && (depth >= 2 || roll < 0.35)) return this.pick(sc.items);
         if (sc.objs.length > 0 && roll < 0.7) return `${this.pick(sc.objs)}[${this.index(sc)}]!`;
@@ -205,6 +207,18 @@ class Generator {
             case 'indexOf': return `${this.objList(sc, depth + 1, true)}.indexOf(${this.item(sc, depth + 1)})`;
             default: return sc.objs.length > 0 ? `${this.pick(sc.objs)}.push(${this.item(sc, depth + 1)})` : '0';
         }
+    }
+
+    /** An object of a statement's own, given another of itself a few times, and now and then one something else holds. */
+    private ownStmt(sc: Scope): string[] {
+        const o = this.fresh('o'), i = this.fresh('i'), w = this.pick(sc.writes);
+        const small = (): string => `{ x: ${this.known(sc, 2)}, y: ${this.pick(['1', `${o}.x`, this.known(sc, 2)])}, on: ${this.pick(['true', `!${o}.on`, this.cond(sc, 2)])} }`;
+        const first = `{ x: ${this.known(sc, 1)}, y: ${this.known(sc, 1)}, on: ${this.cond(sc, 2)} }`;
+        const next = this.pick([`ptAdd(${o}, ${small()})`, `ptTurn(${o}, ${this.known(sc, 2)})`, `ptAdd(ptTurn(${o}, 2), ${o})`, `{ x: ${o}.y, y: ${o}.x, on: ${o}.on }`, small(), this.item(sc, 1)]);
+        const also = this.pick([`${o}.x += ${this.known(sc, 2)};`, `${w} += ptSum(${o});`, `${w} += ptSum(ptAdd(${o}, ${this.item(sc, 2)}));`, `if (${this.cond(sc, 2)}) ${o}.on = !${o}.on;`, `const was = ${o}; ${o} = ptAdd(${o}, was); ${w} += was === ${o} ? 1 : was.x;`,
+            ...(sc.objs.length > 0 && !sc.loop ? [`${this.pick(sc.objs)}.push(${o});`] : [])]);
+        this.hasLoop = true;
+        return [`let ${o}: Pt = ${first};`, ...(sc.depth < 2 ? [`for (let ${i} = 0; ${i} < 3; ${i}++) { ${o} = ${next}; ${also} }`] : [`${o} = ${next};`, `{ ${also} }`]), `${w} += ${o}.x + (${o}.on ? ${o}.y : 1);`];
     }
 
     private objStmt(sc: Scope): string[] {
@@ -242,6 +256,7 @@ class Generator {
             sc.itemWrites.push(o);
             return [line];
         }
+        if (sc.writes.length > 0 && this.chance(0.4)) return this.ownStmt(sc);
         const l = this.pick(sc.objs);
         switch (this.pick(['field', 'field', 'compound', 'flag', 'set', 'push', 'pop', 'length', 'fill', 'repoint', 'swap'])) {
             case 'field': return [`(${this.item(sc, 1)}).${this.pick(['x', 'y'])} = ${this.expr(sc, 0)};`];

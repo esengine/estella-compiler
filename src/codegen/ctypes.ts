@@ -169,8 +169,8 @@ export function structTypedefs(defs: readonly StructDef[], { cycles: traced, ope
                         return node(t) ? `    if (es_m == 0) ${release} else if (es_m == 1) es_seen(es_o->${cField(n)});` : `    if (es_m != 1) ${release}`;
                     }), '}');
             }
-            out.push(`ES_ALLOC_FN ${T} *es_new_${d.name}(${params.join(', ') || 'void'}) {`,
-                `    ${T} *es_o = (${T} *)es_obj_alloc(sizeof(${T}), ${drop});`,
+            out.push(`ES_MAKE_FN ${T} *es_new_${d.name}(${params.join(', ') || 'void'}) {`,
+                `    ${T} *es_o = (${T} *)es_obj_make(sizeof(${T}), ${drop});`,
                 ...(cyclic.has(d.name) ? ['    es_o->es_hdr.size |= ES_CYCLIC;'] : []),
                 ...(open ? [`    es_o->es_hdr.size |= ES_SHAPED(${shapeNumber(defs, d.name)}u);`] : []),
                 ...d.fields.map(([n, t], k) => `    es_o->${cField(n)} = ${isRef(t) ? `${refFns(t).retain}(es_f${k}_${cField(n)})` : `es_f${k}_${cField(n)}`};`),

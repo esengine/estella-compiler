@@ -205,7 +205,8 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   A variable JS holds is read where the module exports it. Asking costs: a number some
   5 ns, an object 30, a string 140, being called with one 90. So a build leaves to JS what
   asks in a loop, and with it whatever does little (no loop, or a few passes known here):
-  a call costs more than that wins (`all: true` compiles it all the same); and
+  a call costs more than that wins; and what goes once over arrays of objects or numbers
+  it is handed, which are copied one by one (`all: true` compiles all of these); and
   what asks while it has copies of JS's own arrays and objects. Not yet: a function, an
   array or an object of the module's own handed over; a loop over one; `instanceof` and
   `in` of one; one kept in an object or an array of the module's;
@@ -292,6 +293,10 @@ A small function of numbers alone (no loop, no write, nothing that throws) is
 written where it is called (`src/inlineFns.ts`): its arguments and answer stay the
 integers they are, where a call hands doubles over. An argument given as nothing
 is taken as such, so `noise(x, y, seed)` leaves out what it does with a fourth.
+One that only reads the fields of objects and makes new ones is written in place
+as well, where the rest of its statement writes nothing; and an object that is
+then only ever read and written by one local is no object but its fields
+(`src/scalars.ts`): `p = add(p, scale(v, k))` allocates nothing.
 
 A counted loop whose passes are independent (`src/parallel.ts`: each array it
 writes is written and read only at `i + c`, every local it writes is declared in
@@ -336,13 +341,14 @@ interpreter and C emitter.
 | `uses.ts`, `bound.ts` | each set of types a generic function or class is used with, and the checker answering with its type parameters bound to them |
 | `host.ts`, `codegen/hostC.ts` | what compiled code asks of an object JS holds: each thing asked is a function of its own, a call that may do anything to every analysis, and an import in C |
 | `inlineFns.ts` | calls of small functions of numbers become what those do, before the C is written; the interpreters run them as they were, so the differential checks it |
+| `scalars.ts` | a local object nothing else holds becomes its fields, after `inlineFns.ts` |
 | `ssa.ts` | a module function as a control-flow graph in SSA form, with `pi` copies where branches compare, and `defined` ones where a field or a method has checked its object or string |
 | `ranges.ts` | range analysis over the SSA: each value's interval, whether it may be a fraction, NaN, -0 or a read from outside an array, and bounds against array lengths |
 | `facts.ts` | what the analysis proves, as the emitter asks it: locals held as integers, accesses that need no test, and the loops worth speculating in (a fast copy holding numbers that come in whole as int64, guarded, the loop as written behind it) |
 | `reprs.ts` | representation inference: whether each number is computed as an int32, a uint32, an int64 or a double, and how each local is held; the emitter converts only at the edges |
 | `codegen/` | `emitModuleC` (language, `functions.ts`) and `emitC` (ECS, `systems.ts`) share one emitter and one runtime. The emitter is layered, each layer a class over the one before: `emitState.ts` (lines, locals, temps, throws), `emitPlaces.ts` (numbers, fields, array elements, operand order, calls), `emitRefs.ts` (strings, arrays, objects, borrowed or owned), `emitLoops.ts` (fast copies, speculated regions, parallel loops), `emitFn.ts` (expressions, statements, a module function), `emitSystem.ts` (row loops, commands, events); `ctypes.ts` names EIR types in C, `walk.ts` asks questions of statements |
 | `ownership.ts` | which locals of strings, arrays and objects borrow what they hold (no count), and which string locals are only a span of another: ones that take only what something else holds, live across nothing that could let go of it (liveness over the SSA, by type) |
-| `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask; and which array parameters are only read, which the wrapper does not copy back |
+| `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask; which array parameters are only read, and which fields and kinds of array a function may write: what the wrapper copies back |
 | `lib/text.ts`, `lib.ts` | methods of strings and arrays written in the language, kept lowered in `src/lib.generated.ts`: `ESTELLA_LIB_WRITE=1` with `tests/lib.test.ts` writes it again |
 | `runtime/*.h`, `runtime.ts` | the runtime the emitted C runs on (Math, strings, arrays, objects), as C files; `runtime.ts` puts the parts a module needs together, from the copy `node tools/embed-runtime.mjs` writes into `src/runtime.generated.ts` |
 | `engine.ts`, `abi.ts`, `builtins.ts`, `moduleState.ts` | ECS dialect only |
@@ -407,6 +413,7 @@ pnpm typecheck
 - `borrow.test.ts` — locals that borrow and ones that must own: each owning case lets go of what the local holds while it is still needed (pop, a replaced element, a rewritten field, a call that writes, a length set to 0), the three ways with nothing left alive; and which locals the analysis lets borrow;
 - `defined.test.ts` — objects and strings known not to be undefined: a field or a method checks its object or string once, a later statement reads on without, and within one expression (whose order C does not keep) or after a check on one path each still checks; the three ways;
 - `spans.test.ts` — strings added to in place while something else holds the old one, parts of strings read after it changed, the three ways; and 30,000 numbers written as `String` writes them;
+- `scalars.test.ts` — small functions of objects, objects kept as their fields, chains and pairs read without a count, each beside ones that do escape, the three ways;
 - `speed.test.ts` — what is made faster, the three ways: small functions of every shape written where they are called, and indices of pictures of any size, none, negative or a part;
 - `regions.test.ts` — loops speculated in, the three ways: whole or fractional at the entry and partway through, left by break and return, two in one function, one in a function that calls itself;
 - `runtime.test.ts` — the embedded runtime is the files as they are, and every header a module can get compiles alone with `-Wall -Wextra -Werror`, natively, counting what is alive and on the engine's heap;

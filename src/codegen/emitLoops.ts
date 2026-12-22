@@ -51,7 +51,11 @@ export abstract class LoopEmitter extends RefEmitter {
         if (isRef(l.type)) {
             // The new value first (it may be made of the old, or be the old), then the old one let go.
             const t = this.temp('s');
-            this.line(indent, `{ ${cType(l.type)}${t} = ${this.strOwned(value)}; ${refFns(l.type).release}(${cName(l)}); ${cName(l)} = ${t}; }`);
+            // `head = { ..., next: head }`: what it held is in a field of the new one now, its count with it.
+            const bare = (x: Expr): Expr => (x.e === 'as' ? bare(x.v) : x);
+            const made = bare(value);
+            const kept = l.type.k === 'obj' && made.e === 'object' && made.fields.some(([, v]) => { const x = bare(v); return x.e === 'read' && x.place.p === 'local' && x.place.id === l.id; });
+            this.line(indent, `{ ${cType(l.type)}${t} = ${this.strOwned(value)}; ${kept ? 'es_obj_moved' : refFns(l.type).release}(${cName(l)}); ${cName(l)} = ${t}; }`);
             return;
         }
         if (!(this.spec?.guarded.has(st) && this.spec.speculated.has(l.id) && this.intLocal(l.id))) {

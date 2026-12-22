@@ -12,6 +12,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
 import {
     CFLAGS, build, compilerFlags, findEmcc, findHostCC, lowerModule, uninstallEngine, type FnArg,
 } from '../src/index';
@@ -501,4 +502,57 @@ export function text(x: number): string { return \`\${x}\`; }
     }
     expect([m.maybe!(undefined), m.maybe!(null), m.maybe!('undefined'), m.maybe!('')]).toEqual([undefined, null, 'undefined', '']);
     for (const x of [0, -0, 0.1, 1e21, 1.5e-7, NaN, -Infinity, 123456.789, 2 ** 53]) expect(m.text!(x)).toBe(String(x));
+}, 120_000);
+
+it.skipIf(!findEmcc())('reads back what a call may have written of the objects handed to it, and no more', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'estella-wasm-objects-'));
+    const file = join(dir, 'things.ts');
+    writeFileSync(file, `
+interface Thing { x: number; on: boolean; name: string; next: Thing | null; tags: string[]; spare?: number }
+interface Pair { a: Thing; b: Thing; all: Thing[] }
+function mark(t: Thing, k: number): void { t.x += k; }
+export function total(us: Thing[]): number { let s = 0; for (const u of us) s += u.on ? u.x : u.name.length; return s; }
+export function marked(us: Thing[], k: number): void { for (const u of us) if (u.on) mark(u, k); }
+export function named(p: Pair): void { p.a.name += '!'; p.b.on = !p.b.on; }
+export function linked(p: Pair, k: number): Thing | null { const made: Thing = { x: k, on: true, name: 'made', next: p.a, tags: ['t'] }; p.b.next = made; return made.next; }
+export function shuffled(us: Thing[]): Thing { const last = us.pop()!; us[0] = last; us.push({ ...last, x: 7, next: last }); return last; }
+export function tagged(us: Thing[]): number { for (const u of us) u.tags.push(u.name); return us.length; }
+export function spared(t: Thing): void { t.spare = (t.spare ?? 4) + 1; }
+`);
+    const report = build({ files: [file], out: join(dir, 'out'), target: 'wasm', all: true });
+    expect(report.kept).toEqual([]);
+    const text = readFileSync(join(dir, 'out', `${report.name}.js`), 'utf8');
+    const of = (name: string): string => /new __estella_Held\((.*?)\);/.exec(text.slice(text.indexOf(`export function ${name}(`)))![1]!;
+    expect(JSON.parse(of('total'))).toEqual({ shapes: {}, kinds: {} });
+    expect(JSON.parse(of('marked'))).toEqual({ shapes: { Thing: 1 }, kinds: {} });
+    expect(JSON.parse(of('tagged'))).toEqual({ shapes: {}, kinds: { S: 1 } });
+    const js = join(dir, 'things.mjs');
+    writeFileSync(js, ts.transpileModule(readFileSync(file, 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText);
+    type Fns = Record<string, (...x: unknown[]) => unknown>;
+    const [wasm, plain] = [await import(pathToFileURL(join(dir, 'out', `${report.name}.js`)).href) as Fns, await import(pathToFileURL(js).href) as Fns];
+    interface Thing { x: number; on: boolean; name: string; next: Thing | null; tags: string[]; spare?: number }
+    const world = (): { us: Thing[]; pair: { a: Thing; b: Thing; all: Thing[] } } => {
+        const tags = ['shared'];
+        const us = [0, 1, 2, 3].map((i): Thing => ({ x: i + 0.5, on: i % 2 === 0, name: `n${i}`, next: null, tags: i < 2 ? tags : [] }));
+        us[1]!.next = us[3]!;
+        us[3]!.next = us[1]!;
+        us.push(us[2]!);
+        return { us, pair: { a: us[0]!, b: us[1]!, all: us } };
+    };
+    /** Every object and array reached, numbered where first seen: two names for one are one number. */
+    const shown = (...roots: unknown[]): string => {
+        const ids = new Map<unknown, number>();
+        return JSON.stringify(roots, (_, v: unknown) => {
+            if (typeof v !== 'object' || v === null || v === roots) return v;
+            if (ids.has(v)) return `#${ids.get(v)!}`;
+            ids.set(v, ids.size);
+            return v;
+        });
+    };
+    const run = (fns: Fns): string[] => {
+        const w = world(), p = w.pair;
+        const calls: [string, unknown[]][] = [['total', [w.us]], ['marked', [w.us, 2]], ['named', [p]], ['linked', [p, 5]], ['spared', [w.us[2]]], ['spared', [w.us[2]]], ['tagged', [w.us]], ['shuffled', [w.us]], ['named', [{ a: w.us[1], b: w.us[1], all: [] }]], ['total', [w.us]]];
+        return calls.map(([name, args]) => { const r = fns[name]!(...args); return `${name} ${shown(r, w)}`; });
+    };
+    expect(run(wasm)).toEqual(run(plain));
 }, 120_000);

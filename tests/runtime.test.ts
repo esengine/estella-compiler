@@ -77,7 +77,7 @@ describe('each runtime header compiles on its own, with no warning', () => {
  */
 describe('small blocks', () => {
     const cc = findHostCC();
-    it.skipIf(!cc)('are given again, to strings and objects alike, never two at once, and kept up to their limit', () => {
+    it.skipIf(!cc)('are given again, to strings and objects alike, never two at once, and their chunks given back when all are', () => {
         const dir = mkdtempSync(join(tmpdir(), 'estella-small-'));
         const src = join(dir, 'small.c');
         writeFileSync(src, `${moduleHeader(null, { strings: true, objects: true })}
@@ -113,13 +113,18 @@ int main(void) {
         /* Let go of in an order unlike the one made in, so each class's blocks come back mixed. */
         for (k = 0; k < N; k++) { es_release(strs[(k * 37) % N]); es_obj_release(objs[(k * 53) % N]); }
     }
-    for (c = 0; c < ES_POOL_CLASSES; c++) if (es_pooled[c] > ES_POOL_KEEP) bad++;
-    /* More of one class let go of than are kept: the rest freed, the count at its limit. */
+    for (c = 0; c < ES_POOL_CLASSES; c++) if (es_pools[c].used != 0u || es_pools[c].made > ES_POOL_KEEP) bad++;
+    /* More of one class than are kept: its chunks given back with the last of them, and not before. */
     {
         static es_str *many[3000];
         for (k = 0; k < 3000; k++) many[k] = es_str_alloc(3);
-        for (k = 0; k < 3000; k++) es_release(many[k]);
-        if (es_pooled[(ES_STR_BYTES(3) + 15u) / 16u - 1u] != ES_POOL_KEEP) bad++;
+        es_pool *of = &es_pools[(ES_STR_BYTES(3) + 15u) / 16u - 1u];
+        for (k = 1; k < 3000; k++) es_release(many[k]);
+        if (of->used != 1u || of->made < 3000u || many[0]->len != 3u) bad++;
+        es_release(many[0]);
+        if (of->used != 0u || of->made != 0u || of->chunks) bad++;
+        for (k = 0; k < 3000; k++) { many[k] = es_str_alloc(3); es_units(many[k])[0] = (uint16_t)k; }
+        for (k = 0; k < 3000; k++) { if (many[k]->u[0] != (uint16_t)k) bad++; es_release(many[k]); }
     }
     printf("%d\\n", bad);
     return 0;
@@ -185,7 +190,7 @@ int main(void) {
     for (c = 0; c < ES_POOL_CLASSES; c++) {
         void *p;
         int i;
-        for (p = es_pool[c]; p; p = *(void **)p) for (i = 0; i < 64; i++) if (engine_made[i] == p) bad++;
+        for (p = es_pools[c].kept; p; p = *(void **)p) for (i = 0; i < 64; i++) if (engine_made[i] == p) bad++;
     }
     printf("%d\\n", bad);
     return 0;

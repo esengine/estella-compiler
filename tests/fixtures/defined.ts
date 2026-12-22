@@ -8,7 +8,7 @@
 
 interface Pt { x: number; y: number }
 
-function two(a: number, b: number): number { return a * 3 + b; }
+function two(a: number, b: number): number { let t = b; for (let i = 0; i < 3; i++) t += a; return t; }
 
 /** Both fields in one call: C may read either first, so each checks. */
 export function inOneCall(ps: Pt[], k: number): number {

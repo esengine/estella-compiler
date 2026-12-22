@@ -105,7 +105,7 @@ export class Reprs {
             case 'read': return e.place.p === 'local' ? this.inputs.local(e.place.id) : 'f64';
             case 'len': return 'i64';
             // Of a string, an array or a typed array held as a value: a uint32_t in each.
-            case 'strop': if (e.op === 'charCodeAt' && this.inputs.inside(e.args[1]!)) return 'i32'; // falls through
+            case 'strop': return e.op === 'charCodeAt' && this.inputs.inside(e.args[1]!) ? 'i32' : e.op === 'length' ? 'i64' : 'f64';
             case 'lop': case 'bop': return e.op === 'length' ? 'i64' : 'f64';
             case 'index': {
                 // An element of an integer array, where the access is proved inside (no undefined, which is NaN):

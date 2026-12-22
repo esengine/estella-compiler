@@ -20,6 +20,7 @@ import { moduleState } from './literals';
 import { counted as holdsCounted, mayThrow, crossing, refPartsOf, refRuntimeOf, type RefParts } from './refParts';
 import type { Unit } from './emitState';
 import { inlineFns } from '../inlineFns';
+import { splitObjects } from '../scalars';
 import { HOST_PRELUDE, hostExports, hostFunctions } from './hostC';
 import { FnEmitter } from './emitFn';
 
@@ -120,7 +121,7 @@ export function emitModuleC(
                 throw new Error(`codegen: '${name}' cannot be a C symbol; rename the export`);
             }
         }
-        const fns = inlineFns(lowered);
+        const fns = splitObjects(inlineFns(lowered), structs);
         // The module's variables take their first values together: one's may be made of another's.
         const starts = [...fns.keys()].filter((n) => n.startsWith(START));
         const stateful = usesState(reachableFns(fns, exports).map((f) => f.body));
@@ -131,7 +132,7 @@ export function emitModuleC(
         const layout: AbiLayout = { comps: new Map(), resources: new Map() };
         const offsets = new Map<string, number>();
         // What the range analysis proves decides int64 locals and untested accesses.
-        const facts = moduleFacts(fns);
+        const facts = moduleFacts(fns, new Set(exports));
         // What the module holds: its functions, and the shapes held by reference, whose fields may be arrays.
         const boxedDefs = [...structs.values()].filter((d) => d.boxed);
         const held = refPartsOf(reached, boxedDefs);
@@ -140,11 +141,11 @@ export function emitModuleC(
         const counted = holdsCounted(parts);
         const throws = mayThrow(parts);
         // What each function may write or throw (effects.ts): the order of operands, the tests after calls, threads.
-        const effects = moduleEffects(fns, parts.nilStrings);
+        const effects = moduleEffects(fns, parts.nilStrings, (name, e) => { const r = facts.get(name)?.range(e); return !r || r.undef || r.nul === true; });
         const literals = new Map<string, string>();
         const error = boxedDefs.find((d) => d.error);
         const unit: Unit = {
-            layout, offsets, literals, structDefs: structs, pure: effects.pure, throwers: effects.throws, undefStrings: parts.nilStrings,
+            layout, offsets, literals, structDefs: structs, pure: effects.pure, throwers: effects.throws, writers: effects.writes, raisers: effects.raises, undefStrings: parts.nilStrings,
             throwNames: new Map(), catches: JSON.stringify(reached.map((f) => f.body)).includes('"s":"try"'),
         };
         const hosts = reached.filter((f) => f.host);

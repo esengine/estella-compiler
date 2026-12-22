@@ -332,6 +332,7 @@ export interface Ranges {
     /** What the analysis took the function's callers to pass, and the module to hold: a region reads it again. */
     readonly paramUndef: (index: number) => boolean;
     readonly strings: ReadonlySet<string>;
+    readonly open: boolean;
 }
 
 const WIDEN = [-(2 ** 53), -4294967296, -2147483648, -1, 0, 1, 2147483647, 4294967295, 2 ** 53];
@@ -357,6 +358,8 @@ export function analyzeRanges(
     assume: ReadonlyMap<ValueId, Bounds> = new Map(),
     /** The fields (`Shape.name`) some function of the module may store an undefined string in. */
     strings: ReadonlySet<string> = new Set(),
+    /** Whether something outside the module may call it, and pass it what no call here shows. */
+    open = true,
 ): Ranges {
     const assumed = new Set<ValueId>();
     const ranges = new Map<ValueId, Range>();
@@ -393,9 +396,9 @@ export function analyzeRanges(
         switch (i.op) {
             // A string's or an object's range is only whether it may be undefined (an array's element that was not there).
             // An object a caller outside the module passes may be es_undefined, which no call here shows, and a field
-            // of it read unchecked would read no object: always, for an object. A string undefined is a string still.
+            // of it read unchecked would read no object: always, in a function one may call. A string undefined is a string still.
             case 'param': return i.type.k === 'f64' ? { ...TOP, undef: paramUndef(i.index) }
-                : i.type.k === 'obj' ? { ...NONE, undef: true } : i.type.k === 'string' ? { ...NONE, undef: paramUndef(i.index) } : NONE;
+                : i.type.k === 'obj' ? { ...NONE, undef: open || paramUndef(i.index) } : i.type.k === 'string' ? { ...NONE, undef: paramUndef(i.index) } : NONE;
             case 'const': return typeof i.value === 'number' ? exact(i.value) : NONE;
             case 'dead': return NONE;
             case 'neg': return neg(a[0]!);
@@ -533,7 +536,7 @@ export function analyzeRanges(
         const t = f.blocks[b]!.term!;
         if (t.k === 'return' && t.value !== null) returns = join(returns, get(t.value));
     }
-    return { of: get, returns, reachable, assumed, paramUndef, strings };
+    return { of: get, returns, reachable, assumed, paramUndef, strings, open };
 }
 
 /** The bound a speculated value is checked against: an int64 holds it and a sum of two. */
@@ -564,6 +567,8 @@ export function analyzeModule(
     fns: ReadonlyMap<string, SsaFn>,
     /** Per function, the values to assume (see analyzeRanges). */
     assume: ReadonlyMap<string, ReadonlyMap<ValueId, Bounds>> = new Map(),
+    /** The functions something outside the module may call; left out, any. */
+    exports: ReadonlySet<string> | null = null,
 ): Map<string, Ranges> {
     // A parameter may be undefined when some call passes it an outside read: which
     // calls do is only known once their callers are analysed, so to a fixpoint.
@@ -588,7 +593,7 @@ export function analyzeModule(
                         return guesses.get(callee) ?? NONE;
                     }
                     return of(callee).returns;
-                }, (k) => undefParams.get(name)?.has(k) ?? false, assume.get(name), strings);
+                }, (k) => undefParams.get(name)?.has(k) ?? false, assume.get(name), strings, exports === null || exports.has(name));
                 analysing.delete(name);
                 out.set(name, r);
             }
@@ -634,7 +639,7 @@ export function analyzeModule(
  */
 export function analyzeRegion(f: SsaFn, module: ReadonlyMap<string, Ranges>, assume: ReadonlyMap<ValueId, Bounds>): Ranges {
     const own = module.get(f.name)!;
-    return analyzeRanges(f, (callee) => module.get(callee)!.returns, own.paramUndef, assume, own.strings);
+    return analyzeRanges(f, (callee) => module.get(callee)!.returns, own.paramUndef, assume, own.strings, own.open);
 }
 
 /**

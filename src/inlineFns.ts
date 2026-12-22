@@ -12,33 +12,43 @@
  *          run. So it may run before the statement it is part of, and where the call was in an arm not taken. What it
  *          reads of a typed array is read early, so only in a statement that writes nothing first.
  *
+ *          One of objects is taken as well, where it only reads their fields and makes new ones: its own part of a
+ *          statement is then all that could tell when it ran, so the rest must write nothing, and where the module
+ *          catches what is thrown, nothing before it may throw. What it makes that nothing holds is then no object at all (scalars.ts).
+ *
  *          The interpreters run the functions as they were lowered: the differential checks this pass as it does the C.
  */
 import { bindsIn, bodiesOf, BOOL, partsOf, type EirFn, type Expr, type Local, type Place, type Stmt } from './eir';
 
 /** The most a function taken into others has, in expressions; and the most taken into one. */
 const SMALL = 300;
+const SMALL_OF_OBJECTS = 120;
 const ROOM = 2400;
 
 const plainType = (t: Local['type']): boolean => t.k === 'f64' || t.k === 'bool';
+const takenType = (t: Local['type']): boolean => plainType(t) || t.k === 'obj';
 
-/** What an expression is, asked of all its parts: how many, and whether it is of numbers alone, and reads an array. */
-interface Kind { size: number; pure: boolean; loads: boolean }
+/** What an expression is, asked of all its parts: how many, and whether it is of numbers alone, and reads an array. `objects`: it reads one's field or makes one, so it may throw, and what it reads may be written. */
+interface Kind { size: number; pure: boolean; loads: boolean; objects: boolean }
 function look(e: Expr, out: Kind): void {
     out.size++;
     switch (e.e) {
         case 'const': if (typeof e.value !== 'number' && typeof e.value !== 'boolean') out.pure = false; break;
-        case 'read': if (e.place.p !== 'local' || !plainType(e.type)) out.pure = false; break;
+        case 'read': if (e.place.p !== 'local') out.pure = false; break;
+        case 'oop': if (e.op === 'set') out.pure = false; out.objects = true; break;
+        case 'object': case 'needs': out.objects = true; break;
+        case 'nil': break;
         case 'index': case 'len': if (e.arr.p !== 'local') out.pure = false; out.loads = true; break;
         case 'call': if (e.target.k !== 'math') out.pure = false; break;
         case 'bin': case 'logic': case 'neg': case 'not': case 'select': case 'as': case 'isnil': case 'nileq': break;
         default: out.pure = false; break;
     }
-    if (!plainType(e.type)) out.pure = false;
+    if (e.type.k === 'obj') out.objects = true;
+    else if (!plainType(e.type)) out.pure = false;
     for (const p of partsOf(e)) look(p, out);
 }
 
-const kindOf = (e: Expr): Kind => { const k: Kind = { size: 0, pure: true, loads: false }; look(e, k); return k; };
+const kindOf = (e: Expr): Kind => { const k: Kind = { size: 0, pure: true, loads: false, objects: false }; look(e, k); return { ...k, pure: k.pure && !k.objects }; };
 
 /** Whether every path through `list` ends in a return, with nothing but numbers worked out on the way. */
 function takes(list: readonly Stmt[], k: Kind): boolean {
@@ -70,9 +80,9 @@ const returns = (list: readonly Stmt[]): boolean => list.some((s) => s.s === 're
 
 /** What `f` is if it may be taken where it is called, or null. */
 function takenOf(f: EirFn): Kind | null {
-    if (f.host || !plainType(f.ret) || !f.params.every((p) => plainType(p.type) || p.type.k === 'array') || !f.locals.every((l) => plainType(l.type))) return null;
-    const k: Kind = { size: 0, pure: true, loads: false };
-    return takes(f.body, k) && k.pure && k.size <= SMALL ? k : null;
+    if (f.host || !takenType(f.ret) || !f.params.every((p) => takenType(p.type) || p.type.k === 'array') || !f.locals.every((l) => takenType(l.type))) return null;
+    const k: Kind = { size: 0, pure: true, loads: false, objects: false };
+    return takes(f.body, k) && k.pure && k.size <= (k.objects ? SMALL_OF_OBJECTS : SMALL) ? k : null;
 }
 
 /** An expression rebuilt with each of its parts given by `to`. */
@@ -92,17 +102,18 @@ export function mapParts(e: Expr, to: (x: Expr) => Expr): Expr {
 
 /** A number read of a string or an array of numbers: it writes nothing, though it may throw where there is none. */
 const reading = (e: Expr): boolean => e.type.k === 'f64' && !e.type.nil && ((e.e === 'strop' && (e.op === 'length' || e.op === 'charCodeAt')) || (e.e === 'lop' && (e.op === 'get' || e.op === 'length')));
-/** Whether `e` works out a number, but for such readings of what locals hold. */
-const readable = (e: Expr): boolean => (reading(e) ? partsOf(e).every((p) => (p.e === 'read' && p.place.p === 'local') || readable(p)) : kindOfOne(e) && partsOf(e).every(readable));
-const kindOfOne = (e: Expr): boolean => ['const', 'bin', 'neg'].includes(e.e) || (e.e === 'read' && e.place.p === 'local') || (e.e === 'call' && e.target.k === 'math');
-
-/** Whether anything in `e` may write, throw or be seen to run: what an array is read before must not. */
+/** Whether anything in `e` may write or be seen to run, though it may throw: what an array or a field is read before must not. */
 function quiet(e: Expr, taken: ReadonlyMap<string, Kind>): boolean {
     if (e.e === 'call' && e.target.k === 'fn' && !taken.has(e.target.name)) return false;
-    if (reading(e)) return partsOf(e).every((p) => quiet(p, taken));
-    if (['lop', 'cop', 'oop', 'bop', 'host', 'object', 'needs'].includes(e.e)) return false;
+    const still = reading(e) || (e.e === 'oop' && e.op !== 'set') || e.e === 'object' || e.e === 'needs' || (e.e === 'lop' && (e.op === 'get' || e.op === 'at' || e.op === 'length'));
+    if (!still && ['lop', 'cop', 'oop', 'bop', 'host', 'object', 'needs'].includes(e.e)) return false;
     return partsOf(e).every((p) => quiet(p, taken));
 }
+/** Whether `e` itself, its parts aside, may throw. */
+const throwing = (e: Expr): boolean => (e.e === 'oop' && e.op !== 'same') || e.e === 'needs' || e.e === 'strop' || e.e === 'lop' || e.e === 'cop' || e.e === 'bop' || e.e === 'host' || (e.e === 'call' && e.target.k === 'fn');
+
+/** What a statement does last of all, once its parts are worked out: a field, an element or a push of `e`'s own. */
+const lastly = (e: Expr): boolean => (e.e === 'oop' && e.op === 'set') || (e.e === 'lop' && (e.op === 'set' || e.op === 'push'));
 
 /** `f` called with nothing for the parameters `none` says: what it does then, or null where a parameter is given a value in it. */
 function without(f: EirFn, none: ReadonlyMap<number, Expr>): EirFn | null {
@@ -155,8 +166,12 @@ class Taker {
     private still = false;
     /** Whether what is at hand runs whenever its statement does. */
     private always = true;
+    /** Whether something evaluated before what is at hand may throw, where the module catches: nothing that may is put before it. */
+    private risky = false;
+    /** Whether a call was written in place. */
+    changed = false;
 
-    constructor(private readonly fns: ReadonlyMap<string, EirFn>, private readonly taken: ReadonlyMap<string, Kind>, f: EirFn) {
+    constructor(private readonly fns: ReadonlyMap<string, EirFn>, private readonly taken: ReadonlyMap<string, Kind>, f: EirFn, private readonly catches: boolean) {
         this.next = Math.max(-1, ...[...f.params, ...f.locals].map((l) => l.id)) + 1;
     }
 
@@ -188,8 +203,9 @@ class Taker {
 
     private open<T>(es: readonly Expr[], run: () => T): T {
         this.bound = new Set(es.flatMap((e) => bindsIn(e).map((b) => b.id)));
-        this.still = es.every((e) => quiet(e, this.taken));
+        this.still = es.flatMap((e) => (lastly(e) ? partsOf(e) : [e])).every((e) => quiet(e, this.taken));
         this.always = true;
+        this.risky = false;
         return run();
     }
 
@@ -199,17 +215,18 @@ class Taker {
         const out = this.open(es, () => es.map((e) => this.expr(e)));
         const first = this.before;
         this.before = outer;
-        return [...first, made(out)];
+        return settled(first, out, made);
     }
 
     private expr(e: Expr): Expr {
-        const { always } = this;
+        const { always, risky } = this;
         const x = mapParts(e, (p) => {
             this.always = always && !((e.e === 'select' && p !== e.cond) || (e.e === 'logic' && p !== e.l));
             const out = this.expr(p);
             this.always = always;
             return out;
         });
+        this.risky ||= this.catches && throwing(e);
         if (x.e !== 'call' || x.target.k !== 'fn') return x;
         let f = this.fns.get(x.target.name);
         if (!f) return x;
@@ -227,10 +244,15 @@ class Taker {
         if (!kind || kind.size > this.room) return x;
         const to = f;
         const args = given.map((a, i) => (to.params[i]!.type.k === 'array' ? null : kindOf(a)));
+        // What reads an object, or is given what does, runs before the rest of its statement: all of it must be still.
+        const early = always && this.still && !risky;
         const ready = given.every((a, i) => (args[i] === null ? a.e === 'read' && a.place.p === 'local'
-            : (args[i]!.pure ? !args[i]!.loads || this.still : always && this.still && readable(a)) && !readsAny(a, this.bound)));
-        if (!ready || (kind.loads && !this.still)) return x;
+            : (args[i]!.pure ? !args[i]!.loads || this.still : early && bindsIn(a).length === 0) && !readsAny(a, this.bound)));
+        if (!ready || (kind.loads && !this.still) || (kind.objects && !early)) return x;
         this.room -= kind.size;
+        this.changed = true;
+        // What it was given is worked out before what comes next, and so is all it does.
+        this.risky = risky;
         return this.take(to, given);
     }
 
@@ -249,8 +271,8 @@ class Taker {
         scan(f.body);
         f.params.forEach((p, i) => {
             const a = args[i]!;
-            // A constant, or an array, is itself; any other is worked out once.
-            if (p.type.k === 'array' || (a.e === 'const' && !written.has(p.id))) { as.set(p.id, a); return; }
+            // A constant, an array, or an object by its name, is itself; any other is worked out once.
+            if (p.type.k === 'array' || ((a.e === 'const' || (p.type.k === 'obj' && named(a))) && !written.has(p.id))) { as.set(p.id, a); return; }
             const l = this.local(p);
             this.before.push({ s: 'let', id: l.id, value: a });
             as.set(p.id, read(l));
@@ -266,7 +288,11 @@ class Taker {
         const last = f.body[f.body.length - 1]!;
         if (last.s === 'return' && !f.body.slice(0, -1).some((s) => s.s === 'if' && (returns(s.then) || returns(s.otherwise)))) {
             this.before.push(...f.body.slice(0, -1).map(given));
-            return expr(last.value!);
+            const value = expr(last.value!);
+            if (f.ret.k !== 'obj' || named(value)) return value;
+            const l = this.local({ id: 0, name: 'made', type: f.ret });
+            this.before.push({ s: 'let', id: l.id, value });
+            return read(l);
         }
         const answer = this.local({ id: 0, name: 'answer', type: f.ret });
         const ended = (list: readonly Stmt[]): Stmt[] => {
@@ -282,9 +308,32 @@ class Taker {
             }
             return out;
         };
-        this.before.push({ s: 'let', id: answer.id, value: f.ret.k === 'bool' ? { e: 'const', value: false, type: f.ret } : { e: 'const', value: 0, type: f.ret } }, ...ended(f.body));
+        // An object is one from the first: every way through gives one.
+        if (f.ret.k !== 'obj') this.before.push({ s: 'let', id: answer.id, value: f.ret.k === 'bool' ? { e: 'const', value: false, type: f.ret } : { e: 'const', value: 0, type: f.ret } });
+        this.before.push(...ended(f.body));
         return read(answer);
     }
+}
+
+/** An object by the name of a local that holds it. */
+const named = (e: Expr): boolean => (e.e === 'as' ? named(e.v) : e.e === 'read' && e.place.p === 'local');
+
+/** `made(out)` after `first`: a new object `first` ends by naming, for `out` to take straight away, is given as it is. */
+function settled(first: readonly Stmt[], out: readonly Expr[], made: (es: readonly Expr[]) => Stmt): Stmt[] {
+    const last = first[first.length - 1];
+    if (last?.s !== 'let' || last.value.e !== 'object') return [...first, made(out)];
+    const count = (e: Expr): number => (e.e === 'read' && e.place.p === 'local' && e.place.id === last.id ? 1 : partsOf(e).reduce((n, p) => n + count(p), 0));
+    if (out.reduce((n, e) => n + count(e), 0) !== 1) return [...first, made(out)];
+    let given = false;
+    const give = (e: Expr): Expr => {
+        if (e.e === 'as') return { ...e, v: give(e.v) };
+        if (count(e) === 0 || e.e !== 'read') return e;
+        given = true;
+        return last.value;
+    };
+    const end = out[out.length - 1]!;
+    const now = [...out.slice(0, -1), lastly(end) && end.e !== 'read' ? { ...end, args: (end as Expr & { e: 'oop' }).args.map((a, k, all) => (k === all.length - 1 ? give(a) : a)) } as Expr : give(end)];
+    return given ? [...first.slice(0, -1), made(now)] : [...first, made(out)];
 }
 
 const readsAny = (e: Expr, ids: ReadonlySet<number>): boolean => ids.size > 0 && ((e.e === 'read' && e.place.p === 'local' && ids.has(e.place.id)) || partsOf(e).some((p) => readsAny(p, ids)));
@@ -293,6 +342,7 @@ const readsAny = (e: Expr, ids: ReadonlySet<number>): boolean => ids.size > 0 &&
 export function inlineFns(fns: ReadonlyMap<string, EirFn>): Map<string, EirFn> {
     const out = new Map(fns);
     const taken = new Map<string, Kind>();
+    const catches = [...fns.values()].some((f) => JSON.stringify(f.body).includes('"s":"try"'));
     // One that calls only what is taken is itself of numbers alone once those are written in it: a round for each depth.
     for (let round = 0; round < 6; round++) {
         let more = false;
@@ -300,9 +350,9 @@ export function inlineFns(fns: ReadonlyMap<string, EirFn>): Map<string, EirFn> {
         if (!more) break;
         for (const [name, f] of out) {
             if (f.host || !JSON.stringify(f.body).includes('"k":"fn"')) continue;
-            const t = new Taker(out, taken, f);
+            const t = new Taker(out, taken, f, catches);
             const body = t.list(f.body);
-            if (t.locals.length > 0 || body.length !== f.body.length) out.set(name, { ...f, body, locals: [...f.locals, ...t.locals] });
+            if (t.changed) out.set(name, { ...f, body, locals: [...f.locals, ...t.locals] });
         }
     }
     return out;

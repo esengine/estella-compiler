@@ -232,7 +232,7 @@ export abstract class PlaceEmitter extends EmitterState {
     /** A call's arguments in C, in JS's order: an array is its address and its length. */
     protected callParts(e: Expr & { e: 'call' }): { pre: string[]; vals: string[] } {
         // A function that writes nothing lets go of nothing a caller holds: what it is given is borrowed.
-        const pure = e.target.k === 'fn' && this.unit.pure.has(e.target.name);
+        const pure = e.target.k === 'fn' && !this.unit.writers.has(e.target.name);
         return this.ordered(e.args, (c, a) => (a.type.k === 'array' && a.e === 'read'
             ? `${this.arrayOf(a.place).name}, ${this.arrayOf(a.place).name}_len` : c), pure);
     }

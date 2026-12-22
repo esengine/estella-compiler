@@ -40,6 +40,9 @@ export interface Unit {
     readonly pure: ReadonlySet<string>;
     /** The module's functions that may throw: a call to one is followed by a test of es_thrown. */
     readonly throwers: ReadonlySet<string>;
+    /** The ones that may write what a caller sees, and so may let go of what it holds; those that throw a value of the program's. */
+    readonly writers: ReadonlySet<string>;
+    readonly raisers: ReadonlySet<string>;
     /** The module holds arrays of strings: a string may be undefined, and a method of it throws. */
     readonly undefStrings: boolean;
     /** The names a throw may name (a field, a string method), each by the number es_throw records: the table is
@@ -269,7 +272,8 @@ export abstract class EmitterState {
         let found = false;
         JSON.stringify(e, (_k, v: unknown) => {
             const c = v as { e?: string; target?: { k: string; name?: string } } | null;
-            if (c && c.e === 'call' && c.target?.k === 'fn' && !this.unit.pure.has(c.target.name!)) found = true;
+            if (c && c.e === 'call' && c.target?.k === 'fn' && !this.unit.pure.has(c.target.name!)
+                && (this.unit.writers.has(c.target.name!) || this.unit.raisers.has(c.target.name!) || this.unit.catches)) found = true;
             if (c && c.e === 'lop' && MUTATES.has((c as { op: ListOp }).op)) found = true;
             // A bind writes its local: what stands beside it in C must not run between the write and its read.
             if (c && c.e === 'bind') found = true;

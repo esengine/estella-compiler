@@ -345,10 +345,10 @@ function regionOf(fn: EirFn, f: SsaFn, loop: Stmt & { s: 'while' }, module: Read
     };
 }
 
-/** The facts of every function in a module, with the regions each may speculate in. */
-export function moduleFacts(fns: ReadonlyMap<string, EirFn>): Map<string, FnFacts> {
+/** The facts of every function in a module, with the regions each may speculate in. `exports`: those called from outside it, or any. */
+export function moduleFacts(fns: ReadonlyMap<string, EirFn>, exports: ReadonlySet<string> | null = null): Map<string, FnFacts> {
     const ssa = new Map<string, SsaFn>([...fns].map(([n, f]) => [n, buildSsa(f)]));
-    const proven = analyzeModule(ssa);
+    const proven = analyzeModule(ssa, new Map(), exports);
     const out = new Map<string, FnFacts>();
     for (const [name, fn] of fns) {
         const f = ssa.get(name)!;

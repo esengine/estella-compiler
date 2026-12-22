@@ -25,7 +25,7 @@ import { betterInJs, HOST_ERROR, isHostType } from './host';
 import { inHostMemory } from './codegen/hostC';
 import { withNil, collKind, heldBy, nativeElem, CTOR_OF, KIND, STATE, type EirFn, type EirType, type StructDef } from './eir';
 import { lowerModule, type ModuleLowering } from './frontend';
-import { readOnlyParams } from './effects';
+import { readOnlyParams, writtenKinds, type Written } from './effects';
 import { HOLE_HI, HOLE_LO } from './runtime';
 
 export type BuildTarget = 'c' | 'wasm';
@@ -178,10 +178,56 @@ function writeJs(files: readonly string[], out: string, written: string[]): stri
 }
 
 /** The wrapper: the JS __estella_module re-exported, each compiled function in front of its JS one. */
+type ShapeEntry = Readonly<{ kind: number; tuple?: true; members?: unknown; fields: readonly (readonly [string, unknown, number, number])[] }>;
+
+/**
+ * The module's shapes, as its wrapper reads them. A plain one has the check of an object, its way in and its way back
+ * written out field by field, where the general ones go by the table: most objects handed over are of a few numbers.
+ */
+function shapesText(shapes: Readonly<Record<string, ShapeEntry>>): string {
+    const plain = (s: ShapeEntry): boolean => !s.tuple && !s.members && s.fields.length <= 31 && s.fields.every(([n, k]) => k !== 'k' && n !== '__proto__');
+    const typeOfs: Readonly<Record<string, string>> = { n: 'number', b: 'boolean', s: 'string' };
+    const own = (n: string): string => JSON.stringify(n);
+    const code = ([name, s]: readonly [string, ShapeEntry]): string => {
+        const at = `__estella_shapes[${own(name)}]`;
+        const flat = s.fields.every(([, k]) => typeof k === 'string' && k in typeOfs);
+        const fits = s.fields.flatMap(([n, k, nil], j) => {
+            const is = typeof k === 'string' && k in typeOfs ? `typeof d.value === '${typeOfs[k]!}'` : `__estella_fits(d.value, ${at}.fields[${j}][1], ${nil}, seen)`;
+            const may = `d.writable && (${is}${nil ? ` || ('value' in d && __estella_none(d.value, ${nil}))` : ''})`;
+            return [`        d = Object.getOwnPropertyDescriptor(o, ${own(n)});`, nil & 1 ? `        if (d) { if (!(${may})) return false; present++; }` : `        if (!d || !(${may})) return false;`];
+        });
+        const must = s.fields.filter(([, , nil]) => !(nil & 1)).length;
+        const put = s.fields.map(([n, k, nil], j) => (k === 'n' && !nil ? `        __estella_f64[(at >>> 3) + ${2 + j}] = o[${own(n)}];`
+            : k === 'b' && !nil ? `        __estella_u32[(at >>> 2) + ${4 + 2 * j}] = o[${own(n)}] ? 1 : 0; __estella_u32[(at >>> 2) + ${5 + 2 * j}] = 0;` : null));
+        // The numbers first: what the others make may move the memory's views.
+        const rest = s.fields.flatMap(([n], j) => (put[j] === null ? [`        __estella_field_in(at, ${j}, ${at}.fields[${j}][1], o[${own(n)}], held);`] : []));
+        const get = s.fields.map(([n, k, nil, opt], j) => (k === 'n' && !nil ? `        if (bits & ${1 << j}) o[${own(n)}] = __estella_f64[(at >>> 3) + ${2 + j}];`
+            : k === 'b' && !nil ? `        if (bits & ${1 << j}) o[${own(n)}] = __estella_u32[(at >>> 2) + ${4 + 2 * j}] !== 0;`
+                : `        if (bits & ${1 << j}) { const v = __estella_field_of(at, ${j}, ${at}.fields[${j}][1], held); if (v !== undefined || ${own(n)} in o${opt ? '' : ' || !held.objects.has(o)'}) o[${own(n)}] = v; }`));
+        return `Object.assign(${at}, {
+    flat: ${flat},
+    fits(o, seen) {
+        if (typeof o !== 'object' || o === null || Object.getPrototypeOf(o) !== Object.prototype) return false;
+        let d, present = ${must};
+${fits.join('\n')}
+        return Object.keys(o).length === present;
+    },
+    put(o, at, held) {
+${[...put.filter((x) => x !== null), ...rest].join('\n')}
+    },
+    get(o, at, held, bits) {
+${get.join('\n')}
+    },
+});`;
+    };
+    return [`const __estella_shapes = ${JSON.stringify(Object.fromEntries(Object.entries(shapes).map(([n, s]) => [n, { name: n, ...s }])))};`,
+        ...Object.entries(shapes).filter(([, s]) => plain(s)).map(code)].join('\n');
+}
+
 /** Whether `t` is an array of boxed elements. */
 const anyList = (t: EirType): boolean => t.k === 'list' && !nativeElem(t.elem);
 
-function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean, throwsValues: boolean, stateful: ReadonlySet<string>, hosts: readonly EirFn[], readOnly: ReadonlyMap<string, ReadonlySet<number>>): string {
+function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: ReadonlyMap<string, StructDef>, throws: boolean, throwsValues: boolean, stateful: ReadonlySet<string>, hosts: readonly EirFn[], readOnly: ReadonlyMap<string, ReadonlySet<number>>, writes: ReadonlyMap<string, Written>): string {
     const boxed = [...structs.values()].filter((d) => d.boxed);
     const isHost = (t: EirType): boolean => isHostType(withNil(t, 0));
     const shapeOf = (t: EirType): string | null => {
@@ -208,6 +254,22 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
     const hasTables = JSON.stringify([fns.map((f) => [f.params, f.ret]), shapes]).match(/"k":"(set|map)"|"T":/) !== null;
     const hasMix = hosts.length > 0 || JSON.stringify([fns.map((f) => [f.params, f.ret]), shapes]).match(/"k":"mix"|"m":/) !== null;
     const hasBufs = JSON.stringify([fns.map((f) => [f.params, f.ret]), shapes]).match(/"k":"buf"|\{"b":/) !== null;
+    /** Whether a value of type `t` may hold a typed array, at any depth. */
+    const mayHoldBuf = (t: EirType, seen = new Set<string>()): boolean => {
+        if (t.k === 'buf' || (t.k === 'mix' && t.open)) return true;
+        if (t.k === 'obj') { if (seen.has(t.name)) return false; seen.add(t.name); }
+        return heldBy(t, structs).some((x) => mayHoldBuf(x, seen));
+    };
+    /** What of its copies the wrapper of `name` reads back: by shape a bit for each field, by kind the arrays and collections; null for all. */
+    const writtenBy = (name: string): string => {
+        const w = writes.get(name);
+        if (!w || w.any) return 'null';
+        const masks = Object.entries(shapes).flatMap(([shape, { fields }]) => {
+            const bits = (fields as unknown as readonly (readonly [string])[]).reduce((m, [n], j) => (w.fields.has(`${shape}.${n}`) ? m | (j < 31 ? 1 << j : -1) : m), 0);
+            return bits === 0 ? [] : [[shape, bits] as const];
+        });
+        return JSON.stringify({ shapes: Object.fromEntries(masks), kinds: Object.fromEntries([...w.kinds].map((k) => [k, 1])) });
+    };
     const functions = fns.map((f) => {
         const params = f.params.map((_, i) => `p${i}`);
         const arrays = f.params.flatMap((p, i) => (p.type.k === 'array' ? [{ i, ctor: CTOR_OF[p.type.elem]! }] : []));
@@ -238,13 +300,13 @@ function wrapper(name: string, entry: string, fns: readonly EirFn[], structs: Re
         for (const o of objs) lines.push(`    if (!__estella_shaped(p${o.i}, ${o.shape})${orNone(o.i)}) ${other}`);
         for (const o of olists) lines.push(`    if (!__estella_shaped_list(p${o.i}, ${o.shape})${orNone(o.i)}) ${other}`);
         // Two of the typed arrays it holds that share bytes, and are not one, would be copied apart.
-        const kept = f.params.flatMap((p, i) => (p.type.k === 'buf' || p.type.k === 'mix' || p.type.k === 'map' || p.type.k === 'set' || anyList(p.type) || shapeOf(p.type) ? [`p${i}`] : []));
+        const kept = f.params.flatMap((p, i) => (mayHoldBuf(p.type) ? [`p${i}`] : []));
         if (hasBufs && kept.length > 0) lines.push(`    if (__estella_apart([${kept.join(', ')}], [${arrays.map((a) => `p${a.i}`).join(', ')}])) ${other}`);
         f.params.forEach((p, i) => { if (p.type.k === 'mix' || p.type.k === 'map' || p.type.k === 'set' || anyList(p.type)) lines.push(`    if (!__estella_fits(p${i}, ${JSON.stringify(fieldKind(p.type))}, ${p.type.nil ?? 0}, new Set())) ${other}`); });
         const retShape = shapeOf(f.ret);
         const holding = objectsIn;
         if (!holding && (lists.length > 0 || f.ret.k === 'list')) lines.push('    const held = new Map();');
-        if (holding) lines.push('    const holding = __estella_holding();');
+        if (holding) lines.push(`    const holding = new __estella_Held(${writtenBy(f.name)});`);
         for (const a of arrays) lines.push(`    const m${a.i} = __estella_enter(p${a.i});`);
         for (const i of texts) lines.push(`    const m${i} = __estella_text_in(p${i});`);
         for (const i of lists) lines.push(holding ? `    const m${i} = __estella_nlist_in(p${i}, holding);` : `    const m${i} = __estella_list_in(p${i}, held);`);
@@ -341,13 +403,18 @@ const __estella_flag = (v) => (v === undefined ? 2 : v === null ? 3 : v ? 1 : 0)
 const __estella_flag_of = (r) => (r === 2 ? undefined : r === 3 ? null : r !== 0);
 /** A number in memory, undefined and null by the bits the C holds them as (runtime/nil.h). */
 function __estella_num_put(at, v) {
-    if (v === undefined || v === null) new Uint32Array(__estella_wasm.memory.buffer, at, 2).set([v === null ? 0xbaf : 0xbae, 0x7ff80000]);
-    else new Float64Array(__estella_wasm.memory.buffer, at, 1)[0] = v;
+    if (__estella_u32.length === 0) __estella_views();
+    if (v === undefined || v === null) {
+        __estella_u32[at >>> 2] = v === null ? 0xbaf : 0xbae;
+        __estella_u32[(at >>> 2) + 1] = 0x7ff80000;
+    } else __estella_f64[at >>> 3] = v;
 }
 function __estella_num_get(at) {
-    const [lo, hi] = new Uint32Array(__estella_wasm.memory.buffer, at, 2);
-    if (hi === 0x7ff80000 && (lo === 0xbae || lo === 0xbaf)) return lo === 0xbaf ? null : undefined;
-    return new Float64Array(__estella_wasm.memory.buffer, at, 1)[0];
+    if (__estella_u32.length === 0) __estella_views();
+    const v = __estella_f64[at >>> 3];
+    if (v === v || __estella_u32[(at >>> 2) + 1] !== 0x7ff80000) return v;
+    const lo = __estella_u32[at >>> 2];
+    return lo === 0xbaf ? null : lo === 0xbae ? undefined : v;
 }
 ${fns.some(crossesInMemory) ? `const __estella_slots = __estella_wasm.malloc(${8 * SLOTS}) >>> 0;` : ''}
 
@@ -357,10 +424,12 @@ const __estella_decoder = (() => { try { return new TextDecoder('utf-16le', { fa
 
 const __estella_text_undefined = __estella_wasm.es_str_undefined?.() >>> 0;
 const __estella_text_null = __estella_wasm.es_str_null?.() >>> 0;
-/** The memory by 16 and by 32 bits: memory that has grown leaves them empty, and they are made again. */
+/** The memory by 16 and by 32 bits, and as doubles: memory that has grown leaves them empty, and they are made again. */
+let __estella_f64 = new Float64Array(0);
 let __estella_u16 = new Uint16Array(0);
 let __estella_u32 = new Uint32Array(0);
 function __estella_views() {
+    __estella_f64 = new Float64Array(__estella_wasm.memory.buffer);
     __estella_u16 = new Uint16Array(__estella_wasm.memory.buffer);
     __estella_u32 = new Uint32Array(__estella_wasm.memory.buffer);
 }
@@ -484,7 +553,7 @@ ${hasMix ? MIX_HELPERS : ''}
 ${hasTables ? TABLE_HELPERS : ''}
 ${hosts.length > 0 ? hostHelpers([...structs.values()].filter((d) => d.boxed).findIndex((d) => d.host)) : ''}
 ${throwsValues ? errorHelpers([...structs.values()].find((d) => d.error)) : throws ? 'const __estella_error_taken = () => undefined;' : ''}
-${boxed.length > 0 ? `const __estella_shapes = ${JSON.stringify(shapes)};` : ''}
+${boxed.length > 0 ? shapesText(shapes as unknown as Readonly<Record<string, ShapeEntry>>) : ''}
 
 ${functions.join('\n\n')}
 `;
@@ -658,7 +727,7 @@ function __estella_table_in(o, k, held) {
     if (known !== undefined) return known.at;
     const at = __estella_wasm[\`\${k.T}_make\`]() >>> 0;
     held.tables.set(o, { at, k });
-    held.byAt.set(at, o);
+    held.note(at, o);
     const put = __estella_wasm[\`\${k.T}_put\`];
     const entries = k.c === 'set' ? [...o].map((x) => [x]) : k.c === 'map' ? [...o] : Object.entries(o).map(([n, v]) => [k.k === 's' ? n : Number(n), v]);
     for (const [x, v] of entries) {
@@ -725,10 +794,10 @@ function __estella_table_into(o, at, k, held) {
 
 function __estella_table_of(at, k, held) {
     if (at <= 16) return __estella_nil_of(at);
-    const known = held.byAt.get(at);
+    const known = held.known(at);
     if (known !== undefined) return known;
     const o = k.c === 'set' ? new Set() : k.c === 'map' ? new Map() : {};
-    held.byAt.set(at, o);
+    held.note(at, o);
     __estella_table_into(o, at, k, held);
     return o;
 }
@@ -802,7 +871,7 @@ function __estella_alist_in(a, k, held) {
     if (known !== undefined) return known.at;
     const at = __estella_wasm.es_alist_alloc(a.length) >>> 0;
     held.alists.set(a, { at, k });
-    held.byAt.set(at, a);
+    held.note(at, a);
     for (let i = 0; i < a.length; i++) if (i in a) __estella_any_put((__estella_wasm.es_alist_data(at) >>> 0) + 8 * i, a[i], k.A, held, true);
     return at;
 }
@@ -821,10 +890,10 @@ function __estella_alist_into(a, at, k, held) {
 
 function __estella_alist_of(at, k, held) {
     if (at <= 16) return __estella_nil_of(at);
-    const known = held.byAt.get(at);
+    const known = held.known(at);
     if (known !== undefined) return known;
     const a = [];
-    held.byAt.set(at, a);
+    held.note(at, a);
     __estella_alist_into(a, at, k, held);
     return a;
 }
@@ -870,7 +939,7 @@ function __estella_buf_in(a, held, read) {
     const at = __estella_wasm.es_buf_make(__estella_buf_kinds.findIndex((k) => a instanceof globalThis[k]), a.length) >>> 0;
     if (!at) throw new Error('${name}: no memory for a typed array');
     held.bufs.set(a, at);
-    held.byAt.set(at, a);
+    held.note(at, a);
     new Uint8Array(__estella_wasm.memory.buffer, __estella_wasm.es_buf_data(at) >>> 0, a.byteLength).set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
     return at;
 }
@@ -882,7 +951,7 @@ function __estella_buf_into(a, at) {
 /** The typed array an address is: the caller's own, a part of one, else one made for it once. */
 function __estella_buf_of(at, held, kind) {
     if (at <= 16) return __estella_nil_of(at);
-    const known = held.byAt.get(at);
+    const known = held.known(at);
     if (known !== undefined) return known;
     const T = globalThis[kind];
     const owner = __estella_wasm.es_buf_owner(at) >>> 0;
@@ -895,7 +964,7 @@ function __estella_buf_of(at, held, kind) {
         // One copy, where a new array and a set would write it twice.
         a = new T(__estella_wasm.memory.buffer.slice(__estella_wasm.es_buf_data(at) >>> 0, (__estella_wasm.es_buf_data(at) >>> 0) + n * T.BYTES_PER_ELEMENT));
     }
-    held.byAt.set(at, a);
+    held.note(at, a);
     return a;
 }
 
@@ -928,7 +997,11 @@ function __estella_fits(v, k, nil, seen) {
 /** Whether o is an object this layer lays out as \`shape\`: undefined, or its fields and no others, each what it holds;
     one that may be undefined may be absent. */
 function __estella_shaped(o, shape, seen = new Set()) {
-    if (o === undefined || seen.has(o)) return true;
+    if (o === undefined) return true;
+    // One of numbers alone is looked at again rather than remembered.
+    if (shape.flat) return shape.fits(o, seen);
+    if (seen.has(o)) return true;
+    if (shape.fits) { seen.add(o); return shape.fits(o, seen); }
     if (typeof o !== 'object' || o === null || Object.getPrototypeOf(o) !== (shape.tuple ? Array.prototype : Object.prototype)) return false;
     if (shape.tuple && o.length !== shape.fields.length) return false;
     seen.add(o);
@@ -984,8 +1057,34 @@ function __estella_text_list(a) {
 }
 
 /** What a call holds, each JS object and array once, both ways round, and what it must let go of. */
-function __estella_holding() {
-    return { objects: new Map(), bufs: new Map(), read: new Set(), shapes: new Map(), nlists: new Map(), olists: new Map(), slists: new Map(), listShapes: new Map(), byAt: new Map(), made: [], owned: [], texts: [], tables: new Map(), tablesMade: [], alists: new Map(), alistsMade: [] };
+class __estella_Held {
+    constructor(written) {
+        this.written = written;
+        /** Each address with the JS it is, one after the other; and by address, once one is looked for. */
+        this.order = [];
+        this.at = null;
+        /** Each object handed in, its address and its shape. */
+        this.entries = [];
+        this.made = [];
+        this.owned = [];
+        this.texts = [];
+        this.tablesMade = [];
+        this.alistsMade = [];
+    }
+    note(at, x) { if (this.at) this.at.set(at, x); else this.order.push(at, x); }
+    known(at) {
+        if (!this.at) { this.at = new Map(); for (let i = 0; i < this.order.length; i += 2) this.at.set(this.order[i], this.order[i + 1]); }
+        return this.at.get(at);
+    }
+    get objects() { return this._objects ??= new Map(); }
+    get bufs() { return this._bufs ??= new Map(); }
+    get read() { return this._read ??= new Set(); }
+    get nlists() { return this._nlists ??= new Map(); }
+    get olists() { return this._olists ??= new Map(); }
+    get slists() { return this._slists ??= new Map(); }
+    get listShapes() { return this._listShapes ??= new Map(); }
+    get tables() { return this._tables ??= new Map(); }
+    get alists() { return this._alists ??= new Map(); }
 }
 
 /** A JS array of strings into wasm memory, once however often it is held. */
@@ -995,7 +1094,7 @@ function __estella_slist_in(a, held) {
     if (known !== undefined) return known;
     const at = __estella_wasm.es_slist_alloc(a.length) >>> 0;
     held.slists.set(a, at);
-    held.byAt.set(at, a);
+    held.note(at, a);
     for (let i = 0; i < a.length; i++) {
         if (!(i in a)) continue;
         const str = __estella_text_in(a[i]);
@@ -1022,10 +1121,10 @@ function __estella_slist_into(a, at) {
 /** The JS array of strings an address is: the caller's own, else one made for it once. */
 function __estella_slist_of(at, held) {
     if (at <= 16) return __estella_nil_of(at);
-    const known = held.byAt.get(at);
+    const known = held.known(at);
     if (known !== undefined) return known;
     const a = [];
-    held.byAt.set(at, a);
+    held.note(at, a);
     return __estella_slist_into(a, at);
 }
 
@@ -1036,67 +1135,86 @@ function __estella_slist_out(at, held) {
 }
 
 /** A JS object into wasm memory, once however often it is held; what its fields hold, in turn. */
+function __estella_field_in(at, j, k, v, held) {
+    const slot = at + 16 + 8 * j;
+    if (k.m) __estella_any_put(slot, v, k, held, true);
+    else if (k === 'n') __estella_num_put(slot, v);
+    else if (k === 'b') { if (__estella_u32.length === 0) __estella_views(); __estella_u32[slot >>> 2] = __estella_flag(v); __estella_u32[(slot >>> 2) + 1] = 0; }
+    else if (k === 's') { const str = __estella_text_in(v); __estella_wasm.es_obj_put_str(at, j, str); __estella_wasm.es_str_drop(str); }
+    else if (k === 'l') __estella_wasm.es_obj_put_list(at, j, __estella_nlist_in(v, held));
+    else if (k === 'S') __estella_wasm.es_obj_put_slist(at, j, __estella_slist_in(v, held));
+    else if (k.A) __estella_wasm.es_obj_put_alist(at, j, __estella_alist_in(v, k, held));
+    else if (k.T) __estella_wasm[\`\${k.T}_give\`](at, j, __estella_table_in(v, k, held));
+    else if (k.b) __estella_wasm.es_obj_put_buf(at, j, __estella_buf_in(v, held));
+    else if (k.o) __estella_wasm.es_obj_put_obj(at, j, __estella_obj_in(v, __estella_shapes[k.o], held));
+    else __estella_wasm.es_obj_put_olist(at, j, __estella_olist_in(v, __estella_shapes[k.L], held));
+}
+
+/** An object into wasm memory, once however often it is held. */
 function __estella_obj_in(o, shape, held) {
     if (o === undefined || o === null) return __estella_nil_at(o);
     const known = held.objects.get(o);
     if (known !== undefined) return known;
     const at = __estella_wasm.es_obj_new(shape.fields.length, shape.kind) >>> 0;
     held.objects.set(o, at);
-    held.shapes.set(o, shape);
-    held.byAt.set(at, o);
+    held.entries.push(o, at, shape);
+    held.note(at, o);
+    if (shape.put) {
+        if (__estella_u32.length === 0) __estella_views();
+        shape.put(o, at, held);
+        return at;
+    }
     const member = shape.members ? __estella_member(o, shape) : null;
-    shape.fields.forEach(([n, shared], j) => {
+    for (let j = 0; j < shape.fields.length; j++) {
+        const [n, shared] = shape.fields[j];
         // An empty array says nothing of what it would hold: its own type does.
         const own = member ? __estella_kept(member, n) : n;
         const k = member?.kinds?.[own] ?? shared;
-        const v = own === null ? undefined : o[own];
-        const slot = at + 16 + 8 * j;
-        if (k === 'k') __estella_num_put(slot, shape.members.indexOf(member));
-        else if (k.m) __estella_any_put(slot, v, k, held, true);
-        else if (k === 'n') __estella_num_put(slot, v);
-        else if (k === 'b') { const w = new Int32Array(__estella_wasm.memory.buffer, slot, 2); w[0] = __estella_flag(v); w[1] = 0; }
-        else if (k === 's') { const str = __estella_text_in(v); __estella_wasm.es_obj_put_str(at, j, str); __estella_wasm.es_str_drop(str); }
-        else if (k === 'l') __estella_wasm.es_obj_put_list(at, j, __estella_nlist_in(v, held));
-        else if (k === 'S') __estella_wasm.es_obj_put_slist(at, j, __estella_slist_in(v, held));
-        else if (k.A) __estella_wasm.es_obj_put_alist(at, j, __estella_alist_in(v, k, held));
-        else if (k.T) __estella_wasm[\`\${k.T}_give\`](at, j, __estella_table_in(v, k, held));
-        else if (k.b) __estella_wasm.es_obj_put_buf(at, j, __estella_buf_in(v, held));
-        else if (k.o) __estella_wasm.es_obj_put_obj(at, j, __estella_obj_in(v, __estella_shapes[k.o], held));
-        else __estella_wasm.es_obj_put_olist(at, j, __estella_olist_in(v, __estella_shapes[k.L], held));
-    });
+        if (k === 'k') __estella_num_put(at + 16 + 8 * j, shape.members.indexOf(member));
+        else __estella_field_in(at, j, k, own === null ? undefined : o[own], held);
+    }
     return at;
 }
 
+/** What field j of the object at \`at\` holds, as JS. */
+function __estella_field_of(at, j, k, held) {
+    const slot = at + 16 + 8 * j;
+    if (k.m) return __estella_any_get(slot, k, held);
+    if (k === 'n') return __estella_num_get(slot);
+    if (__estella_u32.length === 0) __estella_views();
+    const p = __estella_u32[slot >>> 2];
+    if (k === 'b') return __estella_flag_of(p);
+    return k.A ? __estella_alist_of(p, k, held) : k.T ? __estella_table_of(p, k, held) : k.b ? __estella_buf_of(p, held, k.b) : k === 's' ? __estella_text_read(p) : k === 'S' ? __estella_slist_of(p, held) : k === 'l' ? __estella_nlist_of(p, held) : k.o ? __estella_obj_of(p, __estella_shapes[k.o], held)
+        : __estella_olist_of(p, __estella_shapes[k.L], held);
+}
+
 /** An object's fields in wasm memory, into a JS object: what they hold as the JS each is. */
-function __estella_obj_read(o, at, shape, held) {
+function __estella_obj_read(o, at, shape, held, bits = -1) {
+    if (shape.get) {
+        if (__estella_u32.length === 0) __estella_views();
+        shape.get(o, at, held, bits);
+        return o;
+    }
     const member = shape.members ? shape.members[__estella_num_get(at + 16)] : null;
-    shape.fields.forEach(([slotted, k, , opt], j) => {
+    for (let j = 0; j < shape.fields.length; j++) {
+        if (!(bits & (j < 31 ? 1 << j : -1))) continue;
+        const [slotted, k, , opt] = shape.fields[j];
         const n = member ? __estella_kept(member, slotted) : slotted;
-        if (n === null) return;
-        const optional = member ? member.optional.includes(n) : opt;
-        const slot = at + 16 + 8 * j;
-        let v;
-        if (k.m) v = __estella_any_get(slot, k, held);
-        else if (k === 'n') v = __estella_num_get(slot);
-        else if (k === 'b') { const w = new Int32Array(__estella_wasm.memory.buffer, slot, 2); v = __estella_flag_of(w[0] | w[1]); }
-        else {
-            const p = new Uint32Array(__estella_wasm.memory.buffer, slot, 1)[0];
-            v = k.A ? __estella_alist_of(p, k, held) : k.T ? __estella_table_of(p, k, held) : k.b ? __estella_buf_of(p, held, k.b) : k === 's' ? __estella_text_read(p) : k === 'S' ? __estella_slist_of(p, held) : k === 'l' ? __estella_nlist_of(p, held) : k.o ? __estella_obj_of(p, __estella_shapes[k.o], held)
-                : __estella_olist_of(p, __estella_shapes[k.L], held);
-        }
+        if (n === null) continue;
+        const v = __estella_field_of(at, j, k, held);
         // A field that is not there stays so: one the caller left out, or an optional one of an object made in C.
-        if (v !== undefined || n in o || (!optional && !held.objects.has(o))) o[n] = v;
-    });
+        if (v !== undefined || n in o || (!(member ? member.optional.includes(n) : opt) && !held.objects.has(o))) o[n] = v;
+    }
     return o;
 }
 
 /** The JS object an address is: the caller's own when it was handed in, else one made for it once. */
 function __estella_obj_of(at, shape, held) {
     if (at <= 16) return __estella_nil_of(at);
-    const known = held.byAt.get(at);
+    const known = held.known(at);
     if (known !== undefined) return known;
     const o = shape.tuple ? [] : {};
-    held.byAt.set(at, o);
+    held.note(at, o);
     return __estella_obj_read(o, at, shape, held);
 }
 
@@ -1107,17 +1225,17 @@ function __estella_nlist_in(a, held) {
     if (known !== undefined) return known;
     const at = __estella_list_in(a, new Map()) >>> 0;
     held.nlists.set(a, at);
-    held.byAt.set(at, a);
+    held.note(at, a);
     return at;
 }
 
 /** The JS array of numbers an address is: the caller's own, else one made for it once. */
 function __estella_nlist_of(at, held) {
     if (at <= 16) return __estella_nil_of(at);
-    const known = held.byAt.get(at);
+    const known = held.known(at);
     if (known !== undefined) return known;
     const a = [];
-    held.byAt.set(at, a);
+    held.note(at, a);
     return __estella_list_into(a, at);
 }
 
@@ -1135,7 +1253,7 @@ function __estella_olist_in(a, shape, held) {
     const at = __estella_wasm.es_olist_alloc(a.length) >>> 0;
     held.olists.set(a, at);
     held.listShapes.set(a, shape);
-    held.byAt.set(at, a);
+    held.note(at, a);
     for (let i = 0; i < a.length; i++) if (i in a) __estella_wasm.es_olist_put(at, i, __estella_obj_in(a[i], shape, held));
     return at;
 }
@@ -1157,10 +1275,10 @@ function __estella_olist_into(a, at, shape, held) {
 /** The JS array of objects an address is: the caller's own, else one made for it once. */
 function __estella_olist_of(at, shape, held) {
     if (at <= 16) return __estella_nil_of(at);
-    const known = held.byAt.get(at);
+    const known = held.known(at);
     if (known !== undefined) return known;
     const a = [];
-    held.byAt.set(at, a);
+    held.note(at, a);
     return __estella_olist_into(a, at, shape, held);
 }
 
@@ -1173,24 +1291,29 @@ function __estella_olist_out(at, shape, held) {
 /** Each object and array handed in, back out into the caller's, then every one let go. */
 function __estella_objects_back(held) {
     // From the memory the call left: an object or array made in C is read once, where it is first reached.
-    for (const [o, at] of held.objects) __estella_obj_read(o, at, held.shapes.get(o), held);
-    for (const [o, { at, k }] of held.tables) __estella_table_into(o, at, k, held);
-    for (const [a, { at, k }] of held.alists) __estella_alist_into(a, at, k, held);
-    for (const [a, at] of held.nlists) __estella_list_into(a, at);
-    for (const [a, at] of held.bufs) if (!held.read.has(a)) __estella_buf_into(a, at);
-    for (const [a, at] of held.olists) __estella_olist_into(a, at, held.listShapes.get(a), held);
-    for (const [a, at] of held.slists) __estella_slist_into(a, at);
-    for (const at of held.nlists.values()) __estella_wasm.es_list_drop(at);
-    for (const at of held.olists.values()) __estella_wasm.es_olist_drop(at);
-    for (const at of held.bufs.values()) __estella_wasm.es_buf_drop(at);
-    for (const at of held.slists.values()) __estella_wasm.es_slist_drop(at);
+    const { written, entries } = held;
+    const all = written === null;
+    for (let i = 0; i < entries.length; i += 3) {
+        const bits = all ? -1 : written.shapes[entries[i + 2].name];
+        if (bits) __estella_obj_read(entries[i], entries[i + 1], entries[i + 2], held, bits);
+    }
+    if (held._tables && (all || written.kinds.T)) for (const [o, { at, k }] of held._tables) __estella_table_into(o, at, k, held);
+    if (held._alists && (all || written.kinds.A)) for (const [a, { at, k }] of held._alists) __estella_alist_into(a, at, k, held);
+    if (held._nlists && (all || written.kinds.l)) for (const [a, at] of held._nlists) __estella_list_into(a, at);
+    if (held._bufs && (all || written.kinds.b)) for (const [a, at] of held._bufs) if (!held._read?.has(a)) __estella_buf_into(a, at);
+    if (held._olists) for (const [a, at] of held._olists) { const shape = held.listShapes.get(a); if (all || written.kinds[\`L:\${shape.name}\`]) __estella_olist_into(a, at, shape, held); }
+    if (held._slists && (all || written.kinds.S)) for (const [a, at] of held._slists) __estella_slist_into(a, at);
+    if (held._nlists) for (const at of held._nlists.values()) __estella_wasm.es_list_drop(at);
+    if (held._olists) for (const at of held._olists.values()) __estella_wasm.es_olist_drop(at);
+    if (held._bufs) for (const at of held._bufs.values()) __estella_wasm.es_buf_drop(at);
+    if (held._slists) for (const at of held._slists.values()) __estella_wasm.es_slist_drop(at);
     for (const [k, at] of held.made) (k === 'b' ? __estella_wasm.es_buf_drop : k === 'n' ? __estella_wasm.es_list_drop : k === 's' ? __estella_wasm.es_slist_drop : __estella_wasm.es_olist_drop)(at);
     for (const at of held.texts) __estella_wasm.es_str_drop(at);
-    for (const { at, k } of held.tables.values()) __estella_wasm[\`\${k.T}_drop\`](at);
+    if (held._tables) for (const { at, k } of held._tables.values()) __estella_wasm[\`\${k.T}_drop\`](at);
     for (const { at, k } of held.tablesMade) __estella_wasm[\`\${k.T}_drop\`](at);
-    for (const { at } of held.alists.values()) __estella_wasm.es_alist_drop(at);
+    if (held._alists) for (const { at } of held._alists.values()) __estella_wasm.es_alist_drop(at);
     for (const at of held.alistsMade) __estella_wasm.es_alist_drop(at);
-    for (const at of held.objects.values()) __estella_wasm.es_obj_drop(at);
+    for (let i = 0; i < entries.length; i += 3) __estella_wasm.es_obj_drop(entries[i + 1]);
     for (const at of held.owned) __estella_wasm.es_obj_drop(at);
 }
 
@@ -1252,7 +1375,7 @@ export function build(options: BuildOptions): BuildReport {
         wasmFns.splice(wasmFns.indexOf(f), 1);
     }
     if (!options.all) {
-        const better = new Map(wasmFns.map((f) => [f.name, betterInJs(lowered.fns, lowered.hosted, f.name)] as const));
+        const better = new Map(wasmFns.map((f) => [f.name, betterInJs(lowered.fns, lowered.hosted, f.name, lowered.structs)] as const));
         // All that may reach a variable that changes is here or none is: one that does little stays with one that does not.
         const bound = (name: string): boolean => lowered.variables.some((v) => v.changes && v.reach.has(name) && wasmFns.some((g) => v.reach.has(g.name) && better.get(g.name) === null));
         for (const f of wasmFns.filter((g) => better.get(g.name) !== null && !bound(g.name))) {
@@ -1309,7 +1432,7 @@ export function build(options: BuildOptions): BuildReport {
     written.push(wasmFile);
     const entry = writeJs(files, out, written);
     write(`${name}.js`, wrapper(name, entry, wasmFns, lowered.structs, c.decls.includes('es_take_thrown'), c.decls.includes('es_thrown_take'),
-        new Set(wasmFns.filter((f) => lowered.variables.some((v) => v.changes && v.reach.has(f.name))).map((f) => f.name)), c.hosts, readOnlyParams(lowered.fns)));
+        new Set(wasmFns.filter((f) => lowered.variables.some((v) => v.changes && v.reach.has(f.name))).map((f) => f.name)), c.hosts, readOnlyParams(lowered.fns), writtenKinds(lowered.fns)));
     write(`${name}.d.ts`, `// GENERATED by @estella/compiler — do not edit.\nexport * from '${entry}';\n`);
     return { name, target: 'wasm', compiled: wasmFns.map((f) => f.name), kept, written };
 }

@@ -85,22 +85,24 @@ static inline void es_seen(void *p) {
     es_nodes_push(&es_stack, n);
 }
 
-/* n's count is 0: what it holds let go of, and its memory, unless es_roots names it still. A long chain is let go of in
-   turn rather than each inside the last. */
+/* n's count is 0: what it holds let go of, and its memory, unless es_roots names it still. One that this lets go of in
+   turn waits until this is done: a chain of any length takes no more stack than one. */
 static void es_node_free(es_node *n) {
-    if (es_letting_go > 100) { es_nodes_push(&es_later, n); return; }
-    es_letting_go++;
-    ES_REF_FREED();
-    es_node_contents(n, 0);
+    if (es_letting_go) { es_nodes_push(&es_later, n); return; }
+    es_letting_go = 1;
+    for (;;) {
+        ES_REF_FREED();
+        es_node_contents(n, 0);
 #ifdef ES_REF_COUNT
-    n->rc = ES_DEAD;
+        n->rc = ES_DEAD;
 #endif
-    es_was_key(n);
-    if (!(n->mark & ES_BUFFERED)) es_node_head(n);
-    if (--es_letting_go == 0) {
-        while (es_later.n > 0) es_node_free(es_later.at[--es_later.n]);
-        es_keys_out();
+        es_was_key(n);
+        if (!(n->mark & ES_BUFFERED)) es_node_head(n);
+        if (es_later.n == 0u) break;
+        n = es_later.at[--es_later.n];
     }
+    es_letting_go = 0;
+    es_keys_out();
 }
 /* n's count fell to more than 0: it may be all that is left of a cycle. */
 static inline void es_node_suspect(es_node *n) {

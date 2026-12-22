@@ -393,7 +393,7 @@ export class FnEmitter extends LoopEmitter {
         });
         this.held = facts ? this.planFor(facts) : new Map();
         const parts = facts ? this.spanReads(f) : new Set<number>();
-        this.borrows = facts ? borrowedLocals(f, facts.ssa, (name) => this.unit.pure.has(name), this.unit.structDefs, (id, e) => parts.has(id) && this.cutsPart(e)) : new Set();
+        this.borrows = facts ? borrowedLocals(f, facts.ssa, (name) => !this.unit.writers.has(name), this.unit.structDefs, (id, e) => parts.has(id) && this.cutsPart(e)) : new Set();
         this.spanLocals = new Set([...parts].filter((id) => this.borrows.has(id)));
         const own = writtenParams(f);
         this.refLocals = [...f.params.filter((p) => own.has(p.id)), ...f.locals.filter((l) => isRef(l.type) && !this.borrows.has(l.id))];

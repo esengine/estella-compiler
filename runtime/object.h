@@ -55,18 +55,24 @@ static void es_weak_gone(void *key);
    hold no string of its own, so the names are beside it (thrown_exports.h). */
 static inline void es_throw(int kind, uint32_t field) { es_thrown = kind; es_thrown_field = field; }
 
-/* A new object of size bytes, zeroed, its count 1: one of its size let go of before, when one is kept. */
-ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *, int)) {
+/* A new object of size bytes, its count 1, its fields to be written: one of its size let go of before, when one is
+   kept. Of a size known where it is made, a few loads and stores. */
+static inline void *es_obj_make(size_t size, void (*drop)(void *, int)) {
     es_obj *o;
 #ifdef ES_CYCLES
     if (es_roots.n >= es_root_limit) es_collect();
 #endif
     o = (es_obj *)es_small_alloc(size);
-    memset(o, 0, size);
     o->rc = 1;
     o->size = (uint32_t)size;
     o->d.drop = drop;
     ES_REF_MADE();
+    return o;
+}
+/* The same, its fields zero. */
+ES_ALLOC_FN void *es_obj_alloc(size_t size, void (*drop)(void *, int)) {
+    void *o = es_obj_make(size, drop);
+    memset((unsigned char *)o + sizeof(es_obj), 0, size - sizeof(es_obj));
     return o;
 }
 /* A function value's id, the first field of whichever environment it is (read as bytes: the caller knows not which). */
@@ -106,7 +112,13 @@ static inline void es_obj_release(void *p) {
 #else
 static inline void *es_obj_retain(void *p) { if (ES_HELD(p)) ((es_obj *)p)->rc++; return p; }
 #ifdef ES_CYCLES
-static inline void es_obj_release(void *p) { if ((uintptr_t)p > (uintptr_t)ES_UNDEF) es_node_release((es_node *)p); }
+static inline void es_obj_release(void *p) {
+    es_obj *o = (es_obj *)p;
+    if ((uintptr_t)p <= (uintptr_t)ES_UNDEF) return;
+    /* One of numbers alone holds nothing to let go of. */
+    if (!o->d.drop && !(o->size & 0x40000000u)) { if (--o->rc == 0) { ES_REF_FREED(); es_small_free(o, o->size & ES_SIZE_MASK); } return; }
+    es_node_release((es_node *)p);
+}
 #else
 static inline void es_obj_release(void *p) {
     es_obj *o = (es_obj *)p;
@@ -124,5 +136,7 @@ static inline void es_obj_release(void *p) {
 }
 #endif
 #endif
+/* The count a local held, once what it is given next holds the object as well: never the last, nor any less than before. */
+static inline void es_obj_moved(void *p) { if (ES_HELD(p)) ((es_obj *)p)->rc--; }
 /* A statement's own object, released if the statement made it. */
 static inline void es_obj_release_made(void *p) { es_obj_release(p); }

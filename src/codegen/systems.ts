@@ -145,7 +145,7 @@ export function emitC(
     const counted = holdsCounted(parts);
     const literals = new Map<string, string>();
     const unit: Unit = {
-        layout, offsets, literals, structDefs: module.structs ?? new Map(), pure: effects.pure, throwers: effects.throws,
+        layout, offsets, literals, structDefs: module.structs ?? new Map(), pure: effects.pure, throwers: effects.throws, writers: effects.writes, raisers: effects.raises,
         undefStrings: parts.nilStrings, throwNames: new Map(), catches: false,
     };
     const helpers: string[] = [];

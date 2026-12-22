@@ -33,13 +33,14 @@ export function writtenParams(fn: EirFn): Set<number> {
 }
 
 /** What a borrowing local may take: what something else holds while it is read. */
-function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<number>, part: (e: Expr) => boolean): boolean {
-    const local = (x: Expr): boolean => x.e === 'read' && x.place.p === 'local';
+function source(e: Expr, part: (e: Expr) => boolean): boolean {
+    const local = (x: Expr): boolean => (x.e === 'as' || x.e === 'needs' || x.e === 'cast' ? local(x.v) : x.e === 'read' && x.place.p === 'local');
     switch (e.e) {
         case 'text': case 'nil': case 'absent': return true;
-        case 'as': case 'needs': case 'cast': case 'mix': case 'pick': return source(e.v, params, borrowing, part);
-        case 'strop': return part(e) && (local(e.args[0]!) || source(e.args[0]!, params, borrowing, () => false));
-        case 'read': return e.place.p === 'local' && (params.has(e.place.id) || borrowing.has(e.place.id));
+        case 'as': case 'needs': case 'cast': case 'mix': case 'pick': return source(e.v, part);
+        case 'strop': return part(e) && (local(e.args[0]!) || source(e.args[0]!, () => false));
+        // Of one that owns what it holds as well: a write to that one lets go of it, which is found where this is live.
+        case 'read': return local(e);
         case 'lop': return (e.op === 'get' || e.op === 'at') && local(e.args[0]!);
         case 'cop': return (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt') && local(e.args[0]!);
         case 'oop': return e.op === 'get' && local(e.args[0]!);
@@ -168,7 +169,6 @@ export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolea
     structs: ReadonlyMap<string, StructDef> = new Map(), part: (local: number, e: Expr) => boolean = () => false): Set<number> {
     const typeOf = new Map([...fn.params, ...fn.locals].map((l) => [l.id, l.type] as const));
     const own = writtenParams(fn);
-    const params = new Set(fn.params.filter((p) => isRef(p.type) && !own.has(p.id)).map((p) => p.id));
     const refs = [...own, ...fn.locals.filter((l) => isRef(l.type)).map((l) => l.id)];
     const written = writes(fn.body);
     // What a view is of is read through the view, which no use of the local shows: it is held to the function's end.
@@ -189,7 +189,7 @@ export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolea
 
     for (;;) {
         // What each local may take.
-        const next = new Set([...borrowing].filter((id) => written.get(id)!.every((e) => source(e, params, borrowing, (x) => part(id, x)))));
+        const next = new Set([...borrowing].filter((id) => written.get(id)!.every((e) => source(e, (x) => part(id, x)))));
         // Liveness of the borrowing locals' values, block by block, to a fixpoint.
         const tracked = (v: ValueId): boolean => next.has(localOf.get(v) ?? -1);
         const liveIn = f.blocks.map(() => new Set<ValueId>());

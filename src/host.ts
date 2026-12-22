@@ -12,7 +12,7 @@
  *          Numbers, booleans, strings, nothing and such objects cross. What JS answers is held to the type TypeScript
  *          gives it: another kind of value there is a TypeError.
  */
-import { ERROR_CLASS, KIND, typeName, withNil, type EirFn, type EirType, type Expr, type Local, type Stmt } from './eir';
+import { ERROR_CLASS, heldBy, KIND, typeName, withNil, type EirFn, type EirType, type Expr, type Local, type Stmt, type StructDef } from './eir';
 
 /**
  * `get` of a field named or given, `set` likewise, `call` of a method, `apply` of a function; `module` a variable the
@@ -87,44 +87,50 @@ export function hostThrown(e: unknown): unknown {
 
 /** The passes a function's loops make, all told, under which it is not worth calling into another module for. */
 const FEW = 1000;
+/** The passes a loop makes under which one inside another is part of that one's. */
+const A_FEW = 8;
 
 /**
- * Why the exported `name` is better left to JS, or null. Measured: a call into WebAssembly costs some 10 ns, one with an
- * object or an array of a few elements over 1000; and from inside, a number asked of JS 5 ns, an object 30, a string 140,
- * where JS reads its own in less than one. So one that asks in a loop is slower than JS, and one with no loop, or with
- * loops of a few passes known here, has nothing to win the call back with.
+ * Why the exported `name` is better left to JS, or null: it does too little to win back the call (some 10 ns), or asks
+ * things of JS in a loop (5 ns a number, 30 an object, 140 a string, where JS reads its own in under one), or goes only
+ * once over what is copied for it (some 150 ns an object, 5 a number, where a pass wins one or two).
  */
-export function betterInJs(fns: ReadonlyMap<string, EirFn>, hosted: ReadonlySet<string>, name: string): string | null {
-    interface Does { passes: number; asksInLoop: boolean }
+export function betterInJs(fns: ReadonlyMap<string, EirFn>, hosted: ReadonlySet<string>, name: string, structs: ReadonlyMap<string, StructDef> = new Map()): string | null {
+    /** `deep`: how many loops are inside one another, of more than A_FEW passes each. */
+    interface Does { passes: number; asksInLoop: boolean; deep: number }
     const seen = new Map<string, Does>();
     const look = (n: string): Does => {
         const known = seen.get(n);
         if (known) return known;
-        const out: Does = { passes: 0, asksInLoop: false };
+        const out: Does = { passes: 0, asksInLoop: false, deep: 0 };
         // Round a cycle of functions: one that calls itself is a loop.
-        seen.set(n, { passes: Infinity, asksInLoop: hosted.has(n) });
+        seen.set(n, { passes: Infinity, asksInLoop: hosted.has(n), deep: Infinity });
         const consts = constantsOf(fns.get(n));
-        const visit = (x: unknown, times: number, looped: boolean): void => {
+        const visit = (x: unknown, times: number, looped: boolean, depth: number): void => {
             if (typeof x !== 'object' || x === null) return;
             const at = x as Stmt | Expr;
             if ('s' in at && at.s === 'while') {
-                const each = times * passesOf(at.cond, consts);
+                const passes = passesOf(at.cond, consts);
+                const each = times * passes;
+                const inside = depth + (passes > A_FEW ? 1 : 0);
                 out.passes += each;
-                visit(at.cond, each, true);
-                visit(at.body, each, true);
+                out.deep = Math.max(out.deep, inside);
+                visit(at.cond, each, true, inside);
+                visit(at.body, each, true, inside);
                 return;
             }
             if ('e' in at && at.e === 'call' && at.target.k === 'fn') {
                 const to = at.target.name;
                 const does = look(to);
                 out.passes += times * does.passes;
+                out.deep = Math.max(out.deep, depth + does.deep);
                 out.asksInLoop ||= does.asksInLoop || (looped && callsOut(to));
             }
             // One the runtime does for as long as its string or array is.
             if ('e' in at && ((at.e === 'strop' && !['length', 'charCodeAt', 'charAt', 'at', 'eq', 'ne'].includes(at.op)) || (at.e === 'cop' && at.op === 'copy'))) out.passes += times * 10;
-            for (const v of Array.isArray(x) ? x : Object.values(x)) visit(v, times, looped);
+            for (const v of Array.isArray(x) ? x : Object.values(x)) visit(v, times, looped, depth);
         };
-        visit(fns.get(n)?.body ?? [], 1, false);
+        visit(fns.get(n)?.body ?? [], 1, false, 0);
         seen.set(n, out);
         return out;
     };
@@ -139,8 +145,18 @@ export function betterInJs(fns: ReadonlyMap<string, EirFn>, hosted: ReadonlySet<
         calling.set(n, out);
         return out;
     };
-    const { passes, asksInLoop } = look(name);
-    return asksInLoop ? 'it asks something of JS in a loop, which JS does faster itself' : passes < FEW ? 'it does too little for what calling it costs' : null;
+    const { passes, asksInLoop, deep } = look(name);
+    if (asksInLoop) return 'it asks something of JS in a loop, which JS does faster itself';
+    if (passes < FEW) return 'it does too little for what calling it costs';
+    const f = fns.get(name)!;
+    return deep < 2 && [...f.params.map((p) => p.type), f.ret].some((t) => copiedByElement(t, structs)) ? 'it goes once over what is copied for it an element at a time, which costs more' : null;
+}
+
+/** Whether a value of type `t` holds as many others as it likes, each copied on its own between JS and WebAssembly. */
+function copiedByElement(t: EirType, structs: ReadonlyMap<string, StructDef>, seen = new Set<string>()): boolean {
+    if (t.k === 'list' || t.k === 'set' || t.k === 'map') return true;
+    if (t.k === 'obj') { if (seen.has(t.name)) return true; seen.add(t.name); }
+    return heldBy(t, structs).some((x) => copiedByElement(x, structs, seen));
 }
 
 /** How many passes a loop with this test makes, taken from 0, where the test says: else as many as it may. */
