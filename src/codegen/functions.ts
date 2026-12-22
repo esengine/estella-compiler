@@ -14,7 +14,7 @@ import {
 } from '../runtime';
 import type { AbiLayout } from '../abi';
 import { KIND, START, STATE, usesState, VOID, type EirFn, type EirType, type StructDef } from '../eir';
-import { STATE_C, cField, refFns, cFn, cName, cType, fnSignature, isRef, paramDecl, structC, structTypedefs } from './ctypes';
+import { jsMathImports, STATE_C, cField, refFns, cFn, cName, cType, fnSignature, isRef, paramDecl, structC, structTypedefs } from './ctypes';
 import { reachableFns } from './walk';
 import { moduleState } from './literals';
 import { counted as holdsCounted, mayThrow, crossing, refPartsOf, refRuntimeOf, type RefParts } from './refParts';
@@ -202,6 +202,7 @@ export function emitModuleC(
             '',
             ...(counted ? ['#ifdef ES_REF_COUNT', 'long es_ref_live = 0;', '#endif', ...statics, ''] : []),
             ...(hosts.length > 0 ? [HOST_PRELUDE, ''] : []),
+            ...jsMathImports(reached),
             ...typedefs,
             ...kinds,
             // The module's variables: an object nothing counts away.

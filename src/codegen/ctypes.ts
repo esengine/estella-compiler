@@ -5,7 +5,7 @@
  * @brief   EIR names and types as C: identifiers, declarations, the runtime helpers each operation is.
  */
 
-import { cyclicShapes, isRef, collKind, nativeElem, type ArrayElem, type BitOp, type EirFn, type EirType, type LeafEnc, type ListOp, type Local, type MathFn, type StructDef } from '../eir';
+import { askedMath, bodiesOf, cyclicShapes, eachExpr, exprsOf, isRef, collKind, MATH_FNS, nativeElem, type ArrayElem, type BitOp, type EirFn, type EirType, type LeafEnc, type ListOp, type Local, type MathFn, type Stmt, type StructDef } from '../eir';
 
 export { isRef };
 
@@ -239,12 +239,29 @@ export const BIT_C: Record<BitOp, string> = {
     '|': 'es_or', '&': 'es_and', '^': 'es_xor', '<<': 'es_shl', '>>': 'es_sar', '>>>': 'es_shr',
 };
 
-export const MATH_C: Record<MathFn, string> = {
+const MATH_C: Record<keyof typeof MATH_FNS, string> = {
     abs: 'es_abs', floor: 'es_floor', ceil: 'es_ceil', round: 'es_round',
     trunc: 'es_trunc', sqrt: 'es_sqrt', sign: 'es_sign', min: 'es_min', max: 'es_max',
     sin: 'es_exact_sin', cos: 'es_exact_cos',
     imul: 'es_imul', clz32: 'es_clz32', fround: 'es_fround',
 };
+
+/** The C function that is `fn` of n numbers: one asked of JS is an import for each n (jsMathImports). */
+export const mathC = (fn: MathFn, n: number): string => { const asked = askedMath(fn); return asked ? `es_js_${asked}${n}` : MATH_C[fn as keyof typeof MATH_FNS]; };
+
+/**
+ * The Math functions `fns` ask of JS, declared as the imports they are: of the module `math`, which its loader gives
+ * Math itself for. An engine that knows its own (V8) calls no JS for one.
+ */
+export function jsMathImports(fns: readonly EirFn[]): string[] {
+    const asked = new Map<string, readonly [string, number]>();
+    const visit = (list: readonly Stmt[]): void => list.forEach((s) => {
+        for (const e of exprsOf(s)) eachExpr(e, (x) => { if (x.e === 'call' && x.target.k === 'math') { const fn = askedMath(x.target.fn); if (fn) asked.set(`${fn}${x.args.length}`, [fn, x.args.length]); } });
+        bodiesOf(s).forEach(visit);
+    });
+    fns.forEach((f) => visit(f.body));
+    return [...asked.values()].map(([fn, n]) => `__attribute__((import_module("math"), import_name("${fn}"))) double es_js_${fn}${n}(${Array.from({ length: n }, () => 'double').join(', ') || 'void'});`);
+}
 
 /** What a local or a temporary of a counted type holds before it is given a value. */
 export const nothingYet = (t: EirType): string => (t.k === 'mix' ? '0' : 'NULL');

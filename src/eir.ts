@@ -649,7 +649,7 @@ export type Expr =
     | { readonly e: 'oop'; readonly op: ObjOp; readonly args: readonly Expr[]; readonly field: string; readonly lacks?: boolean; readonly type: EirType };
 
 export type CallTarget =
-    /** Only the Math operations ECMAScript specifies exactly. */
+    /** A Math operation: one ECMAScript specifies exactly, or one asked of the JS beside it (JS_MATH). */
     | { readonly k: 'math'; readonly fn: MathFn }
     | { readonly k: 'fn'; readonly name: string };
 
@@ -682,7 +682,19 @@ export const MATH_FNS = {
  */
 export const EXACT_FNS: readonly MathFn[] = ['sin', 'cos'];
 
-export type MathFn = keyof typeof MATH_FNS;
+/**
+ * The rest of Math, which ECMAScript leaves to the implementation: compiled only where there is a JS beside what is
+ * compiled to answer (`js.cos`), so both give one answer. How many numbers each takes; any number of them, -1.
+ */
+export const JS_MATH = {
+    acos: 1, acosh: 1, asin: 1, asinh: 1, atan: 1, atanh: 1, atan2: 2, cbrt: 1, cos: 1, cosh: 1, exp: 1, expm1: 1, hypot: -1,
+    log: 1, log1p: 1, log2: 1, log10: 1, pow: 2, sin: 1, sinh: 1, tan: 1, tanh: 1,
+} as const;
+
+export type MathFn = keyof typeof MATH_FNS | `js.${keyof typeof JS_MATH}`;
+
+/** What `fn` is of JS's Math where it is one asked of it, or null. */
+export const askedMath = (fn: string): keyof typeof JS_MATH | null => (fn.startsWith('js.') ? fn.slice(3) as keyof typeof JS_MATH : null);
 
 export type Stmt =
     /**

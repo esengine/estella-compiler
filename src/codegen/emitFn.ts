@@ -10,7 +10,7 @@ import { planLocals, type Repr as NumRepr } from '../reprs';
 import type { FnFacts } from '../facts';
 import { num } from '../runtime';
 import { BOOL, F64, type EirFn, type Expr, type Local, type Stmt } from '../eir';
-import { cName, coerce, cType, decl, isRef, MATH_C, refFns, STORE, structC, test, WRAPS, zeroOf, fnSignature, STATE_C } from './ctypes';
+import { cName, coerce, cType, decl, isRef, mathC, refFns, STORE, structC, test, WRAPS, zeroOf, fnSignature, STATE_C } from './ctypes';
 import { readsOf, storedObjects } from './walk';
 import { seq } from './emitState';
 import { LoopEmitter } from './emitLoops';
@@ -132,7 +132,7 @@ export class FnEmitter extends LoopEmitter {
             case 'call': {
                 if (e.target.k === 'math') {
                     const { pre, vals } = this.ordered(e.args, (c, a) => coerce(c, a.type, F64));
-                    return seq(pre, `${MATH_C[e.target.fn]}(${vals.join(', ')})`);
+                    return seq(pre, `${mathC(e.target.fn, e.args.length)}(${vals.join(', ')})`);
                 }
                 // The frontend matched each argument's type to its parameter's,
                 // so a boolean goes over as the int it is and not as a double,

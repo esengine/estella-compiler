@@ -15,7 +15,7 @@
  */
 import { engine, withAnyEngine } from './engine';
 import { HOST_ERROR, hostDone, hostThrown } from './host';
-import { ERROR_CLASS, CTOR_OF, mixKind, withNil, START, STR_RECEIVER_OPS, type ArrayElem, type MixKind, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
+import { askedMath, ERROR_CLASS, CTOR_OF, mixKind, withNil, START, STR_RECEIVER_OPS, type ArrayElem, type MixKind, type BufOp, type EirType, type CollOp, type ListOp, type StrOp, type EirFn, type EirSystem, type Expr, type Place, type QueryArg, type Stmt } from './eir';
 
 /** The module's pure functions, threaded rather than held in a module global. */
 export type Fns = ReadonlyMap<string, EirFn>;
@@ -355,7 +355,7 @@ function evalExpr(e: Expr, frame: Frame, fns: Fns, host: EirHost, owners: Owners
                 const ex = engine().exact;
                 const own = e.target.fn === 'sin' ? ex.sin : e.target.fn === 'cos' ? ex.cos : undefined;
                 if (own) return own(a[0] as number);
-                const fn = (Math as unknown as Record<string, (...xs: number[]) => number>)[e.target.fn]!;
+                const fn = (Math as unknown as Record<string, (...xs: number[]) => number>)[askedMath(e.target.fn) ?? e.target.fn]!;
                 return fn(...(a as number[]));
             }
             const def = fns.get(e.target.name);

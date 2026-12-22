@@ -61,7 +61,7 @@ import { ERROR_CLASSES, extendsOf, LOADING, memberText, ModuleNames, type Entry,
 import {
     BOOL, ENTITY, F64, HOST_ENC, NUMBERS, STR, STRING, VOID, type ListOp, type StrOp,
     type CompShape, type EirModule, type EirSystem, type EirType,
-    EXACT_FNS, MATH_CONSTS, MATH_FNS,
+    EXACT_FNS, JS_MATH, MATH_CONSTS, MATH_FNS,
     type FieldSpec, type LeafEnc, type EirFn, type Expr, type Local, type Place, type QueryArg, type Stmt, type BinOp, type LogicOp,
     type CallArg, type CallSite, CALL_CHANNEL_PREFIX,
     type MathFn, type ArrayElem, typeName, mayHold, heldElem, bodiesOf, ERROR_CLASS, thrownType, KIND, mixKind, mixOf, OPEN, holds, type FamilyMember, slotOf, keptIn, type MixKind, CALL, START, STATE, usesState, ARRAY_CTORS, type FnEnv, type StructDef, isRef, heldBy, sameType, withNil, type Nil,
@@ -3640,6 +3640,8 @@ throw new NotInSubset(p.type ?? p, this.types
         const by = r.e === 'const' ? r.value : r.e === 'neg' && r.v.e === 'const' ? -Number(r.v.value) : null;
         if (l.type.k === 'f64' && !l.type.nil && by === 2) return this.reading(l, (x) => ({ e: 'bin', op: '*', l: x, r: x, type: F64 }));
         if (l.e === 'const' && l.value === 2 && typeof by === 'number' && Number.isInteger(by)) return { e: 'const', value: 2 ** by, type: F64 };
+        // By the same algorithm as Math.pow, whichever that is.
+        if (jsMath && l.type.k === 'f64' && r.type.k === 'f64') return { e: 'call', target: { k: 'math', fn: 'js.pow' }, args: [l, r], type: F64 };
         throw new NotInSubset(node, "'**' but for a square and a constant power of two is not exactly specified by ECMAScript, so a compiled build may disagree with the engine: write the product");
     }
 
@@ -4962,8 +4964,10 @@ throw new NotInSubset(p.type ?? p, this.types
         }
         const fn = (callee as ts.PropertyAccessExpression).name.text as MathFn;
         if (receiver === 'Math' && (fn as string) === 'random' && node.arguments.length === 0) return this.randomDraw(node);
-        const arity = (MATH_FNS as Record<string, number | undefined>)[fn];
         const specified = EXACT_FNS.includes(fn);
+        const asked = receiver === 'Math' && jsMath && !(specified && engine().exact.replacesMath) ? (JS_MATH as Record<string, number | undefined>)[fn] : undefined;
+        if (asked !== undefined) return this.askedOf(node, fn as keyof typeof JS_MATH, asked);
+        const arity = (MATH_FNS as Record<string, number | undefined>)[fn];
         // The two namespaces divide by who specifies the answer, and the message
         // has to say so: refusing `Math.sin` without naming `exact.sin` reads as
         // "trigonometry cannot be compiled", which is no longer true.
@@ -4995,6 +4999,14 @@ throw new NotInSubset(p.type ?? p, this.types
             return args.slice(1).reduce<Expr>((l, r) => ({ e: 'call', target: { k: 'math', fn }, args: [l, r], type: F64 }), args[0]!);
         }
         return { e: 'call', target: { k: 'math', fn }, args, type: F64 };
+    }
+
+    /** `Math.cos(x)` and the rest of JS_MATH, asked of the JS beside what is compiled; one takes `takes` numbers, or any. */
+    private askedOf(node: ts.CallExpression, fn: keyof typeof JS_MATH, takes: number): Expr {
+        if (takes !== -1 && node.arguments.length !== takes) throw new NotInSubset(node, `Math.${fn} takes ${takes} argument(s), not ${node.arguments.length}`);
+        const args = node.arguments.map((a) => this.expr(a));
+        for (const a of args) if (a.type.k !== 'f64') throw new NotInSubset(node, `Math.${fn} takes numbers, not a ${a.type.k}`);
+        return { e: 'call', target: { k: 'math', fn: `js.${fn}` }, args, type: F64 };
     }
 
     /** A read of a module-level constant becomes the value, not a load. */
@@ -7193,13 +7205,31 @@ function moduleTypes(bound: BoundChecker, names: ModuleNames | null = null): Mod
     return { checker, structs, nilOf: (t) => bound.nilOf(t), keyOf: (t) => keyOf(t), errorType, errorMade: () => (own.has('error') ? errorType() : null), thrown: () => thrownType(errorType().name), of: (t) => { const { t: some, nil } = split(t); return of(t) ?? (inHost(some) ? withNil(HOST, nil) : null); }, held: (t) => of(t), inHost: (t) => inHost(split(t).t), memberOf, mayRead, scan, hold, fnType, cellType, env, blame: (t) => blame(t) };
 }
 
+export interface LowerOptions {
+    /** Take what ECMAScript leaves of Math to the implementation: what is compiled has a JS beside it to ask (eir.ts JS_MATH). */
+    readonly jsMath?: boolean;
+}
+
+/** LowerOptions.jsMath of the module being lowered. */
+let jsMath = false;
+
 /**
  * The language layer's front door: the functions a program declares at module
  * level, each with its whole body, as EIR. No engine is needed — nothing here
  * is a component, a query or a resource — and the exported ones are the entry
  * points a backend makes callable.
  */
-export function lowerModule(files: readonly string[]): ModuleLowering {
+export function lowerModule(files: readonly string[], options: LowerOptions = {}): ModuleLowering {
+    const was = jsMath;
+    jsMath = options.jsMath ?? false;
+    try {
+        return lowered(files);
+    } finally {
+        jsMath = was;
+    }
+}
+
+function lowered(files: readonly string[]): ModuleLowering {
     return withAnyEngine(() => {
         const program = ts.createProgram([...files], {
             target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext,

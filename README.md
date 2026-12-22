@@ -63,7 +63,10 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
 - `const`/`let`, `if`/`else`, `for`, `while`, `do`/`while`, `break`, `continue`, `return`;
 - the integer operators (`| & ^ ~ << >> >>>`) with JS's ToInt32 wrapping, and
   `Math.imul`, `Math.clz32`, `Math.fround` beside the other `Math` operations
-  ECMAScript specifies exactly; `Math.min`/`max` with any number of arguments;
+  ECMAScript specifies exactly; `Math.min`/`max` with any number of arguments. The
+  rest (`sin`, `hypot`, `pow`, `log`, ...) each JS answers its own way: a wasm build
+  imports them from the JS it runs beside, to the bit what that JS answers, and C,
+  which has none to ask, refuses them (`lowerModule`'s `jsMath`);
 - typed array parameters (`Float64Array` … `Uint8ClampedArray`, passed as a
   pointer and a length): reads, writes and `.length`, an index outside the array
   reading NaN (JS: undefined) and writing nothing, a store converting as the
@@ -209,7 +212,8 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   5 ns, an object 30, a string 140, being called with one 90. So a build leaves to JS what
   asks in a loop, and with it whatever does little (no loop, or a few passes known here):
   a call costs more than that wins; and what goes once over arrays of objects or numbers
-  it is handed, which are copied one by one (`all: true` compiles all of these); and
+  it is handed, which are copied one by one; and what does little but ask for `Math.sin`
+  and its like (`all: true` compiles all of these); and
   what asks while it has copies of JS's own arrays and objects. Not yet: a function, an
   array or an object of the module's own handed over; a loop over one; `instanceof` and
   `in` of one; one kept in an object or an array of the module's;
@@ -232,7 +236,7 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   which an array of numbers cannot hold: a TypeError;
 - **`o[k]`** of an object with fields, `k` of a type that names some of them;
 - **`x ** 2`** and constant powers of two; ECMAScript leaves the last bit of any
-  other to the engine, so it is refused, as `Math.pow` is;
+  other to the engine, so it is asked of JS or refused, as `Math.pow` is;
 - **Assignments as values**: `i++`, `x = y = 0`, `(o.f += v)`;
 - **`undefined` and `null`**: any number, boolean, string, array, object, `Set`
   or `Map` may be typed `| undefined`, `| null` or both, a field or a parameter

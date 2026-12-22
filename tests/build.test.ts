@@ -14,7 +14,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import {
-    CFLAGS, build, compilerFlags, findEmcc, findHostCC, lowerModule, uninstallEngine, type FnArg,
+    CFLAGS, betterInJs, build, compilerFlags, findEmcc, findHostCC, lowerModule, uninstallEngine, type FnArg,
 } from '../src/index';
 import { main } from '../src/cli';
 import { answerOf, codec, copyArgs, isArray, type Native } from './differential';
@@ -567,4 +567,50 @@ it.skipIf(!findEmcc())('asks its JS for the other case of what is not ASCII', as
     const texts = ['', 'a', 'Z', 'plain Text 09', '\u00e9T\u00c9', 'stra\u00dfe', '\u0130I\u0131i', '\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3 \u03a3', '\u4e2d\u6587 abc', '\ud801\udc28\ud800x', 'Mixed '.repeat(9000), 'x'.repeat(50000) + '\u00df', 'a/B.PNG', 'c.JPeg'];
     for (const s of texts) for (const f of ['upper', 'lower', 'both', 'extension', 'title']) expect(wasm[f]!(s) === plain[f]!(s), `${f} ${s.slice(0, 20)}`).toBe(true);
     expect([wasm.tally!(texts), wasm.same!('\u00c4b', '\u00e4B'), wasm.none!(['x'], 0), wasm.none!(['x'], 3)]).toEqual([plain.tally!(texts), plain.same!('\u00c4b', '\u00e4B'), 'X', plain.none!(['x'], 3)]);
+}, 120_000);
+
+/** Math as ECMAScript leaves it to each JS: answered by the one beside the module, and by no C. */
+const MATH_TEXT = `
+export function one(k: number, x: number): number {
+    switch (k) {
+        case 0: return Math.acos(x); case 1: return Math.acosh(x); case 2: return Math.asin(x); case 3: return Math.asinh(x); case 4: return Math.atan(x); case 5: return Math.atanh(x);
+        case 6: return Math.cbrt(x); case 7: return Math.cos(x); case 8: return Math.cosh(x); case 9: return Math.exp(x); case 10: return Math.expm1(x); case 11: return Math.log(x);
+        case 12: return Math.log1p(x); case 13: return Math.log2(x); case 14: return Math.log10(x); case 15: return Math.sin(x); case 16: return Math.sinh(x); case 17: return Math.tan(x);
+        case 18: return Math.tanh(x); case 19: return x ** 0.5; case 20: return x ** 2; case 21: return Math.hypot(x);
+        default: return Math.hypot();
+    }
+}
+export function two(x: number, y: number): string { return \`\${Math.atan2(x, y)},\${Math.pow(x, y)},\${x ** y},\${Math.hypot(x, y)},\${Math.hypot(x, y, 1)},\${Math.hypot(1, x, 2, y)}\`; }
+export function mixed(n: number): number { let t = 0; const c = Math.cos(n); for (let i = 0; i < n; i++) { const a = i * c + 0.5; let k = i | 0; k = (k * 7 + 3) & 1023; t += Math.floor(Math.hypot(a, k)) % 7 + (k > 500 ? Math.sin(a) : 0) + a * a * 0.001 - k / 3; for (let o = 0; o < 12; o++) t += (a * o - k) * 0.001; } return t; }
+export function waves(n: number): number { let t = 0; for (let i = 0; i < n; i++) t += Math.sin(i) + Math.hypot(i, 2); return t; }
+`;
+
+it('is refused in C, what ECMAScript leaves of Math to each JS', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'estella-math-')), 'math.ts');
+    writeFileSync(file, MATH_TEXT);
+    expect(lowerModule([file]).exports).toEqual([]);
+    const asked = lowerModule([file], { jsMath: true });
+    expect([asked.diagnostics, asked.exports]).toEqual([[], ['one', 'two', 'mixed', 'waves']]);
+    // One that only asks is no faster for being compiled.
+    expect(['mixed', 'waves'].map((n) => betterInJs(asked.fns, asked.hosted, n) !== null)).toEqual([false, true]);
+});
+
+it.skipIf(!findEmcc())('answers with its JS\'s own Math, to the bit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'estella-wasm-math-'));
+    const file = join(dir, 'math.ts');
+    writeFileSync(file, MATH_TEXT);
+    const report = build({ files: [file], out: join(dir, 'out'), target: 'wasm', all: true });
+    expect(report.kept).toEqual([]);
+    const js = join(dir, 'math.mjs');
+    writeFileSync(js, ts.transpileModule(MATH_TEXT, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText);
+    type Fns = Record<string, (...x: number[]) => unknown>;
+    const [wasm, plain] = [await import(pathToFileURL(join(dir, 'out', `${report.name}.js`)).href) as Fns, await import(pathToFileURL(js).href) as Fns];
+    const xs = [0, -0, 1, -1, 0.5, -0.5, 1e-9, -1e-300, 5e-324, 2, 3.7, -3.7, 10, 100.25, 709, 710, -745, 1e6, 2 ** 53, 1e300, -1e300, Infinity, -Infinity, NaN, Math.PI, Math.PI / 2];
+    let seed = 1;
+    for (let i = 0; i < 400; i++) { seed = (seed * 16807) % 2147483647; xs.push((seed / 2147483647 - 0.5) * 10 ** (i % 7 - 2)); }
+    const wrong: string[] = [];
+    for (let k = 0; k <= 22; k++) for (const x of xs) if (!Object.is(wasm.one!(k, x), plain.one!(k, x))) wrong.push(`${k} ${x}: ${String(wasm.one!(k, x))}, not ${String(plain.one!(k, x))}`);
+    for (const x of xs.slice(0, 60)) for (const y of xs.slice(0, 60)) if (wasm.two!(x, y) !== plain.two!(x, y)) wrong.push(`${x} ${y}: ${String(wasm.two!(x, y))}, not ${String(plain.two!(x, y))}`);
+    for (const n of [0, 1, 7, 1000, 2.5]) for (const f of ['mixed', 'waves']) if (!Object.is(wasm[f]!(n), plain[f]!(n))) wrong.push(`${f} ${n}`);
+    expect(wrong.slice(0, 5)).toEqual([]);
 }, 120_000);

@@ -266,6 +266,9 @@ function math(fn: MathFn, args: readonly Range[]): Range {
         case 'imul': return INT32;
         case 'clz32': return interval(0, 32);
         case 'sin': case 'cos': return { lo: -1, hi: 1, frac: true, nan: true, negz: true, undef: false };
+        // Asked of JS (eir.ts JS_MATH): what no implementation's answer is outside of.
+        case 'js.exp': case 'js.hypot': case 'js.cosh': case 'js.acosh': return { ...TOP, lo: 0 };
+        default: return TOP;
     }
 }
 

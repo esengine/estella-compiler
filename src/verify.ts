@@ -16,7 +16,7 @@
 import { crossesToHost } from './host';
 import { engine } from './engine';
 import { holds, isRef, bodiesOf,
-    MATH_FNS, F64, sameType,
+    askedMath, JS_MATH, MATH_FNS, F64, sameType,
     type CompShape, type EirFn, type EirSystem, type EirType, type Expr, type Local, type Place, type Stmt,
     typeName, withNil, mayHold,
     type StructDef,
@@ -362,7 +362,9 @@ class Verifier {
             }
             case 'call': {
                 if (e.target.k === 'math') {
-                    const arity = (MATH_FNS as Record<string, number | undefined>)[e.target.fn];
+                    const asked = askedMath(e.target.fn);
+                    const takes = asked ? JS_MATH[asked] as number | undefined : (MATH_FNS as Record<string, number | undefined>)[e.target.fn];
+                    const arity = takes === -1 ? e.args.length : takes;
                     if (arity === undefined) this.fail(`'${e.target.fn}' is not an intrinsic`);
                     else if (arity !== e.args.length) {
                         this.fail(`${e.target.fn} called with ${e.args.length} argument(s), not ${arity}`);

@@ -9,7 +9,7 @@ import { C_TYPE, wholeConst, type Repr as NumRepr } from '../reprs';
 import type { FieldOffsets, Leaf } from '../abi';
 import { num } from '../runtime';
 import { bindsIn, BOOL, F64, readsLocal, type ArrayElem, type BitOp, type EirType, type Expr, type Place } from '../eir';
-import { nothingYet, BIT_C, cField, cFn, cName, coerce, cType, decl, isRef, LOAD, MATH_C, offsetMacro } from './ctypes';
+import { nothingYet, BIT_C, cField, cFn, cName, coerce, cType, decl, isRef, LOAD, mathC, offsetMacro } from './ctypes';
 import { EmitterState, seq } from './emitState';
 
 export abstract class PlaceEmitter extends EmitterState {
@@ -70,7 +70,7 @@ export abstract class PlaceEmitter extends EmitterState {
             }
             case 'call': {
                 if (e.target.k !== 'math') break;
-                const fn = MATH_C[e.target.fn];
+                const fn = mathC(e.target.fn, e.args.length);
                 if (e.args.some((x) => this.writes(x))) {
                     const { pre, vals } = this.ordered(e.args, (c, x) => `es_u32(${coerce(c, x.type, F64)})`);
                     return seq(pre, `${fn}(${vals.join(', ')})`);
