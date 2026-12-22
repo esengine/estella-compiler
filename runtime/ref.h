@@ -10,8 +10,6 @@
    released by the time it returns, a parameter is borrowed, one returned is
    the caller's.
    --------------------------------------------------------------------------- */
-#include <stdio.h>
-
 /* ES_REF_COUNT keeps the objects alive in es_ref_live: a test that ends at 0 leaks none. */
 #ifdef ES_REF_COUNT
 extern long es_ref_live;
@@ -59,6 +57,8 @@ typedef struct es_state {
     uint16_t units[22];
     void *pool[ES_POOL_CLASSES];
     uint32_t pooled[ES_POOL_CLASSES];
+    /* The strings of one ASCII unit, each from when it is first asked for (string.h es_unit_str). */
+    es_str *unit[128];
 } es_state;
 #ifdef ES_ENGINE_HEAP
 uintptr_t emscripten_stack_get_base(void);
@@ -75,6 +75,7 @@ static inline void es_state_runtime_init(void) {
     st->thrown = 0;
     st->thrown_field = 0;
     for (i = 0; i < ES_POOL_CLASSES; i++) { st->pool[i] = 0; st->pooled[i] = 0; }
+    for (i = 0; i < 128u; i++) st->unit[i] = 0;
     st->empty.rc = st->t.rc = st->f.rc = st->undef.rc = st->undefined_text.rc = st->null_.rc = st->null_text.rc = ES_STR_IMMORTAL;
     st->empty.len = 0; st->empty.u = st->units;
     st->t.len = 4; st->t.u = st->units;
@@ -88,6 +89,7 @@ static inline void es_state_runtime_init(void) {
 #define es_thrown_field (ES_STATE->thrown_field)
 #define es_pool (ES_STATE->pool)
 #define es_pooled (ES_STATE->pooled)
+#define es_unit (ES_STATE->unit)
 #define ES_STR_EMPTY (&ES_STATE->empty)
 #define ES_STR_TRUE (&ES_STATE->t)
 #define ES_STR_FALSE (&ES_STATE->f)
@@ -110,10 +112,12 @@ static ES_MAYBE_UNUSED int es_thrown_v = 0;
 static ES_MAYBE_UNUSED uint32_t es_thrown_field_v = 0;
 static ES_MAYBE_UNUSED void *es_pool_v[ES_POOL_CLASSES];
 static ES_MAYBE_UNUSED uint32_t es_pooled_v[ES_POOL_CLASSES];
+static ES_MAYBE_UNUSED es_str *es_unit_v[128];
 #define es_thrown es_thrown_v
 #define es_thrown_field es_thrown_field_v
 #define es_pool es_pool_v
 #define es_pooled es_pooled_v
+#define es_unit es_unit_v
 #define ES_STR_EMPTY ((es_str *)(uintptr_t)&es_str_empty_v)
 #define ES_STR_TRUE ((es_str *)(uintptr_t)&es_str_true_v)
 #define ES_STR_FALSE ((es_str *)(uintptr_t)&es_str_false_v)

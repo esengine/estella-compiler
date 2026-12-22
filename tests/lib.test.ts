@@ -49,7 +49,7 @@ describe('the library written in the language', () => {
             }
             for (const n of [0, 1, 2, 3.9, 7, NaN]) expect(text.repeat(s, n)).toBe(s.repeat(n));
             for (const n of [-1, Infinity]) expect(() => text.repeat(s, n)).toThrow(RangeError);
-            for (const i of [0, 1, -1, 1.5, NaN, 9, -9, -0]) expect([text.unitAt(s, i), text.charFrom(s, i)]).toEqual([s[i], s.at(i)]);
+            for (const i of [0, 1, -1, 1.5, NaN, 9, -9, -0]) expect(text.charFrom(s, i)).toBe(s.at(i));
         }
         for (const xs of [[], ['a'], ['a', 'b', 'c'], ['', '', ''], [undefined, 'x', null]] as string[][]) for (const by of ['', ',', '--']) expect(text.join(xs, by)).toBe(xs.join(by));
         expect(text.joinNumbers([1, NaN, -0, 1e21], ',')).toBe([1, NaN, -0, 1e21].join(','));

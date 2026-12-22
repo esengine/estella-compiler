@@ -469,3 +469,36 @@ export function other(xs: Float32Array, h: Held): number { h.xs[0] = 6; return x
     const [a, b] = [made(), made()];
     expect([m.twice!({ xs: a }, a), a[0], m.other!(b, { xs: b }), b[0]]).toEqual([5, 5, 6, 6]);
 }, 120_000);
+
+it.skipIf(!findEmcc())('hands strings over and back unit for unit, long and short, whatever is in them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'estella-wasm-text-'));
+    const file = join(dir, 'text.ts');
+    writeFileSync(file, `
+export function echo(s: string): string { return s; }
+export function twice(s: string): string { s += s; return s; }
+export function sum(s: string): number { let t = s.length; for (let i = 0; i < s.length; i++) t = (t * 31 + s.charCodeAt(i)) % 65521; return t; }
+export function count(s: string): number { let t = 0; for (let i = 0; i < s.length; i++) if (s[i] === 'a') t++; return t; }
+export function maybe(s: string | undefined | null): string | undefined | null { return s; }
+export function text(x: number): string { return \`\${x}\`; }
+`);
+    const report = build({ files: [file], out: join(dir, 'out'), target: 'wasm', all: true });
+    expect(report.kept).toEqual([]);
+    const m = await import(pathToFileURL(join(dir, 'out', `${report.name}.js`)).href) as Record<string, (...x: unknown[]) => unknown>;
+    const js = { sum: (s: string): number => { let t = s.length; for (let i = 0; i < s.length; i++) t = (t * 31 + s.charCodeAt(i)) % 65521; return t; } };
+    const pieces = ['a', 'plain text ', '\u4e2d\u6587\u5b57', '\ud83d\ude00', '\ud800', '\udc00x', '\ufeff', '\0', '\u00e9', '\u007f\u0080'];
+    const all: string[] = ['', ...pieces, ...pieces.map((p) => p + 'tail'.repeat(20))];
+    // One unit that is no ASCII at the start, the middle or the end of a long run of it.
+    for (const n of [1, 2, 3, 4, 15, 16, 17, 31, 32, 33, 34, 35, 47, 48, 49, 63, 4095, 4096, 4097, 70000]) {
+        const run = 'abcdefg 0123'.repeat(Math.ceil(n / 12)).slice(0, n);
+        for (const p of pieces) all.push(run, p + run, run + p, run.slice(0, n >> 1) + p + run.slice(n >> 1));
+    }
+    // Each longer than what the memory had room for before it.
+    for (const n of [1, 4, 9]) all.push('x'.repeat(n * 1000000), 'y'.repeat(n * 700000) + '\ud801');
+    for (const s of all) {
+        expect(m.echo!(s) === s, `echo of ${s.length}`).toBe(true);
+        expect(m.twice!(s) === s + s, `twice ${s.length}`).toBe(true);
+        if (s.length < 100000) expect([m.sum!(s), m.count!(s)]).toEqual([js.sum(s), s.split('a').length - 1]);
+    }
+    expect([m.maybe!(undefined), m.maybe!(null), m.maybe!('undefined'), m.maybe!('')]).toEqual([undefined, null, 'undefined', '']);
+    for (const x of [0, -0, 0.1, 1e21, 1.5e-7, NaN, -Infinity, 123456.789, 2 ** 53]) expect(m.text!(x)).toBe(String(x));
+}, 120_000);

@@ -384,7 +384,7 @@ export function analyzeRanges(
     const transfer = (i: SsaInst): Range => {
         const r = plain(i);
         // A value typed as one that may be nothing may be it, but for what an operation made here or a test ruled out.
-        if (!i.type.nil || i.op === 'nil' || i.op === 'as' || i.op === 'pi' || i.op === 'phi' || i.op === 'hold' || i.op === 'defined') return r;
+        if (!i.type.nil || i.op === 'nil' || i.op === 'as' || i.op === 'pi' || i.op === 'phi' || i.op === 'hold' || i.op === 'defined' || (i.op === 'strop' && i.fn === 'at')) return r;
         const t = byType(i.type);
         return { ...r, undef: r.undef || t.undef, nul: r.nul === true || t.nul };
     };
@@ -427,9 +427,10 @@ export function analyzeRanges(
             case 'strop':
                 // The numbers a string answers: a length or a place, within the
                 // uint32_t a C string's length is, or a code unit, NaN outside the string.
-                if (i.fn === 'length') return interval(0, 4294967295);
+                if (i.fn === 'length') return interval(0, 4294967295, { bounds: [{ arr: sameString(f, i.args[0]!), off: 0 }] });
                 if (i.fn === 'indexOf' || i.fn === 'lastIndexOf') return interval(-1, 4294967295);
-                if (i.fn === 'charCodeAt') return interval(0, 65535, { nan: true });
+                if (i.fn === 'charCodeAt') return interval(0, 65535, { nan: !insideArray(a[1]!, sameString(f, i.args[0]!)) });
+                if (i.fn === 'at') return { ...NONE, undef: !insideArray(a[1]!, sameString(f, i.args[0]!)) };
                 return NONE;
             case 'lop':
                 // An element may be any number, or a hole or a missing key: undefined.
@@ -634,6 +635,25 @@ export function analyzeModule(
 export function analyzeRegion(f: SsaFn, module: ReadonlyMap<string, Ranges>, assume: ReadonlyMap<ValueId, Bounds>): Ranges {
     const own = module.get(f.name)!;
     return analyzeRanges(f, (callee) => module.get(callee)!.returns, own.paramUndef, assume, own.strings);
+}
+
+/**
+ * The value a string was first, before it was tested, held or met itself again round a loop: a string never changes,
+ * so one length stands for all of them.
+ */
+export function sameString(f: SsaFn, id: ValueId): ValueId {
+    const roots = new Set<ValueId>();
+    const seen = new Set<ValueId>();
+    const find = (v: ValueId): void => {
+        if (seen.has(v)) return;
+        seen.add(v);
+        const i = f.values[v]!;
+        if (i.op === 'defined' || i.op === 'pi' || i.op === 'hold' || i.op === 'as') find(i.args[0]!);
+        else if (i.op === 'phi') i.args.forEach(find);
+        else roots.add(v);
+    };
+    find(id);
+    return roots.size === 1 ? [...roots][0]! : id;
 }
 
 /**

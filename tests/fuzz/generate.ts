@@ -1075,6 +1075,31 @@ class Generator {
         }
     }
 
+    /** A part of a string kept beside it, whatever becomes of that string after, or a walk of its units. */
+    private partStmt(sc: Scope): string[] {
+        const from = this.pick(sc.texts);
+        const small = (): string => this.pick(['0', '1', '2', '-1', '5', `((${this.expr(sc, 2)}) & 7)`]);
+        const c = this.fresh('c');
+        if (sc.depth >= 2 || sc.writes.length === 0 || this.chance(0.5)) {
+            const line = `const ${c}: string = ${this.pick([`${from}.slice(${small()})`, `${from}.slice(${small()}, ${small()})`, `${from}.charAt(${small()})`, `${from}[${small()}]!`, `${from}.substring(${small()}, ${small()})`])};`;
+            // One that may be undefined is only compared.
+            if (line.endsWith(']!;')) {
+                if (sc.writes.length === 0) return [];
+                return [line, ...(sc.textWrites.length > 0 ? [`${this.pick(sc.textWrites)} = ${this.lit()};`] : []), `${this.pick(sc.writes)} += ${c} === ${this.pick([this.lit(), `${from}[${small()}]`, 'undefined'])} ? 1 : ${c} !== ${this.lit()} ? 2 : 3;`];
+            }
+            sc.texts.push(c);
+            return [line];
+        }
+        this.hasLoop = true;
+        const i = this.fresh('i'), p = this.fresh('p'), w = this.pick(sc.writes);
+        const grows = sc.textWrites.filter((t) => t !== from);
+        const add = (what: string): string => (grows.length > 0 ? `if (${grows[0]}.length < 60) ${grows[0]} += ${what};` : `${w} += ${what}.length;`);
+        return [`for (let ${i} = 0; ${i} < ${from}.length && ${i} < 12; ${i}++) {`, `    const ${c} = ${from}[${i}]!, ${p} = ${from}.slice(${this.pick(['0', small()])}, ${i});`,
+            `    if (${c} === ${this.lit()} || ${c} === ${from}.charAt(${small()})) ${w} += 1; else if (${c} ${this.pick(['<', '>', '>=', '<='])} ${this.lit()}) ${add(c)}`,
+            `    if (${p} ${this.pick(['===', '!==', '<'])} ${this.pick([this.lit(), this.pick(sc.texts)])}) ${add(this.pick([p, `(${p} + ${c})`, `(${i} + ${p})`]))}`,
+            ...(this.chance(0.3) ? [`    if (${from}.length > 40) break;`] : []), `    ${w} += ${p}.${this.pick([`indexOf(${c})`, 'length', 'charCodeAt(1) | 0', `lastIndexOf(${this.lit()})`])};`, '}'];
+    }
+
     private textStmt(sc: Scope): string[] {
         if (sc.words.length > 0 && this.chance(0.35)) {
             const w = this.pick(sc.words);
@@ -1086,6 +1111,7 @@ class Generator {
                 default: return [`${w}.length = ((${this.expr(sc, 1)}) | 0) & 15;`];
             }
         }
+        if (sc.texts.length > 0 && this.chance(0.3)) return this.partStmt(sc);
         if (sc.textWrites.length === 0 || this.chance(0.3)) {
             const t = this.fresh('t');
             const line = `let ${t}: string = ${this.text(sc, 0)};`;
@@ -1155,7 +1181,7 @@ class Generator {
         const types = arrays.map(() => this.pick(ARRAYS));
         arrays.forEach((a, k) => this.arrayTypes.set(a, types[k]!));
         this.hasLoop = false;
-        const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays: [...arrays], texts: [...texts], textWrites: [], lists: [...lists], listWrites: [],
+        const sc: Scope = { reads: [...nums], writes: [], counters: [], arrays: [...arrays], texts: [...texts], textWrites: this.chance(0.4) ? [...texts] : [], lists: [...lists], listWrites: this.chance(0.3) ? [...lists] : [],
             objs: [...objs], objWrites: [], items: [...items], itemWrites: [], bags: [], bagWrites: [], words: [...words],
             sets: [], maps: [], walking: [], nils: [], nilPts: [], mixes: [], figs: [], tables: [], shelves: [], rows: [], marks: [], gaps: [], nests: [], loop: null, depth: 0 };
         for (const b of bags) this.holdBag(sc, b);

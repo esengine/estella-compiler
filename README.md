@@ -82,15 +82,21 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   immutable, `es_str *` in C and counted by reference. Literals, template
   strings, `+` and `+=` with numbers and booleans written as `String(x)` writes
   them (the shortest digits that read back, then JS's plain, fraction or
-  exponent form), `.length`, `charCodeAt`, `charAt`, `slice`, `substring`,
+  exponent form), `.length`, `charCodeAt`, `charAt`, `s[i]`, `slice`, `substring`,
   `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`,
   `String.fromCharCode`, and `=== !== < <= > >=` by code unit, each with
-  ECMAScript's index rules. A parameter is borrowed, a returned string is the
+  ECMAScript's index rules. A parameter is borrowed unless the function writes it, a returned string is the
   caller's; a caller outside C makes one with `es_str_make`/`es_str_data` and
-  lets go of one with `es_str_drop`. `s[i]`, `at`, `split`, `replace` and
+  lets go of one with `es_str_drop`. `at`, `split`, `replace` and
   `replaceAll` of a string, `trim`, `padStart`, `repeat` and their like are
   written in the language itself (`lib/text.ts`). Upper and lower case and
-  regular expressions are not there yet; a parallel loop takes no string;
+  regular expressions are not there yet; a parallel loop takes no string.
+  A string is built where it is: `s += x` adds to s's own units, with room for as
+  many again, when nothing else holds that string, and makes a new one when
+  something does; `a + b + c` is made once. A part of a string that is only read
+  (`s[i] === ','`, `w = s.slice(a, b)` compared or joined, a number's text) is no
+  string at all but a span: where its units are and how many. A number is written
+  by the shortest-digits algorithm (Schubfach), bit for bit as `String(x)`;
 - `number[]`, as JS has it: `es_list *` in C, counted by reference and held
   by reference (two names for one array see each other's writes). Literals,
   `a[k]` read and written, `.length` read and written, `push`, `pop`,
@@ -335,7 +341,7 @@ interpreter and C emitter.
 | `facts.ts` | what the analysis proves, as the emitter asks it: locals held as integers, accesses that need no test, and the loops worth speculating in (a fast copy holding numbers that come in whole as int64, guarded, the loop as written behind it) |
 | `reprs.ts` | representation inference: whether each number is computed as an int32, a uint32, an int64 or a double, and how each local is held; the emitter converts only at the edges |
 | `codegen/` | `emitModuleC` (language, `functions.ts`) and `emitC` (ECS, `systems.ts`) share one emitter and one runtime. The emitter is layered, each layer a class over the one before: `emitState.ts` (lines, locals, temps, throws), `emitPlaces.ts` (numbers, fields, array elements, operand order, calls), `emitRefs.ts` (strings, arrays, objects, borrowed or owned), `emitLoops.ts` (fast copies, speculated regions, parallel loops), `emitFn.ts` (expressions, statements, a module function), `emitSystem.ts` (row loops, commands, events); `ctypes.ts` names EIR types in C, `walk.ts` asks questions of statements |
-| `ownership.ts` | which locals of strings, arrays and objects borrow what they hold (no count): ones that take only what something else holds, live across nothing that could let go of it (liveness over the SSA, by type) |
+| `ownership.ts` | which locals of strings, arrays and objects borrow what they hold (no count), and which string locals are only a span of another: ones that take only what something else holds, live across nothing that could let go of it (liveness over the SSA, by type) |
 | `effects.ts` | what each function may write or throw, and which are pure: one answer the emitter and the parallel loops both ask; and which array parameters are only read, which the wrapper does not copy back |
 | `lib/text.ts`, `lib.ts` | methods of strings and arrays written in the language, kept lowered in `src/lib.generated.ts`: `ESTELLA_LIB_WRITE=1` with `tests/lib.test.ts` writes it again |
 | `runtime/*.h`, `runtime.ts` | the runtime the emitted C runs on (Math, strings, arrays, objects), as C files; `runtime.ts` puts the parts a module needs together, from the copy `node tools/embed-runtime.mjs` writes into `src/runtime.generated.ts` |
@@ -400,6 +406,7 @@ pnpm typecheck
 - `bits.test.ts` — numbers computed as integers: bitwise operators, `>>>` past 2^31, imul, clz32, sums and indices of them, the three ways, and the C taking a bitwise operand of an integer by a cast;
 - `borrow.test.ts` — locals that borrow and ones that must own: each owning case lets go of what the local holds while it is still needed (pop, a replaced element, a rewritten field, a call that writes, a length set to 0), the three ways with nothing left alive; and which locals the analysis lets borrow;
 - `defined.test.ts` — objects and strings known not to be undefined: a field or a method checks its object or string once, a later statement reads on without, and within one expression (whose order C does not keep) or after a check on one path each still checks; the three ways;
+- `spans.test.ts` — strings added to in place while something else holds the old one, parts of strings read after it changed, the three ways; and 30,000 numbers written as `String` writes them;
 - `speed.test.ts` — what is made faster, the three ways: small functions of every shape written where they are called, and indices of pictures of any size, none, negative or a part;
 - `regions.test.ts` — loops speculated in, the three ways: whole or fractional at the entry and partway through, left by break and return, two in one function, one in a function that calls itself;
 - `runtime.test.ts` — the embedded runtime is the files as they are, and every header a module can get compiles alone with `-Wall -Wextra -Werror`, natively, counting what is alive and on the engine's heap;

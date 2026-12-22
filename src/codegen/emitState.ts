@@ -106,6 +106,8 @@ export abstract class EmitterState {
     protected exitLabel: string | null = null;
     /** The function's locals that borrow what they hold (ownership.ts): written with no count, let go of never. */
     protected borrows: ReadonlySet<number> = new Set();
+    /** Among them, the locals held as spans: parts of strings held elsewhere. */
+    protected spanLocals: ReadonlySet<number> = new Set();
     /** Where a throw in the current lines goes: their handler, which releases their temps; named when first used. */
     protected throwLabel: string | null = null;
     /** Where a throw ends up: past everything the function holds, or at the handler of the try it is in. */
@@ -330,7 +332,7 @@ export abstract class EmitterState {
         // written another) leaves temps nothing reads.
         const body = this.lines.slice(mark).join('\n');
         const uses = (name: string): boolean => new RegExp(`\\b${name}\\b`).test(body);
-        const used = this.decls.filter((d) => uses(/(es[a-z]+\d+)(?:\[\d+\])? =/.exec(d)![1]!));
+        const used = this.decls.filter((d) => uses(/(es[a-z]+\d+)(?:\[\w+\])?(?: =|;)/.exec(d)![1]!));
         // A throw in the lines lets go of what they made, then of what the function holds.
         if (this.throwLabel && body.includes(`goto ${this.throwLabel};`)) {
             const release = this.scopeTemps.filter(([t]) => uses(t)).map(([t, made]) => `${made}(${t});`);
@@ -371,6 +373,11 @@ export abstract class EmitterState {
             }
             if (l.type.k === 'array') {
                 this.line(indent, `${decl(cType(l.type), cName(l))} = NULL; uint32_t ${cName(l)}_len = 0; (void)${cName(l)}; (void)${cName(l)}_len;`);
+                continue;
+            }
+            if (this.spanLocals.has(l.id)) {
+                this.line(indent, `es_span ${cName(l)} = { NULL, 0u };`);
+                if (reads && !reads.has(l.id)) this.line(indent, `(void)${cName(l)};`);
                 continue;
             }
             const repr = this.localRepr(l.id);

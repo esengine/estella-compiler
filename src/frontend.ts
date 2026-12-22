@@ -5280,7 +5280,7 @@ throw new NotInSubset(p.type ?? p, this.types
         }
         if (ts.isElementAccessExpression(node)) {
             const text = this.names ? this.textOf(node.expression) : null;
-            if (text) return this.lib(node, 'unitAt', [text, this.listNumber(node.argumentExpression, 'an index')], withNil(STRING, 1));
+            if (text) return { e: 'strop', op: 'at', args: [text, this.listNumber(node.argumentExpression, 'an index')], type: withNil(STRING, 1) };
             const field = this.fieldAt(node);
             if (field) return field;
         }

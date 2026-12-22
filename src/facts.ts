@@ -20,7 +20,7 @@
  *          values to be whole (ranges.ts analyzeRegion): an assumption reaches no other function.
  */
 import { bodiesOf, partsOf, type EirFn, type Expr, type Stmt } from './eir';
-import { analyzeModule, analyzeRegion, insideArray, INT32_BOUNDS as INT32, join, WHOLE, type Bounds, type Range, type Ranges } from './ranges';
+import { analyzeModule, analyzeRegion, insideArray, INT32_BOUNDS as INT32, join, sameString, WHOLE, type Bounds, type Range, type Ranges } from './ranges';
 import { wholeRange } from './reprs';
 import { buildSsa, type SsaFn, type ValueId } from './ssa';
 
@@ -90,12 +90,13 @@ function factsOf(fn: EirFn, f: SsaFn, r: Ranges): {
     };
     for (const [e, ids] of f.exprs) if (e.e === 'index') add(e.index, ids);
     for (const [s, ids] of f.stores) if (s.s === 'store') add(s.index, ids);
+    for (const [e, ids] of f.exprs) if (e.e === 'strop' && (e.op === 'charCodeAt' || e.op === 'at')) add(e.args[1]!, ids);
     const insideIndex = new Set<Expr>();
     for (const [index, all] of byIndex) {
         const ids = all.filter(live);
         if (ids.length > 0 && ids.every((id) => {
             const a = f.values[id]!;
-            return insideArray(r.of(a.args[1]!), a.args[0]!);
+            return insideArray(r.of(a.args[1]!), a.op === 'strop' ? sameString(f, a.args[0]!) : a.args[0]!);
         })) insideIndex.add(index);
     }
     return { range, localRange, intLocals, insideIndex };

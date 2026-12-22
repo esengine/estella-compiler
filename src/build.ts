@@ -351,23 +351,53 @@ function __estella_num_get(at) {
 }
 ${fns.some(crossesInMemory) ? `const __estella_slots = __estella_wasm.malloc(${8 * SLOTS}) >>> 0;` : ''}
 
+// Many units at once, where the host has them. Neither takes a lone surrogate as it is: such a string goes unit by unit.
+const __estella_encoder = typeof TextEncoder === 'function' && TextEncoder.prototype.encodeInto ? new TextEncoder() : null;
+const __estella_decoder = (() => { try { return new TextDecoder('utf-16le', { fatal: true, ignoreBOM: true }); } catch { return null; } })();
+
+const __estella_text_undefined = __estella_wasm.es_str_undefined?.() >>> 0;
+const __estella_text_null = __estella_wasm.es_str_null?.() >>> 0;
+/** The memory by 16 and by 32 bits: memory that has grown leaves them empty, and they are made again. */
+let __estella_u16 = new Uint16Array(0);
+let __estella_u32 = new Uint32Array(0);
+function __estella_views() {
+    __estella_u16 = new Uint16Array(__estella_wasm.memory.buffer);
+    __estella_u32 = new Uint32Array(__estella_wasm.memory.buffer);
+}
+
 /** A JS string into wasm memory, by code unit: a lone surrogate stays one. */
 function __estella_text_in(s) {
-    if (s === undefined || s === null) return s === null ? __estella_wasm.es_str_null() : __estella_wasm.es_str_undefined();
+    if (s === undefined || s === null) return s === null ? __estella_text_null : __estella_text_undefined;
     const at = __estella_wasm.es_str_make(s.length);
-    const units = new Uint16Array(__estella_wasm.memory.buffer, __estella_wasm.es_str_data(at), s.length);
-    for (let i = 0; i < s.length; i++) units[i] = s.charCodeAt(i);
+    if (__estella_u32.length === 0) __estella_views();
+    // Its head (runtime/ref.h es_str): the count, the length, where its units are.
+    const data = __estella_u32[(at >>> 2) + 2];
+    // Of ASCII alone it is a byte a unit: written into the second half of the units' room, and spread over it.
+    if (__estella_encoder && s.length > 32) {
+        const { read, written } = __estella_encoder.encodeInto(s, new Uint8Array(__estella_wasm.memory.buffer, data + s.length, s.length));
+        if (read === s.length && written === s.length) { __estella_wasm.es_str_widen(at); return at; }
+    }
+    const u16 = __estella_u16;
+    for (let i = 0, k = data >>> 1; i < s.length; i++, k++) u16[k] = s.charCodeAt(i);
     return at;
 }
 
 /** A string in wasm memory, read by code unit; undefined and null as themselves. */
 function __estella_text_read(at) {
-    if (at === __estella_wasm.es_str_undefined()) return undefined;
-    if (at === __estella_wasm.es_str_null()) return null;
-    const n = __estella_wasm.es_str_length(at);
-    const units = new Uint16Array(__estella_wasm.memory.buffer, __estella_wasm.es_str_data(at), n);
+    at >>>= 0;
+    if (at === __estella_text_undefined) return undefined;
+    if (at === __estella_text_null) return null;
+    if (__estella_u32.length === 0) __estella_views();
+    const u16 = __estella_u16;
+    const n = __estella_u32[(at >>> 2) + 1];
+    const k = __estella_u32[(at >>> 2) + 2] >>> 1;
     let out = '';
-    for (let i = 0; i < n; i += 4096) out += String.fromCharCode.apply(null, units.subarray(i, Math.min(n, i + 4096)));
+    if (n <= 16) {
+        for (let i = 0; i < n; i++) out += String.fromCharCode(u16[k + i]);
+        return out;
+    }
+    if (__estella_decoder && n > 48) { try { return __estella_decoder.decode(u16.subarray(k, k + n)); } catch { /* A lone surrogate. */ } }
+    for (let i = 0; i < n; i += 4096) out += String.fromCharCode.apply(null, u16.subarray(k + i, k + Math.min(n, i + 4096)));
     return out;
 }
 
@@ -1249,7 +1279,7 @@ export function build(options: BuildOptions): BuildReport {
     const bufs = c.decls.includes('es_buf_make');
     const mixes = c.decls.includes('es_any_drop');
     const tables = [...c.decls.matchAll(/\*(es_(?:map|set)_\w+)_make\(void\)/g)].map((m) => m[1]!);
-    const exported = ['_malloc', '_free', ...(strings ? ['_es_str_make', '_es_str_undefined', '_es_str_null', '_es_str_data', '_es_str_length', '_es_str_drop'] : []),
+    const exported = ['_malloc', '_free', ...(strings ? ['_es_str_make', '_es_str_undefined', '_es_str_null', '_es_str_data', '_es_str_widen', '_es_str_length', '_es_str_drop'] : []),
         ...(lists ? ['_es_list_alloc', '_es_list_data', '_es_list_size', '_es_list_props', '_es_list_prop_key', '_es_list_prop_value', '_es_list_drop'] : []),
         ...(objects ? ['_es_obj_new', '_es_obj_put_obj', '_es_undefined', '_es_obj_drop', '_es_take_thrown', '_es_thrown_name'] : []),
         ...(objects && lists ? ['_es_obj_put_list'] : []),

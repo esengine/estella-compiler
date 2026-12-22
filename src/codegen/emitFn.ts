@@ -5,11 +5,11 @@
  * @brief   Expressions and statements, and a module function: what every emitter writes.
  */
 import { engine } from '../engine';
-import { borrowedLocals } from '../ownership';
+import { borrowedLocals, writtenParams } from '../ownership';
 import { planLocals, type Repr as NumRepr } from '../reprs';
 import type { FnFacts } from '../facts';
 import { num } from '../runtime';
-import { BOOL, F64, type EirFn, type Expr, type Stmt } from '../eir';
+import { BOOL, F64, type EirFn, type Expr, type Local, type Stmt } from '../eir';
 import { cName, coerce, cType, decl, isRef, MATH_C, refFns, STORE, structC, test, WRAPS, zeroOf, fnSignature, STATE_C } from './ctypes';
 import { readsOf, storedObjects } from './walk';
 import { seq } from './emitState';
@@ -19,6 +19,11 @@ import { LoopEmitter } from './emitLoops';
 export class FnEmitter extends LoopEmitter {
     /** An integer, a length among them: the double its header answers was one, which C sees through the cast. */
     protected override intC(e: Expr, r: NumRepr): string {
+        if (e.e === 'strop' && e.op === 'charCodeAt') {
+            // Inside (reprs.ts): the unit as it is.
+            const { pre, s, ptr } = this.cut({ ...e, args: [e.args[0]!] });
+            return seq(pre, `((int32_t)${ptr ? `(${ptr})->` : `(${s}).`}u[${this.intExpr(e.args[1]!) ?? `(int64_t)${coerce(this.expr(e.args[1]!), F64, F64)}`}])`);
+        }
         const length = e.e === 'strop' ? this.strValue(e) : e.e === 'lop' ? this.listValue(e) : e.e === 'bop' ? this.bufValue(e) : null;
         return length === null ? super.intC(e, r) : `((int64_t)${length})`;
     }
@@ -199,7 +204,14 @@ export class FnEmitter extends LoopEmitter {
                     break;
                 }
                 // The answer first (the strings it makes are made by now), then every string this function holds let go.
-                const value = !s.value ? null : isRef(s.value.type) ? this.strOwned(s.value) : this.expr(s.value);
+                // `return s + x`: what this function holds of s is its last, so s may be added to where it is.
+                let ends: Local | undefined;
+                const rest = s.value?.type.k !== 'string' ? null : this.added(s.value, (x) => {
+                    ends = x.e === 'read' && x.place.p === 'local' ? this.refLocals.find((l) => l.id === (x.place as { id: number }).id) : undefined;
+                    return ends !== undefined;
+                });
+                const value = !s.value ? null : rest ? `({ es_str *es_r = ${this.appended(cName(ends!), rest)}; ${cName(ends!)} = NULL; es_r; })`
+                    : isRef(s.value.type) ? this.strOwned(s.value) : this.expr(s.value);
                 if (this.refLocals.length > 0 || this.temps.length > 0) {
                     const r = this.temp('r');
                     if (s.value) this.line(indent, `${decl(cType(s.value.type), r)} = ${value};`);
@@ -380,10 +392,14 @@ export class FnEmitter extends LoopEmitter {
             effects: (e) => this.writes(e), elem: (p) => this.elemOf(p), inside: (index) => v.insideIndex.has(index),
         });
         this.held = facts ? this.planFor(facts) : new Map();
-        this.borrows = facts ? borrowedLocals(f, facts.ssa, (name) => this.unit.pure.has(name), this.unit.structDefs) : new Set();
-        this.refLocals = f.locals.filter((l) => isRef(l.type) && !this.borrows.has(l.id));
+        const parts = facts ? this.spanReads(f) : new Set<number>();
+        this.borrows = facts ? borrowedLocals(f, facts.ssa, (name) => this.unit.pure.has(name), this.unit.structDefs, (id, e) => parts.has(id) && this.cutsPart(e)) : new Set();
+        this.spanLocals = new Set([...parts].filter((id) => this.borrows.has(id)));
+        const own = writtenParams(f);
+        this.refLocals = [...f.params.filter((p) => own.has(p.id)), ...f.locals.filter((l) => isRef(l.type) && !this.borrows.has(l.id))];
         const letGo = (): void => { for (const l of this.refLocals) this.line(1, `${refFns(l.type).release}(${cName(l)});`); };
         this.declare(f.locals, reads, 1);
+        for (const p of f.params) if (own.has(p.id)) this.line(1, `(void)${refFns(p.type).retain}(${cName(p)});`);
         for (const id of storedObjects(f.body)) {
             const l = this.local(id);
             this.line(1, `${structC((l.type as { name: string }).name)} ${cName(l)}_st;`);

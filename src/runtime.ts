@@ -62,7 +62,7 @@ export const allocRuntime = (): string => RUNTIME['alloc.h'];
 export const refRuntime = (): string => RUNTIME['ref.h'];
 /** A system's records in a buffer that grows (records.h), after alloc.h. */
 export const recordsRuntime = (): string => RUNTIME['records.h'];
-export const stringRuntime = (): string => RUNTIME['string.h'];
+export const stringRuntime = (): string => RUNTIME['numtext.h'] + RUNTIME['string.h'];
 export const listRuntime = (): string => RUNTIME['list.h'];
 export const objectRuntime = (): string => RUNTIME['object.h'];
 
@@ -242,6 +242,7 @@ export const STRING_DECLS = `ES_EXPORT es_str *es_str_make(uint32_t len);
 ES_EXPORT es_str *es_str_undefined(void);
 ES_EXPORT es_str *es_str_null(void);
 ES_EXPORT uint16_t *es_str_data(es_str *s);
+ES_EXPORT void es_str_widen(es_str *s);
 ES_EXPORT uint32_t es_str_length(es_str *s);
 ES_EXPORT void es_str_drop(es_str *s);`;
 

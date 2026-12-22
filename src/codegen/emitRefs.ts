@@ -4,7 +4,7 @@
  * @file    codegen/emitRefs.ts
  * @brief   Strings, arrays and objects: each borrowed for the statement, or owned by what receives it.
  */
-import { collKind, nativeElem, type EirType, mixKind, withNil, BOOL, F64, STR_RECEIVER_OPS, type MixKind, type ArrayElem, type Expr, type Local } from '../eir';
+import { bodiesOf, collKind, exprsOf, nativeElem, partsOf, type EirFn, type EirType, mixKind, withNil, BOOL, F64, STR_RECEIVER_OPS, type MixKind, type ArrayElem, type Expr, type Local, type Stmt, type StrOp } from '../eir';
 import { STATE_C, cField, cName, collC, coerce, cType, decl, isRef, listFn, refFns, shapeNumber } from './ctypes';
 import { seq } from './emitState';
 import { PlaceEmitter } from './emitPlaces';
@@ -27,6 +27,11 @@ function elementRead(L: (op: string) => string, op: 'get' | 'at', xs: string, k:
     const one = whole !== undefined && [...whole].every((c) => (c === '(' ? ++depth : c === ')' ? --depth : 0) >= 0);
     return `${L(one ? `geti${nil}` : `get${nil}`)}(${xs}, ${one ? whole : k})`;
 }
+
+/** The string operations that give a part of their string, which a span shows where it is. */
+const CUTS: ReadonlySet<StrOp> = new Set<StrOp>(['at', 'charAt', 'slice', 'substring']);
+/** The ones that look for their second argument in their first. */
+const SEEKS: ReadonlySet<StrOp> = new Set<StrOp>(['indexOf', 'lastIndexOf', 'includes', 'startsWith', 'endsWith']);
 
 export abstract class RefEmitter extends PlaceEmitter {
     /** What a write gives local `l` (emitLoops.ts). */
@@ -63,7 +68,9 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'needs': return this.needed(e, this.strBorrow(e.v));
             case 'bind': return this.bound(e, () => this.strBorrow(e.body));
             case 'seq': return `((void)${this.expr(e.first)}, ${this.strBorrow(e.body)})`;
-            case 'read': return this.read(e.place, e.type);
+            case 'read':
+                if (e.place.p === 'local' && this.spanLocals.has(e.place.id)) return this.tempOwned(this.strOwned(e), e.type);
+                return this.read(e.place, e.type);
             case 'select':
                 return `(${coerce(this.expr(e.cond), e.cond.type, BOOL)} ? ${this.strBorrow(e.then)} : ${this.strBorrow(e.otherwise)})`;
             default: return this.tempOwned(this.strOwned(e), e.type);
@@ -86,7 +93,10 @@ export abstract class RefEmitter extends PlaceEmitter {
             case 'needs': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'bind': return this.bound(e, () => this.strOwned(e.body));
             case 'seq': return `((void)${this.expr(e.first)}, ${this.strOwned(e.body)})`;
-            case 'read': case 'select': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
+            case 'read':
+                if (e.place.p === 'local' && this.spanLocals.has(e.place.id)) return `es_span_str(${cName(this.local(e.place.id))})`;
+                return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
+            case 'select': return `${refFns(e.type).retain}(${this.strBorrow(e)})`;
             case 'lop': return this.listOwned(e);
             case 'cop': return this.collOwned(e);
             case 'bop': return this.bufOwned(e);
@@ -97,17 +107,21 @@ export abstract class RefEmitter extends PlaceEmitter {
                 if (e.target.k !== 'fn') break;
                 return this.callOf(e);
             case 'strop': {
-                const { pre, vals: a } = this.strArgs(e);
+                if (e.op === 'concat' || e.op === 'plus') return this.joined(e);
                 const n = e.args.length;
+                if (CUTS.has(e.op)) {
+                    const { pre, ptr, rest } = this.cut(e);
+                    // A slice of all of a string is that string.
+                    if (ptr !== null && (e.op === 'slice' || e.op === 'substring')) return seq(pre, `es_${e.op}(${ptr}, ${rest[0]}, ${n > 2 ? 1 : 0}, ${n > 2 ? rest[1] : '0.0'})`);
+                    return `es_span_str(${this.cutOf(e)})`;
+                }
+                const { pre, vals: a } = this.strArgs(e);
                 const made = ((): string | null => {
                     switch (e.op) {
-                        case 'concat': case 'plus': return `es_concat(${a[0]}, ${a[1]})`;
                         case 'fromNumber': return `es_num_str(${a[0]})`;
                         case 'fromBool': return `es_bool_str(${a[0]})`;
                         case 'show': return `es_retain(es_str_real(${a[0]}))`;
                         case 'fromCharCode': return n === 0 ? 'ES_STR_EMPTY' : `es_from_codes((const double[]){ ${a.join(', ')} }, ${n}u)`;
-                        case 'charAt': return `es_char_at(${a[0]}, ${a[1]})`;
-                        case 'slice': case 'substring': return `es_${e.op}(${a[0]}, ${a[1]}, ${n > 2 ? 1 : 0}, ${n > 2 ? a[2] : '0.0'})`;
                         default: return null;
                     }
                 })();
@@ -215,6 +229,7 @@ export abstract class RefEmitter extends PlaceEmitter {
     protected bound(e: Expr & { e: 'bind' }, body: () => string): string {
         const l = this.local(e.id);
         if (!isRef(l.type)) { const v = this.localValue(l, e.v); return `(${this.lname(l.id)} = ${v}, ${body()})`; }
+        if (this.spanLocals.has(l.id)) { const v = this.span(e.v, false); return `(${cName(l)} = ${v}, ${body()})`; }
         if (this.borrows.has(l.id)) { const v = this.borrowed(e.v); return `(${cName(l)} = ${v}, ${body()})`; }
         const t = this.temp('s');
         const v = this.strOwned(e.v);
@@ -224,6 +239,12 @@ export abstract class RefEmitter extends PlaceEmitter {
     /** Whether `e.v` is undefined, null or either. */
     protected isNil(e: Expr & { e: 'isnil' }): string {
         const t = e.v.type;
+        const span = t.k === 'string' ? this.spanMade(e.v, false) : null;
+        if (span !== null) {
+            const x = this.temp('q');
+            this.decls.push(`es_span ${x} = { NULL, 0u };`);
+            return `(${x} = ${span}, ${{ 1: `${x}.len == ES_SPAN_UNDEF`, 2: `${x}.len == ES_SPAN_NULL`, 3: `${x}.len >= ES_SPAN_NULL` }[e.which]})`;
+        }
         const v = isRef(t) ? this.borrowed(e.v) : this.expr(e.v);
         // What the analysis rules out is not asked, though what makes it still runs.
         if (this.view && !this.mayBeUndefined(e.v)) return `((void)${v}, 0)`;
@@ -264,6 +285,14 @@ export abstract class RefEmitter extends PlaceEmitter {
     /** `o.f = v` of an array or object: the new one counted, then the old one let go (they may be one). */
     protected refFieldSet(e: Expr & { e: 'oop' }): string {
         const [o, v] = [e.args[0]!, e.args[1]!];
+        // `o.f += s`: the field's own string, added to where it is.
+        const rest = v.type.k !== 'string' || this.writes(o) || this.writes(v) ? null
+            : this.added(v, (x) => x.e === 'oop' && x.op === 'get' && x.field === e.field && JSON.stringify(x.args[0]) === JSON.stringify(o));
+        if (rest) {
+            const t = this.temp('o');
+            const nil = this.mayBeUndefined(o) ? this.throwNil(t, 1, e.field) : '';
+            return `({ ${cType(o.type)}${t} = ${this.borrowed(o)}; ${nil}${t}->${cField(e.field)} = ${this.appended(`${t}->${cField(e.field)}`, rest)}; (void)0; })`;
+        }
         const { pre, vals: [oc, vc] } = this.ordered(e.args, (c) => c, true);
         const t = this.temp('o');
         const val = this.temp('w');
@@ -472,19 +501,188 @@ export abstract class RefEmitter extends PlaceEmitter {
         return { pre: [test, ...rest.pre], vals: [v, ...rest.vals] };
     }
 
+    /**
+     * What a method of a string reads from and its other arguments: the string where it stands in C (`ptr`) or a span
+     * no string was made for, and `s` either way as a span. Where it may be nothing it is held and tested first (strArgs).
+     */
+    protected cut(e: Expr & { e: 'strop' }): { pre: string[]; s: string; ptr: string | null; rest: string[] } {
+        const r = e.args[0]!;
+        const made = this.writes(e) ? null : this.spanMade(r, false);
+        if (made === null) {
+            const { pre, vals: [ptr, ...rest] } = this.strArgs(e);
+            return { pre, s: `es_span_of(${ptr!})`, ptr: ptr!, rest };
+        }
+        const rest = this.ordered(e.args.slice(1), (c, x) => (isRef(x.type) ? c : coerce(c, x.type, F64)), true);
+        if (!this.unit.undefStrings || !this.mayBeUndefined(r)) return { pre: rest.pre, s: made, ptr: null, rest: rest.vals };
+        const v = this.temp('u');
+        this.decls.push(`es_span ${v} = { NULL, 0u };`);
+        const test = `(void)(${v} = ${made}, ${v}.len >= ES_SPAN_NULL ? (es_throw(${v}.len == ES_SPAN_UNDEF ? 1 : 3, ${this.throwName(e.op)}u), ({ goto ${this.throwTo()}; 0; })) : 0)`;
+        return { pre: [test, ...rest.pre], s: v, ptr: null, rest: rest.vals };
+    }
+
+    /** What `e`, one of CUTS, cuts out of its string, as a span. */
+    private cutOf(e: Expr & { e: 'strop' }): string {
+        const { pre, s, ptr, rest } = this.cut(e);
+        const n = e.args.length;
+        const whole = e.op !== 'at' || this.writes(e) ? null : this.intExpr(e.args[1]!);
+        return seq(pre, e.op === 'charAt' ? `es_span_char(${s}, ${rest[0]})`
+            : e.op !== 'at' ? `es_span_${e.op}(${s}, ${rest[0]}, ${n > 2 ? 1 : 0}, ${n > 2 ? rest[1] : '0.0'})`
+                : whole === null ? `es_span_at_num(${s}, ${rest[0]})`
+                    // Inside, the unit itself.
+                    : this.view?.insideIndex.has(e.args[1]!) ? `es_span_units(${ptr ? `(${ptr})->u` : `(${s}).u`} + ${whole}, 1u)` : `es_span_at(${s}, ${whole})`);
+    }
+
+    /**
+     * The string locals of `f` read only where a span will do: none of them needs a string of its own for a part of
+     * another (ownership.ts says whether that one is there for as long).
+     */
+    protected spanReads(f: EirFn): Set<number> {
+        const out = new Set<number>();
+        const bad = new Set<number>();
+        const cuts = (e: Expr): boolean => (e.e === 'as' ? cuts(e.v) : e.e === 'strop' && CUTS.has(e.op));
+        const visit = (e: Expr, will: boolean): void => {
+            if (e.e === 'read') { if (!will && e.place.p === 'local') bad.add(e.place.id); return; }
+            if (e.e === 'as') { visit(e.v, will); return; }
+            if (e.e === 'bind') bad.add(e.id);
+            const reads = e.e === 'strop' && (e.op === 'concat' || e.op === 'plus' || !this.writes(e));
+            partsOf(e).forEach((x, k) => visit(x, e.e === 'isnil' || (reads && (k === 0 || (k === 1 && !STR_RECEIVER_OPS.has(e.op)) || (k === 1 && SEEKS.has(e.op))))));
+        };
+        const each = (list: readonly Stmt[]): void => list.forEach((s) => {
+            exprsOf(s).forEach((e) => visit(e, false));
+            const [id, v] = s.s === 'let' ? [s.id, s.value] : s.s === 'assign' && s.target.p === 'local' ? [s.target.id, s.value] : [null, null];
+            if (id !== null && v.type.k === 'string' && cuts(v)) out.add(id);
+            if (s.s === 'try' && s.caught !== null) bad.add(s.caught);
+            bodiesOf(s).forEach(each);
+        });
+        each(f.body);
+        return new Set([...out].filter((id) => !bad.has(id)));
+    }
+
+    /** Whether `e` cuts a part out of a string and nothing in it writes: what a local of spanReads may hold. */
+    protected cutsPart(e: Expr): boolean { return e.e === 'strop' && CUTS.has(e.op) && !this.writes(e); }
+
+    /** What is joined by `e`, in order: a join of a join is of all their parts, and texts beside each other are one. */
+    private partsOfText(e: Expr): Expr[] {
+        if (e.e !== 'strop' || (e.op !== 'concat' && e.op !== 'plus')) return e.e === 'text' && e.value === '' ? [] : [e];
+        const out: Expr[] = [];
+        for (const p of e.args.flatMap((a) => this.partsOfText(a))) {
+            const last = out[out.length - 1];
+            if (last?.e === 'text' && p.e === 'text') out[out.length - 1] = { ...last, value: last.value + p.value };
+            else out.push(p);
+        }
+        return out;
+    }
+
+    /** Units of the statement's own, `n` of them, for a span to be written in. */
+    private units(n: number | 'ES_NUM_UNITS'): string {
+        const b = this.temp('b');
+        this.decls.push(`uint16_t ${b}[${n}];`);
+        return b;
+    }
+
+    /**
+     * `e`, a string only read before the statement ends, as a span: what a slice, a unit or a number's text is made
+     * for is there without a string of its own. `text` where nothing is to be its text ("undefined"). Null where it
+     * is best read as the string it is, or where something in it writes.
+     */
+    private spanMade(e: Expr, text: boolean): string | null {
+        if (e.e === 'as') return this.spanMade(e.v, text);
+        const shown = (s: string): string => (text && this.mayBeUndefined(e) ? `es_span_shown(${s})` : s);
+        if (e.e === 'read') return e.place.p === 'local' && this.spanLocals.has(e.place.id) ? shown(cName(this.local(e.place.id))) : null;
+        if (e.e !== 'strop' || this.writes(e)) return null;
+        const n = e.args.length;
+        switch (e.op) {
+            case 'at': return shown(this.cutOf(e));
+            case 'charAt': case 'slice': case 'substring': return this.cutOf(e);
+            case 'fromNumber': return `es_span_num(${coerce(this.expr(e.args[0]!), e.args[0]!.type, F64)}, ${this.units('ES_NUM_UNITS')})`;
+            case 'fromCharCode': {
+                if (n === 0 || n > 16) return null;
+                const { vals } = this.strArgs(e);
+                return `es_span_codes(${this.units(n)}, (const double[]){ ${vals.join(', ')} }, ${n}u)`;
+            }
+            // Nothing's units are its text.
+            case 'show': return this.span(e.args[0]!, true);
+            case 'fromBool': return `es_span_of(${this.strBorrow(e)})`;
+            default: return null;
+        }
+    }
+
+    /** `e`, a string read before the statement ends and nothing else in the operation writing, as a span. */
+    protected span(e: Expr, text: boolean): string {
+        return this.spanMade(e, text) ?? (text || !this.mayBeUndefined(e) ? `es_span_of(${this.borrowed(e)})` : `es_span_val(${this.borrowed(e)})`);
+    }
+
+    /** `parts` as an array of spans, in JS's order. */
+    private spans(parts: readonly Expr[]): { pre: string[]; list: string } {
+        const list = (xs: readonly string[]): string => `(const es_span[]){ ${xs.join(', ')} }, ${xs.length}u`;
+        if (!parts.some((p) => this.writes(p))) return { pre: [], list: list(parts.map((p) => this.span(p, true))) };
+        // A number's text is made of the number, held in its turn like the rest.
+        const of = (p: Expr): Expr => (p.e === 'strop' && p.op === 'fromNumber' ? p.args[0]! : p);
+        const { pre, vals } = this.ordered(parts.map(of), (c, x, k) => (isRef(x.type) ? (parts[k]!.e === 'read' ? this.spanMade(parts[k]!, true) : null) ?? `es_span_of(${c})` : `es_span_num(${coerce(c, x.type, F64)}, ${this.units('ES_NUM_UNITS')})`));
+        return { pre, list: list(vals) };
+    }
+
+    /** `a + b + ...` as one string, made once; two that are strings already may be one of them. */
+    private joined(e: Expr & { e: 'strop' }): string {
+        const parts = this.partsOfText(e);
+        const plain = (p: Expr): boolean => (p.e === 'read' ? this.spanMade(p, true) === null : p.e !== 'strop' || p.op === 'concat' || p.op === 'plus');
+        if (parts.length < 2 || (parts.length === 2 && parts.every(plain))) {
+            const { pre, vals: a } = this.ordered(e.args, (c) => c, true);
+            return seq(pre, `es_concat(${a[0]}, ${a[1]})`);
+        }
+        const { pre, list } = this.spans(parts);
+        return seq(pre, `es_join(${list})`);
+    }
+
+    /**
+     * What `value` adds to the end of what it starts with, `starts` saying whether a part is that; null where it is
+     * no such join. What it starts with is then added to where it is, if nothing else holds it (string.h es_append).
+     */
+    protected added(value: Expr, starts: (first: Expr) => boolean): Expr[] | null {
+        if (value.e !== 'strop' || (value.op !== 'concat' && value.op !== 'plus')) return null;
+        const [first, ...rest] = this.partsOfText(value);
+        const bare = (x: Expr): Expr => (x.e === 'as' ? bare(x.v) : x);
+        return first && rest.length > 0 && starts(bare(first)) ? rest : null;
+    }
+
+    /** `held`, a place owning its string, added to: the place's new value, what is added evaluated before it is touched. */
+    protected appended(held: string, rest: readonly Expr[]): string {
+        const { pre, list } = this.spans(rest);
+        return seq(pre, `es_append(${held}, ${list})`);
+    }
+
+    /** Two strings compared where they stand, or null where either is of what writes. */
+    private compared(e: Expr & { e: 'strop' }): string | null {
+        if (!['eq', 'ne', 'lt', 'le', 'gt', 'ge'].includes(e.op) || this.writes(e)) return null;
+        const bare = (x: Expr): Expr => (x.e === 'as' ? bare(x.v) : x);
+        if (!e.args.some((x) => { const a = bare(x); return a.e === 'strop' || (a.e === 'read' && this.spanMade(a, false) !== null); })) return null;
+        const [a, b] = e.args.map((x) => this.span(x, false));
+        return e.op === 'ne' ? `(!es_span_eq(${a}, ${b}))` : `es_span_${e.op}(${a}, ${b})`;
+    }
+
     /** A string operation that answers a number or a boolean. */
     protected strValue(e: Expr & { e: 'strop' }): string {
-        const { pre, vals: a } = this.strArgs(e);
+        const spans = this.compared(e);
+        if (spans) return spans;
+        // What is looked for is only read.
+        const seeks = SEEKS.has(e.op) && !this.writes(e) ? this.span(e.args[1]!, true) : null;
+        const of = seeks === null ? e : { ...e, args: [e.args[0]!, { e: 'const', value: 0, type: F64 } as Expr, ...e.args.slice(2)] };
         const opt = (i: number): string => (a.length > i ? `1, ${a[i]}` : '0, 0.0');
+        const method = STR_RECEIVER_OPS.has(e.op) ? this.cut(of) : null;
+        const { pre, vals: a } = method ? { pre: method.pre, vals: [method.s, ...method.rest] } : this.strArgs(e);
+        const sought = (): string => seeks ?? `es_span_of(${a[1]})`;
         const body = ((): string => {
             switch (e.op) {
-                case 'length': return `es_str_len(${a[0]})`;
-                case 'charCodeAt': return `es_char_code_at(${a[0]}, ${a[1]})`;
-                case 'indexOf': return `es_index_of(${a[0]}, ${a[1]}, ${opt(2)})`;
-                case 'lastIndexOf': return `es_last_index_of(${a[0]}, ${a[1]}, ${opt(2)})`;
-                case 'includes': return `(es_index_of(${a[0]}, ${a[1]}, ${opt(2)}) >= 0.0)`;
-                case 'startsWith': return `es_starts_with(${a[0]}, ${a[1]}, ${opt(2)})`;
-                case 'endsWith': return `es_ends_with(${a[0]}, ${a[1]}, ${opt(2)})`;
+                case 'length': return method!.ptr === null ? `((double)(${a[0]}).len)` : `es_str_len(${method!.ptr})`;
+                case 'charCodeAt': {
+                    const i = this.writes(e) ? null : this.intExpr(e.args[1]!);
+                    return i === null ? `es_char_code_at(${a[0]}, ${a[1]})` : `es_code_at(${a[0]}, ${i})`;
+                }
+                case 'indexOf': return `es_index_of(${a[0]}, ${sought()}, ${opt(2)})`;
+                case 'lastIndexOf': return `es_last_index_of(${a[0]}, ${sought()}, ${opt(2)})`;
+                case 'includes': return `(es_index_of(${a[0]}, ${sought()}, ${opt(2)}) >= 0.0)`;
+                case 'startsWith': return `es_starts_with(${a[0]}, ${sought()}, ${opt(2)})`;
+                case 'endsWith': return `es_ends_with(${a[0]}, ${sought()}, ${opt(2)})`;
                 case 'eq': return `es_str_eq(${a[0]}, ${a[1]})`;
                 case 'ne': return `(!es_str_eq(${a[0]}, ${a[1]}))`;
                 // undefined against anything is false every way.

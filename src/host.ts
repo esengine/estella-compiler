@@ -121,7 +121,7 @@ export function betterInJs(fns: ReadonlyMap<string, EirFn>, hosted: ReadonlySet<
                 out.asksInLoop ||= does.asksInLoop || (looped && callsOut(to));
             }
             // One the runtime does for as long as its string or array is.
-            if ('e' in at && ((at.e === 'strop' && !['length', 'charCodeAt', 'eq', 'ne'].includes(at.op)) || (at.e === 'cop' && at.op === 'copy'))) out.passes += times * 10;
+            if ('e' in at && ((at.e === 'strop' && !['length', 'charCodeAt', 'charAt', 'at', 'eq', 'ne'].includes(at.op)) || (at.e === 'cop' && at.op === 'copy'))) out.passes += times * 10;
             for (const v of Array.isArray(x) ? x : Object.values(x)) visit(v, times, looped);
         };
         visit(fns.get(n)?.body ?? [], 1, false);

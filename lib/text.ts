@@ -108,36 +108,28 @@ export function repeat(s: string, times: number): string {
     return out;
 }
 
-/** `s[i]`: undefined where there is no such code unit. */
-export function unitAt(s: string, i: number): string | undefined {
-    return i >= 0 && i < s.length && Math.floor(i) === i ? s.charAt(i) : undefined;
-}
-
 /** `s.at(i)`, from the end where `i` is negative. */
 export function charFrom(s: string, i: number): string | undefined {
     const k = i !== i ? 0 : Math.trunc(i);
-    return unitAt(s, k < 0 ? k + s.length : k);
-}
-
-/** `xs.join(by)`, in halves: each piece is copied as many times as they nest. */
-function joined(xs: string[], by: string, lo: number, hi: number): string {
-    if (hi - lo > 1) {
-        const mid = Math.floor((lo + hi) / 2);
-        return joined(xs, by, lo, mid) + by + joined(xs, by, mid, hi);
-    }
-    const x: string | undefined = xs[lo];
-    return x ?? '';
+    return s[k < 0 ? k + s.length : k];
 }
 
 export function join(xs: string[], by: string): string {
-    return xs.length === 0 ? '' : joined(xs, by, 0, xs.length);
+    let out = '';
+    for (let i = 0; i < xs.length; i++) {
+        const x: string | undefined = xs[i];
+        if (i > 0) out += by;
+        out += x ?? '';
+    }
+    return out;
 }
 
 export function joinNumbers(xs: number[], by: string): string {
-    const words: string[] = [];
+    let out = '';
     for (let i = 0; i < xs.length; i++) {
         const x: number | undefined = xs[i];
-        words.push(x === undefined ? '' : `${x}`);
+        if (i > 0) out += by;
+        if (x !== undefined) out += `${x}`;
     }
-    return join(words, by);
+    return out;
 }

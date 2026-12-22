@@ -17,18 +17,28 @@
  *          is let go of is of a type, and frees only what is of that type or reachable through its fields and
  *          elements: a point let go of frees no box, so a local borrowing a box is not threatened by it.
  *
+ *          A local of a part of such a string (one unit, a slice) borrows as well where the caller holds it as a span:
+ *          the units it shows are the string's, and are there for as long as that is.
+ *
  *          Liveness is over the SSA (ssa.ts, whose `hold` marks each write to such a local), found to a fixpoint:
  *          a local that cannot borrow owns, and its writes then may let go of what others borrowed.
  */
 import { bodiesOf, bindsIn, eachExpr, exprsOf, heldBy, isRef, type EirFn, type EirType, type Expr, type Stmt, type StructDef } from './eir';
 import type { SsaFn, SsaInst, ValueId } from './ssa';
 
+/** The parameters of `fn` it writes: each owns what it holds, counted once more as it comes in, for the caller holds it too. */
+export function writtenParams(fn: EirFn): Set<number> {
+    const written = writes(fn.body);
+    return new Set(fn.params.filter((p) => isRef(p.type) && written.has(p.id)).map((p) => p.id));
+}
+
 /** What a borrowing local may take: what something else holds while it is read. */
-function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<number>): boolean {
+function source(e: Expr, params: ReadonlySet<number>, borrowing: ReadonlySet<number>, part: (e: Expr) => boolean): boolean {
     const local = (x: Expr): boolean => x.e === 'read' && x.place.p === 'local';
     switch (e.e) {
         case 'text': case 'nil': case 'absent': return true;
-        case 'as': case 'needs': case 'cast': case 'mix': case 'pick': return source(e.v, params, borrowing);
+        case 'as': case 'needs': case 'cast': case 'mix': case 'pick': return source(e.v, params, borrowing, part);
+        case 'strop': return part(e) && (local(e.args[0]!) || source(e.args[0]!, params, borrowing, () => false));
         case 'read': return e.place.p === 'local' && (params.has(e.place.id) || borrowing.has(e.place.id));
         case 'lop': return (e.op === 'get' || e.op === 'at') && local(e.args[0]!);
         case 'cop': return (e.op === 'get' || e.op === 'keyAt' || e.op === 'valueAt') && local(e.args[0]!);
@@ -69,6 +79,29 @@ function reach(t: EirType, structs: ReadonlyMap<string, StructDef>, out = new Se
     if (t.k === 'mix' && t.open) out.add(ANY);
     for (const h of heldBy(t, structs)) if (isRef(h)) reach(h, structs, out);
     return out;
+}
+
+/**
+ * The locals each borrowing local's value may be of, itself or a part of, through others that borrow. A string holds
+ * nothing: a write to a local that owns one lets go of what is of that local, and of no other's.
+ */
+function madeOf(written: ReadonlyMap<number, readonly Expr[]>, borrowing: ReadonlySet<number>): (local: number, owner: number) => boolean {
+    const from = new Map<number, Set<number>>();
+    const read = (e: Expr, out: Set<number>): void => {
+        if (e.e === 'as' || e.e === 'needs') read(e.v, out);
+        else if (e.e === 'read' && e.place.p === 'local') out.add(e.place.id);
+        else if (e.e === 'strop') read(e.args[0]!, out);
+    };
+    for (const id of borrowing) { const out = new Set<number>(); written.get(id)!.forEach((e) => read(e, out)); from.set(id, out); }
+    return (local, owner) => {
+        const seen = new Set<number>();
+        const find = (id: number): boolean => {
+            if (seen.has(id)) return false;
+            seen.add(id);
+            return [...from.get(id) ?? []].some((x) => x === owner || find(x));
+        };
+        return find(local);
+    };
 }
 
 /** Among the keys of what is let go of: one of any type may have held anything. */
@@ -129,13 +162,14 @@ function endUses(f: SsaFn, b: number): ValueId[] {
 
 /**
  * The locals of `fn` that borrow what they hold. `pure` says whether a function of the module writes nothing (and
- * so lets go of nothing a caller holds).
+ * so lets go of nothing a caller holds), `part` whether a local may hold what `e` cuts out of a string as a span.
  */
 export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolean,
-    structs: ReadonlyMap<string, StructDef> = new Map()): Set<number> {
+    structs: ReadonlyMap<string, StructDef> = new Map(), part: (local: number, e: Expr) => boolean = () => false): Set<number> {
     const typeOf = new Map([...fn.params, ...fn.locals].map((l) => [l.id, l.type] as const));
-    const params = new Set(fn.params.filter((p) => isRef(p.type)).map((p) => p.id));
-    const refs = fn.locals.filter((l) => isRef(l.type)).map((l) => l.id);
+    const own = writtenParams(fn);
+    const params = new Set(fn.params.filter((p) => isRef(p.type) && !own.has(p.id)).map((p) => p.id));
+    const refs = [...own, ...fn.locals.filter((l) => isRef(l.type)).map((l) => l.id)];
     const written = writes(fn.body);
     // What a view is of is read through the view, which no use of the local shows: it is held to the function's end.
     const viewed = new Set<number>();
@@ -149,13 +183,13 @@ export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolea
     // What a `catch` is given, it is given to keep.
     const caught = (body: readonly Stmt[]): void => { for (const s of body) { if (s.s === 'try' && s.caught !== null) viewed.add(s.caught); bodiesOf(s).forEach(caught); } };
     caught(fn.body);
-    let borrowing = new Set(refs.filter((id) => (written.get(id) ?? []).length > 0 && !viewed.has(id)));
+    let borrowing = new Set(refs.filter((id) => (written.get(id) ?? []).length > 0 && !viewed.has(id) && !own.has(id)));
     const localOf = new Map<ValueId, number>();
     for (const id of refs) for (const v of f.locals.get(id) ?? []) localOf.set(v, id);
 
     for (;;) {
         // What each local may take.
-        const next = new Set([...borrowing].filter((id) => written.get(id)!.every((e) => source(e, params, borrowing))));
+        const next = new Set([...borrowing].filter((id) => written.get(id)!.every((e) => source(e, params, borrowing, (x) => part(id, x)))));
         // Liveness of the borrowing locals' values, block by block, to a fixpoint.
         const tracked = (v: ValueId): boolean => next.has(localOf.get(v) ?? -1);
         const liveIn = f.blocks.map(() => new Set<ValueId>());
@@ -183,6 +217,7 @@ export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolea
         // A borrowing local whose value is live across something that may let go of what it borrowed owns.
         const owners = new Set(refs.filter((id) => !next.has(id)));
         const failed = new Set<number>();
+        const of = madeOf(written, next);
         for (let b = 0; b < f.blocks.length; b++) {
             const block = f.blocks[b]!;
             const live = new Set(liveOut[b]);
@@ -190,7 +225,9 @@ export function borrowedLocals(fn: EirFn, f: SsaFn, pure: (fn: string) => boolea
                 const inst = block.insts[k]!;
                 live.delete(inst.id);
                 const frees = letsGo(f, inst, owners, pure, structs);
-                if (frees) for (const v of live) if (mayFree(frees, typeOf.get(localOf.get(v)!)!)) failed.add(localOf.get(v)!);
+                if (frees && inst.op === 'hold' && inst.type.k === 'string') {
+                    for (const v of live) if (of(localOf.get(v)!, inst.local)) failed.add(localOf.get(v)!);
+                } else if (frees) for (const v of live) if (mayFree(frees, typeOf.get(localOf.get(v)!)!)) failed.add(localOf.get(v)!);
                 for (const a of inst.args) if (tracked(a)) live.add(a);
             }
         }

@@ -10,7 +10,7 @@ import { parallelLoop, type ParallelLoop } from '../parallel';
 import type { Region } from '../facts';
 import { GUARD_BOUND } from '../ranges';
 import { num } from '../runtime';
-import { BOOL, F64, type Expr, type Local, type Stmt } from '../eir';
+import { bindsIn, BOOL, F64, type Expr, type Local, type Stmt } from '../eir';
 import { cName, coerce, cType, isRef, refFns, test } from './ctypes';
 import { holdsAny } from './walk';
 import { reprIn } from './emitState';
@@ -34,9 +34,18 @@ export abstract class LoopEmitter extends RefEmitter {
      * at this statement in the plain copy.
      */
     protected writeLocal(l: Local, value: Expr, st: Stmt, indent: number): void {
+        if (this.spanLocals.has(l.id)) {
+            this.line(indent, `${cName(l)} = ${this.span(value, false)};`);
+            return;
+        }
         if (isRef(l.type) && this.borrows.has(l.id)) {
             // Taken as it is held (ownership.ts): nothing to count, nothing let go of.
             this.line(indent, `${cName(l)} = ${this.borrowed(value)};`);
+            return;
+        }
+        const rest = l.type.k === 'string' ? this.added(value, (x) => x.e === 'read' && x.place.p === 'local' && x.place.id === l.id) : null;
+        if (rest && !rest.some((x) => bindsIn(x).some((b) => b.id === l.id))) {
+            this.line(indent, `${cName(l)} = ${this.appended(cName(l), rest)};`);
             return;
         }
         if (isRef(l.type)) {
