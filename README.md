@@ -89,8 +89,11 @@ out with a diagnostic saying why; the rest still compile. The layer covers:
   caller's; a caller outside C makes one with `es_str_make`/`es_str_data` and
   lets go of one with `es_str_drop`. `at`, `split`, `replace` and
   `replaceAll` of a string, `trim`, `padStart`, `repeat` and their like are
-  written in the language itself (`lib/text.ts`). Upper and lower case and
-  regular expressions are not there yet; a parallel loop takes no string.
+  written in the language itself (`lib/text.ts`). `toUpperCase` and `toLowerCase`
+  are Unicode's, letters that become several and a last sigma included: C has
+  the tables (`runtime/case_tables.h`, `node tools/gen-case.mjs`), a wasm module
+  asks its JS for what is not ASCII. The `toLocale` ones, which depend on whoever
+  runs them, are refused; regular expressions are not there yet; a parallel loop takes no string.
   A string is built where it is: `s += x` adds to s's own units, with room for as
   many again, when nothing else holds that string, and makes a new one when
   something does; `a + b + c` is made once. A part of a string that is only read
@@ -412,6 +415,7 @@ pnpm typecheck
 - `bits.test.ts` — numbers computed as integers: bitwise operators, `>>>` past 2^31, imul, clz32, sums and indices of them, the three ways, and the C taking a bitwise operand of an integer by a cast;
 - `borrow.test.ts` — locals that borrow and ones that must own: each owning case lets go of what the local holds while it is still needed (pop, a replaced element, a rewritten field, a call that writes, a length set to 0), the three ways with nothing left alive; and which locals the analysis lets borrow;
 - `defined.test.ts` — objects and strings known not to be undefined: a field or a method checks its object or string once, a later statement reads on without, and within one expression (whose order C does not keep) or after a check on one path each still checks; the three ways;
+- `case.test.ts` — the other case of every letter, and a last sigma among all that decides it, the three ways; and the tables against the JS that runs them, where it is of their Unicode version;
 - `spans.test.ts` — strings added to in place while something else holds the old one, parts of strings read after it changed, the three ways; and 30,000 numbers written as `String` writes them;
 - `scalars.test.ts` — small functions of objects, objects kept as their fields, chains and pairs read without a count, each beside ones that do escape, the three ways;
 - `speed.test.ts` — what is made faster, the three ways: small functions of every shape written where they are called, and indices of pictures of any size, none, negative or a part;

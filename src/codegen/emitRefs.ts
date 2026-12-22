@@ -115,6 +115,10 @@ export abstract class RefEmitter extends PlaceEmitter {
                     if (ptr !== null && (e.op === 'slice' || e.op === 'substring')) return seq(pre, `es_${e.op}(${ptr}, ${rest[0]}, ${n > 2 ? 1 : 0}, ${n > 2 ? rest[1] : '0.0'})`);
                     return `es_span_str(${this.cutOf(e)})`;
                 }
+                if (e.op === 'toUpperCase' || e.op === 'toLowerCase') {
+                    const { pre, s, ptr } = this.cut(e);
+                    return seq(pre, ptr === null ? `es_case(${s}, NULL, ${e.op === 'toUpperCase' ? 1 : 0})` : `es_str_case(${ptr}, ${e.op === 'toUpperCase' ? 1 : 0})`);
+                }
                 const { pre, vals: a } = this.strArgs(e);
                 const made = ((): string | null => {
                     switch (e.op) {

@@ -63,6 +63,8 @@ export const refRuntime = (): string => RUNTIME['ref.h'];
 /** A system's records in a buffer that grows (records.h), after alloc.h. */
 export const recordsRuntime = (): string => RUNTIME['records.h'];
 export const stringRuntime = (): string => RUNTIME['numtext.h'] + RUNTIME['string.h'];
+/** toUpperCase and toLowerCase, after string.h; the tables only for C with no JS beside it. */
+export const caseRuntime = (): string => `#if !defined(ES_ENGINE_HEAP) && !defined(ES_JS_CASE)\n${RUNTIME['case_tables.h']}#endif\n${RUNTIME['case.h']}`;
 export const listRuntime = (): string => RUNTIME['list.h'];
 export const objectRuntime = (): string => RUNTIME['object.h'];
 

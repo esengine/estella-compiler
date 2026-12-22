@@ -9,13 +9,15 @@
  */
 import {
     allocRuntime, anyListRuntime, anyRuntime, collRuntime, errorRuntime, bufRuntime, cycleKinds, cycleRuntime, collectionKeysRuntime, collectionRuntime, listRuntime, objectListRuntime, objectRuntime, refRuntime,
-    stringListRuntime, stringRuntime, type CollKey, type CollVal,
+    stringListRuntime, stringRuntime, caseRuntime, type CollKey, type CollVal,
 } from '../runtime';
 import { collKind, heldBy, nativeElem, cyclicShapes, type EirFn, type EirType, type StructDef } from '../eir';
 
 /** The counted values a module holds: strings, arrays of numbers, objects, and arrays of objects or strings. */
 export interface RefParts {
     readonly strings: boolean;
+    /** A string is made of another in the other case. */
+    readonly cases: boolean;
     readonly lists: boolean;
     readonly objects: boolean;
     readonly objectLists: boolean;
@@ -53,6 +55,7 @@ export function refPartsOf(fns: readonly EirFn[], boxed: readonly StructDef[]): 
     return {
         // One of several types is made a string by the runtime that says which it is.
         strings: shown.includes('"k":"string"') || mixes,
+        cases: shown.includes('"op":"toUpperCase"') || shown.includes('"op":"toLowerCase"'),
         mixes,
         // What JS throws is thrown here.
         errors: shown.includes('"e":"host"') || shown.includes('"s":"throw"') || shown.includes('"s":"try"'),
@@ -130,6 +133,7 @@ export function refRuntimeOf(p: RefParts): string {
         counted(p) || p.objectLists ? allocRuntime() + refRuntime() : '',
         p.cycles ? cycleRuntime() : '',
         p.strings ? stringRuntime() : '',
+        p.cases ? caseRuntime() : '',
         p.lists ? listRuntime() : '',
         mayThrow(p) ? objectRuntime() : '',
         p.objectLists ? objectListRuntime() : '',

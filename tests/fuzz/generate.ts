@@ -42,7 +42,7 @@ const COMPARE = ['<', '<=', '>', '>=', '===', '!=='];
 const MATH1 = ['abs', 'floor', 'ceil', 'round', 'trunc', 'sqrt', 'sign', 'fround', 'clz32'];
 const MATH2 = ['min', 'max', 'imul'];
 /** String literals UTF-16 is hard on: nothing, CJK, a pair, lone halves, digits, repeats to find. */
-const TEXTS = ['', 'a', 'ab', 'abc', 'aba', ' ', 'Hello', '0', '-1', '1e21', '3.5', 'é', '世界', '😀', '\uD800', '\uDC00', 'a\uD83D', 'NaN', 'aaaa'];
+const TEXTS = ['', 'a', 'ab', 'abc', 'aba', ' ', 'Hello', '0', '-1', '1e21', '3.5', 'é', '世界', '😀', '\uD800', '\uDC00', 'a\uD83D', 'NaN', 'aaaa', 'Straße', 'OΣ', 'Σa', 'İI'];
 const TEXT_IN_TEMPLATE = ['', 'x', ' = ', '世', ', ', '😀'];
 const ARRAYS = ['Float64Array', 'Float32Array', 'Int32Array', 'Uint32Array', 'Int16Array', 'Uint16Array',
     'Int8Array', 'Uint8Array', 'Uint8ClampedArray'];
@@ -346,6 +346,7 @@ class Generator {
             if (m === 'charAt') return `${t}.charAt(${this.index(sc)})`;
             return this.chance(0.3) ? `${t}.${m}(${this.index(sc)})` : `${t}.${m}(${this.index(sc)}, ${this.index(sc)})`;
         }
+        if (roll < 0.72) return `${this.text(sc, depth + 1)}.${this.pick(['toUpperCase', 'toLowerCase'])}()`;
         if (roll < 0.76) return `String(${this.expr(sc, depth + 1)})`;
         if (roll < 0.8) {
             const n = Math.floor(this.r() * 3);

@@ -34,7 +34,7 @@ describe('a module of plain functions, with no engine installed', () => {
         ]);
         const why = lowered.diagnostics.map((d) => d.message);
         expect(why).toHaveLength(1);
-        expect(why[0]).toMatch(/^label: string method 'toUpperCase' is no/);
+        expect(why[0]).toMatch(/^label: toLocaleUpperCase depends on the language/);
         // A helper is lowered for the exports that call it, and is not one.
         expect([...lowered.fns.keys()]).toEqual(expect.arrayContaining(['square', 'magnitude']));
         expect(printFn(lowered.fns.get('clamp')!)).toContain('if (y < lo)');

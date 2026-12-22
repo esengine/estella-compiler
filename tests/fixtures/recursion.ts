@@ -67,7 +67,7 @@ function back(ps: Pt[], at: number): number {
 
 /** A cycle one of whose members is outside the subset: the cycle, and a caller of it, are left out. */
 export function loud(n: number): string {
-    return n > 0 ? quiet(n - 1) : 'x'.toUpperCase();
+    return n > 0 ? quiet(n - 1) : 'x'.toLocaleUpperCase();
 }
 
 export function quiet(n: number): string {

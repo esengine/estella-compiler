@@ -556,3 +556,15 @@ export function spared(t: Thing): void { t.spare = (t.spare ?? 4) + 1; }
     };
     expect(run(wasm)).toEqual(run(plain));
 }, 120_000);
+
+it.skipIf(!findEmcc())('asks its JS for the other case of what is not ASCII', async () => {
+    const out = mkdtempSync(join(tmpdir(), 'estella-wasm-case-'));
+    const file = resolve(fileURLToPath(new URL('.', import.meta.url)), 'fixtures/case.ts');
+    const report = build({ files: [file], out, target: 'wasm', all: true });
+    expect(report.kept).toEqual([]);
+    type Fns = Record<string, (...x: unknown[]) => unknown>;
+    const [wasm, plain] = [await import(pathToFileURL(join(out, `${report.name}.js`)).href) as Fns, await import(pathToFileURL(file).href) as Fns];
+    const texts = ['', 'a', 'Z', 'plain Text 09', '\u00e9T\u00c9', 'stra\u00dfe', '\u0130I\u0131i', '\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3 \u03a3', '\u4e2d\u6587 abc', '\ud801\udc28\ud800x', 'Mixed '.repeat(9000), 'x'.repeat(50000) + '\u00df', 'a/B.PNG', 'c.JPeg'];
+    for (const s of texts) for (const f of ['upper', 'lower', 'both', 'extension', 'title']) expect(wasm[f]!(s) === plain[f]!(s), `${f} ${s.slice(0, 20)}`).toBe(true);
+    expect([wasm.tally!(texts), wasm.same!('\u00c4b', '\u00e4B'), wasm.none!(['x'], 0), wasm.none!(['x'], 3)]).toEqual([plain.tally!(texts), plain.same!('\u00c4b', '\u00e4B'), 'X', plain.none!(['x'], 3)]);
+}, 120_000);

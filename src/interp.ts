@@ -778,6 +778,8 @@ export function textOp(op: StrOp, a: readonly unknown[]): unknown {
         case 'charCodeAt': return s.charCodeAt(n(1));
         case 'charAt': return s.charAt(n(1));
         case 'at': return s[n(1)];
+        case 'toUpperCase': return s.toUpperCase();
+        case 'toLowerCase': return s.toLowerCase();
         case 'slice': return has(2) ? s.slice(n(1), n(2)) : s.slice(n(1));
         case 'substring': return has(2) ? s.substring(n(1), n(2)) : s.substring(n(1));
         case 'indexOf': return has(2) ? s.indexOf(a[1] as string, n(2)) : s.indexOf(a[1] as string);

@@ -4228,6 +4228,9 @@ throw new NotInSubset(p.type ?? p, this.types
                 if (to.type.k !== 'string') throw new NotInSubset(node, `${name} takes a string to put there`);
                 return this.lib(node, name, [receiver, what, to], STRING);
             }
+            case 'toUpperCase': case 'toLowerCase': arity(0, 0); return { e: 'strop', op: name, args: [receiver], type: STRING };
+            // By the rules of whichever language the host is set to.
+            case 'toLocaleUpperCase': case 'toLocaleLowerCase': throw new NotInSubset(node, `${name} depends on the language of whoever runs it: ${name.replace('Locale', '')} does not`);
             case 'trim': case 'trimStart': case 'trimEnd': arity(0, 0); return this.lib(node, name, [receiver], STRING);
             case 'padStart': case 'padEnd': {
                 arity(1, 2);

@@ -513,6 +513,8 @@ export type StrOp =
     | 'at'
     /** (string, number[, number]) -> string */
     | 'slice' | 'substring'
+    /** (string) -> string */
+    | 'toUpperCase' | 'toLowerCase'
     /** (string, string[, number]) -> number */
     | 'indexOf' | 'lastIndexOf'
     /** (string, string[, number]) -> boolean */
@@ -526,7 +528,7 @@ export type StrOp =
  * after the receiver and before any other argument is evaluated. Every backend takes this order from here.
  */
 export const STR_RECEIVER_OPS: ReadonlySet<StrOp> = new Set<StrOp>([
-    'length', 'charCodeAt', 'charAt', 'at', 'slice', 'substring', 'indexOf', 'lastIndexOf', 'includes', 'startsWith', 'endsWith',
+    'length', 'charCodeAt', 'charAt', 'at', 'slice', 'substring', 'indexOf', 'lastIndexOf', 'includes', 'startsWith', 'endsWith', 'toUpperCase', 'toLowerCase',
 ]);
 
 /** One component a query asks for, and whether the system may write it. */

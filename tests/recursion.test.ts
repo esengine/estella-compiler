@@ -27,8 +27,8 @@ describe('functions calling each other', () => {
     it('leave out a cycle one member of which is outside the subset, and its callers, saying why', () => {
         const why = new Map(lowered.refused.map((r) => [r.name, r.why]));
         expect([...why.keys()].sort()).toEqual(['callsQuiet', 'loud', 'quiet']);
-        expect(why.get('loud')).toMatch(/toUpperCase/);
-        expect(why.get('quiet')).toMatch(/^'loud' cannot be lowered: .*toUpperCase/);
+        expect(why.get('loud')).toMatch(/toLocaleUpperCase/);
+        expect(why.get('quiet')).toMatch(/^'loud' cannot be lowered: .*toLocaleUpperCase/);
         expect(why.get('callsQuiet')).toMatch(/^'quiet' cannot be lowered/);
     });
 

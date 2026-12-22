@@ -161,7 +161,7 @@ export function nestedLoops(a: number, b: number): number {
 
 /** Not in the language layer: it repeats a string, a length only known at run time. */
 export function label(): string {
-    return 'x'.toUpperCase();
+    return 'x'.toLocaleUpperCase();
 }
 
 /** Every integer operator, on numbers that wrap, truncate and overflow. */
